@@ -72,9 +72,7 @@ const userSchema = new Schema<IUser>(
     },
     phone: {
       type: String,
-      trim: true,
-      index: true,
-      sparse: true
+      trim: true
     },
     studentId: {
       type: String,
@@ -180,6 +178,13 @@ userSchema.index({ phone: 1 }, { sparse: true });
 userSchema.index({ enrolledCourses: 1 });
 userSchema.index({ targetExam: 1, targetClass: 1 });
 userSchema.index({ name: 'text', email: 'text', phone: 'text' });
+
+// Require at least one identity contact method unless registering via Google OAuth
+userSchema.pre('validate', function () {
+  if (!this.email && !this.phone && !this.googleId) {
+    this.invalidate('email', 'Please provide email address');
+  }
+});
 
 // Hash password before saving (cost factor 12)
 userSchema.pre('save', async function () {

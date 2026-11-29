@@ -55,16 +55,19 @@ const forgotPasswordSchema = z
     phone: z.string().trim().optional(),
     identifier: z.string().trim().optional()
   })
+  .strict()
   .refine((data) => data.email || data.phone || data.identifier, {
     message: 'Please provide either registered email address or mobile number'
   });
 
-const verifyOtpSchema = z.object({
-  email: z.string().trim().optional(),
-  phone: z.string().trim().optional(),
-  identifier: z.string().trim().optional(),
-  otp: z.string().trim().length(6, 'Recovery code must be exactly 6 digits')
-});
+const verifyOtpSchema = z
+  .object({
+    email: z.string().trim().optional(),
+    phone: z.string().trim().optional(),
+    identifier: z.string().trim().optional(),
+    otp: z.string().trim().length(6, 'Recovery code must be exactly 6 digits')
+  })
+  .strict();
 
 const resetPasswordSchema = z
   .object({
@@ -75,6 +78,7 @@ const resetPasswordSchema = z
     password: z.string().min(6, 'New password must be at least 6 characters').optional(),
     newPassword: z.string().min(6, 'New password must be at least 6 characters').optional()
   })
+  .strict()
   .refine((data) => data.password || data.newPassword, {
     message: 'New password is required'
   });
@@ -84,6 +88,7 @@ const checkRecoveryPhoneSchema = z
     phone: z.string().trim().optional(),
     identifier: z.string().trim().optional()
   })
+  .strict()
   .refine((data) => data.phone || data.identifier, {
     message: 'Mobile number is required'
   });
@@ -96,6 +101,7 @@ const resetPasswordFirebaseSchema = z
     password: z.string().min(6, 'New password must be at least 6 characters').optional(),
     newPassword: z.string().min(6, 'New password must be at least 6 characters').optional()
   })
+  .strict()
   .refine((data) => (data.phone || data.identifier) && (data.password || data.newPassword), {
     message: 'Mobile number and new password are required'
   });
@@ -111,6 +117,7 @@ const registerSchema = z
     targetClass: z.string().trim().optional(),
     targetYear: z.string().trim().optional()
   })
+  .strict()
   .refine((data) => (data.phone && data.phone.trim().length >= 10) || (data.email && data.email.trim().length > 0), {
     message: 'Please provide either a valid 10-digit mobile number or email address'
   });
@@ -122,6 +129,7 @@ const loginSchema = z
     identifier: z.string().trim().optional().or(z.literal('')),
     password: z.string().min(1, 'Password is required')
   })
+  .strict()
   .refine((data) => (data.identifier && data.identifier.trim().length > 0) || (data.phone && data.phone.trim().length > 0) || (data.email && data.email.trim().length > 0), {
     message: 'Please provide phone number or email address'
   });
@@ -131,6 +139,7 @@ const googleAuthSchema = z
     token: z.string().optional(),
     credential: z.string().optional(),
     idToken: z.string().optional(),
+    accessToken: z.string().optional(),
     email: z.string().email().optional(),
     name: z.string().optional(),
     googleId: z.string().optional()
@@ -159,7 +168,7 @@ const updateProfileSchema = z
     department: z.string().trim().optional(),
     password: z.string().min(6).optional()
   })
-  .passthrough();
+  .strict();
 
 const enrollCourseSchema = z
   .object({

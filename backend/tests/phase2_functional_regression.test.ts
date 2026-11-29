@@ -14,7 +14,7 @@ import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { app } from '../src/app.js';
 import { env } from '../src/config/env.js';
-import { connectDB } from '../src/config/db.js';
+import { connectDB, disconnectDB } from '../src/config/db.js';
 import { TestSeries } from '../src/models/TestSeries.js';
 import { TestSubmission } from '../src/models/TestSubmission.js';
 import { Coupon } from '../src/models/Coupon.js';
@@ -153,6 +153,7 @@ describe('Phase 2 — High Priority Functional Bugs & Security Regression Tests'
         await TestSubmission.deleteOne({ submissionId: mockSubmissionId });
         await Coupon.deleteOne({ code: 'PHASE2TEST' });
       } catch {}
+      await disconnectDB().catch(() => {});
     }
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });

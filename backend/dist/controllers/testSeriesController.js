@@ -971,6 +971,8 @@ export const invalidateTestSeriesCache = () => { };
  * Updates MongoDB in real-time, invalidates cache, and notifies via WebSocket.
  */
 export const publishDueScheduledTests = async () => {
+    if (mongoose.connection.readyState !== 1)
+        return 0;
     try {
         const now = new Date();
         // Query scheduled tests that have reached or passed their opening window
@@ -996,10 +998,10 @@ export const publishDueScheduledTests = async () => {
         return 0;
     }
 };
-// Check every 30 seconds for scheduled tests reaching publication window
+// Check every 30 seconds for scheduled tests reaching publication window (.unref() ensures clean process/test exit)
 setInterval(() => {
     publishDueScheduledTests().catch(() => { });
-}, 30000);
+}, 30000).unref();
 export const getAllTestSeries = async (req, res) => {
     try {
         // Reconcile and auto-publish any scheduled tests that have reached or passed their opening window
@@ -1320,13 +1322,10 @@ export const getTestSeriesByIdOrSlug = async (req, res) => {
                         req.query.view === 'review' ||
                         req.query.view === 'solutions' ||
                         req.query.view === 'results');
-                    const isScheduledWindow = safeFallback.schedule?.scheduleMode === 'SCHEDULED_WINDOW';
+                    const isSolutionDelayed = Boolean(safeFallback.solutionRelease?.enabled &&
+                        Number(safeFallback.solutionRelease?.releaseDelayHours ?? 24) > 0);
                     const allowSolutions = Boolean(isAdmin ||
-                        isReviewOrResults ||
-                        !isScheduledWindow ||
-                        safeFallback.solutionRelease?.enabled === false ||
-                        !safeFallback.solutionRelease ||
-                        Number(safeFallback.solutionRelease?.releaseDelayHours) === 0);
+                        (isReviewOrResults && !isSolutionDelayed));
                     if (!allowSolutions && Array.isArray(safeFallback.questions)) {
                         safeFallback.questions = sanitizeQuestionsForStudent(safeFallback.questions);
                     }
@@ -1365,12 +1364,30 @@ export const getTestSeriesByIdOrSlug = async (req, res) => {
             req.query.view === 'solutions' ||
             req.query.view === 'results');
         const isScheduledWindow = raw.schedule?.scheduleMode === 'SCHEDULED_WINDOW';
+        const isSolutionDelayed = Boolean(raw.solutionRelease?.enabled && Number(raw.solutionRelease?.releaseDelayHours ?? 24) > 0);
+        let studentHasUnlockedSubmission = false;
+        if (!isAdmin && isReviewOrResults && isSolutionDelayed && requester) {
+            const studentIdentifier = String(requester._id || requester.id || '');
+            if (studentIdentifier) {
+                const latestSub = await TestSubmission.findOne({
+                    testId: raw.id,
+                    studentId: studentIdentifier,
+                    status: 'SUBMITTED'
+                })
+                    .sort({ submittedAt: -1 })
+                    .lean()
+                    .catch(() => null);
+                if (latestSub) {
+                    const unlockAt = latestSub.solutionSchedule?.solutionUnlockAt
+                        ? new Date(latestSub.solutionSchedule.solutionUnlockAt).getTime()
+                        : 0;
+                    studentHasUnlockedSubmission =
+                        latestSub.solutionSchedule?.enabled === false || Date.now() >= unlockAt;
+                }
+            }
+        }
         const allowSolutions = Boolean(isAdmin ||
-            isReviewOrResults ||
-            !isScheduledWindow ||
-            raw.solutionRelease?.enabled === false ||
-            !raw.solutionRelease ||
-            Number(raw.solutionRelease?.releaseDelayHours) === 0);
+            (isReviewOrResults && (!isSolutionDelayed || studentHasUnlockedSubmission)));
         if (!allowSolutions && Array.isArray(raw.questions)) {
             raw.questions = sanitizeQuestionsForStudent(raw.questions);
             if (raw.solutionRelease) {
@@ -1391,13 +1408,14 @@ export const getTestSeriesByIdOrSlug = async (req, res) => {
             const requesterRole = String(req.user?.role || '').toUpperCase();
             const isAdmin = ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY'].includes(requesterRole);
             const safeFallback = { ...fallbackItem };
-            const allowSolutions = Boolean(isAdmin ||
-                req.query.includeSolutions === 'true' ||
+            const isReviewOrResults = Boolean(req.query.includeSolutions === 'true' ||
                 req.query.view === 'review' ||
                 req.query.view === 'solutions' ||
-                safeFallback.schedule?.scheduleMode !== 'SCHEDULED_WINDOW' ||
-                safeFallback.solutionRelease?.enabled === false ||
-                !safeFallback.solutionRelease);
+                req.query.view === 'results');
+            const isSolutionDelayed = Boolean(safeFallback.solutionRelease?.enabled &&
+                Number(safeFallback.solutionRelease?.releaseDelayHours ?? 24) > 0);
+            const allowSolutions = Boolean(isAdmin ||
+                (isReviewOrResults && !isSolutionDelayed));
             if (!allowSolutions && Array.isArray(safeFallback.questions)) {
                 safeFallback.questions = sanitizeQuestionsForStudent(safeFallback.questions);
             }
@@ -2040,6 +2058,27 @@ export const submitTestSeries = async (req, res) => {
             res.status(404).json({ success: false, message: 'Test Series not found' });
             return;
         }
+        // Enforce paid test access control on submission
+        const isPaidTest = test.accessMode === 'paid' || test.isFree === false;
+        const reqRoleUpper = String(req.user?.role || '').toUpperCase();
+        const isAdminSubmitter = ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY'].includes(reqRoleUpper);
+        if (isPaidTest && !isAdminSubmitter) {
+            const uid = req.user?._id?.toString() || req.user?.id;
+            const enrolledCourses = req.user?.enrolledCourses || [];
+            const hasPurchased = Boolean(uid &&
+                ((Array.isArray(test.unlockedStudents) && test.unlockedStudents.includes(uid)) ||
+                    enrolledCourses.some((c) => {
+                        const cId = typeof c === 'string' ? c : c?.courseId || c?.id || String(c);
+                        return cId === test.id || cId === test.slug || cId === String(test._id);
+                    })));
+            if (!hasPurchased) {
+                res.status(403).json({
+                    success: false,
+                    message: 'Access denied: Please enroll in or unlock this premium test series before submitting.'
+                });
+                return;
+            }
+        }
         const studentId = req.user?.id || req.user?._id || req.body.studentId || `guest-${Date.now()}`;
         const studentEmail = req.user?.email || req.body.studentEmail || '';
         const studentName = req.user?.name || req.body.studentName || 'Student';
@@ -2047,6 +2086,8 @@ export const submitTestSeries = async (req, res) => {
         if (clientSubmissionId) {
             const existingSub = await TestSubmission.findOne({ submissionId: clientSubmissionId });
             if (existingSub) {
+                const existingUnlocked = !existingSub.solutionSchedule?.enabled ||
+                    new Date().getTime() >= new Date(existingSub.solutionSchedule.solutionUnlockAt).getTime();
                 res.status(200).json({
                     success: true,
                     message: 'Existing submission retrieved',
@@ -2064,11 +2105,11 @@ export const submitTestSeries = async (req, res) => {
                             enabled: existingSub.solutionSchedule.enabled,
                             releaseDelayHours: existingSub.solutionSchedule.releaseDelayHours,
                             solutionUnlockAt: existingSub.solutionSchedule.solutionUnlockAt,
-                            isUnlocked: new Date().getTime() >= new Date(existingSub.solutionSchedule.solutionUnlockAt).getTime(),
+                            isUnlocked: existingUnlocked,
                             hasPdf: Boolean(existingSub.solutionSchedule.pdfSolutionUrl),
                             hasVideo: Boolean(existingSub.solutionSchedule.videoSolutionUrl)
                         },
-                        questions: test.questions
+                        questions: existingUnlocked ? test.questions : sanitizeQuestionsForStudent(test.questions)
                     }
                 });
                 return;
@@ -2208,7 +2249,7 @@ export const submitTestSeries = async (req, res) => {
         }
         // Increment attempts count on test
         await TestSeries.updateOne({ id: test.id }, { $inc: { attemptsCount: 1 } }).catch(() => { });
-        // Return immediate scoring results & scheduling status (Never leak raw URLs here!)
+        // Return immediate scoring results & scheduling status (Never leak answers/solutions when locked!)
         res.status(201).json({
             success: true,
             message: 'Test submitted and scheduled successfully',
@@ -2230,7 +2271,7 @@ export const submitTestSeries = async (req, res) => {
                     hasPdf: Boolean(test.solutionRelease?.pdfUrl || newSubmission.solutionSchedule.pdfSolutionUrl),
                     hasVideo: Boolean(test.solutionRelease?.videoUrl || newSubmission.solutionSchedule.videoSolutionUrl)
                 },
-                questions: test.questions
+                questions: isUnlockedNow ? test.questions : sanitizeQuestionsForStudent(test.questions)
             }
         });
     }
@@ -2285,23 +2326,21 @@ export const autosaveTestProgress = async (req, res) => {
             studentId = candidateGuestId;
         }
         const progressKey = `progress_${test.id}_${studentId}`;
-        // 1. Guard against autosaving only if this specific submissionId was already finalized
-        if (clientSubmissionId) {
-            const finalizedSameAttempt = await TestSubmission.findOne({
-                submissionId: clientSubmissionId,
-                status: 'SUBMITTED'
+        // 1. Guard against autosaving if this attempt or exam was already finalized
+        const finalizedQuery = clientSubmissionId
+            ? { submissionId: clientSubmissionId, status: 'SUBMITTED' }
+            : { testId: test.id, studentId: String(studentId), status: 'SUBMITTED' };
+        const finalizedSameAttempt = await TestSubmission.findOne(finalizedQuery);
+        if (finalizedSameAttempt) {
+            res.status(409).json({
+                success: false,
+                message: 'Exam has already been finalized and submitted. Autosave rejected.',
+                data: {
+                    submissionId: finalizedSameAttempt.submissionId,
+                    submittedAt: finalizedSameAttempt.submittedAt
+                }
             });
-            if (finalizedSameAttempt) {
-                res.status(409).json({
-                    success: false,
-                    message: 'Exam has already been finalized and submitted. Autosave rejected.',
-                    data: {
-                        submissionId: finalizedSameAttempt.submissionId,
-                        submittedAt: finalizedSameAttempt.submittedAt
-                    }
-                });
-                return;
-            }
+            return;
         }
         // 2. Out-of-order jitter guard: Check if an existing draft has a newer client timestamp
         const incomingTimestamp = Number(clientTimestamp) || Date.now();
@@ -2474,7 +2513,7 @@ export const getTestSeriesSubmissionSolution = async (req, res) => {
             res.status(403).json({
                 success: false,
                 isUnlocked: false,
-                message: `Solutions are scheduled to unlock on ${unlockTime.toLocaleString('en-IN')}`,
+                message: `Solutions are locked and scheduled to unlock on ${unlockTime.toLocaleString('en-IN')}`,
                 solutionUnlockAt: unlockTime,
                 submittedAt: submission.submittedAt,
                 releaseDelayHours: submission.solutionSchedule?.releaseDelayHours || 0,
@@ -2733,6 +2772,19 @@ export const unlockTestSeries = async (req, res) => {
         });
         if (!test) {
             res.status(404).json({ success: false, message: 'Test Series not found' });
+            return;
+        }
+        // Verify order actually purchased this test series (or all-access)
+        const orderCourseId = String(verifiedOrder.courseId || '').trim();
+        const matchesTest = orderCourseId === test.id ||
+            orderCourseId === test.slug ||
+            orderCourseId === String(test._id) ||
+            orderCourseId === 'all-access';
+        if (!matchesTest) {
+            res.status(403).json({
+                success: false,
+                message: 'Security violation: Payment transaction was issued for a different course or test series'
+            });
             return;
         }
         if (!Array.isArray(test.unlockedStudents)) {

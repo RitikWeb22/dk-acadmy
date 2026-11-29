@@ -98,22 +98,62 @@ router.get('/file/:filename', (req, res) => {
     }
     return res.status(404).json({ error: 'File not found' });
 });
-// Safe PDF proxy / relay (prevents Cloudinary 403 Forbidden or CORS blocks)
+// Safe PDF proxy / relay (prevents Cloudinary 403 Forbidden or CORS blocks; strictly allowlisted to prevent SSRF)
+const ALLOWED_PDF_PROXY_HOSTS = new Set([
+    'res.cloudinary.com',
+    'drive.google.com',
+    'docs.google.com',
+    'lh3.googleusercontent.com'
+]);
+const isAllowedPdfProxyUrl = (rawUrl) => {
+    try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'https:')
+            return null;
+        const host = parsed.hostname.toLowerCase();
+        if (ALLOWED_PDF_PROXY_HOSTS.has(host) ||
+            host.endsWith('.cloudinary.com')) {
+            return parsed;
+        }
+        return null;
+    }
+    catch {
+        return null;
+    }
+};
 router.get('/view-pdf', async (req, res) => {
-    const targetUrl = req.query.url;
-    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
-        return res.status(400).send('Invalid or missing PDF URL parameter');
+    const targetUrl = String(req.query.url || '').trim();
+    const parsedUrl = isAllowedPdfProxyUrl(targetUrl);
+    if (!parsedUrl) {
+        return res.status(400).send('Invalid or unauthorized PDF URL parameter');
     }
     try {
-        const fetchRes = await fetch(targetUrl);
+        const fetchRes = await fetch(parsedUrl.toString(), {
+            signal: AbortSignal.timeout(15000),
+            redirect: 'follow'
+        });
         if (!fetchRes.ok) {
             return res.status(fetchRes.status).send(`Failed to fetch external PDF (HTTP ${fetchRes.status})`);
         }
+        const finalParsed = isAllowedPdfProxyUrl(fetchRes.url || parsedUrl.toString());
+        if (!finalParsed) {
+            return res.status(403).send('Blocked redirect to unauthorized host');
+        }
+        const contentLength = Number(fetchRes.headers.get('content-length') || 0);
+        if (contentLength > 25 * 1024 * 1024) {
+            return res.status(413).send('PDF exceeds 25MB relay limit');
+        }
+        const buf = Buffer.from(await fetchRes.arrayBuffer());
+        if (buf.length > 25 * 1024 * 1024) {
+            return res.status(413).send('PDF exceeds 25MB relay limit');
+        }
+        if (buf.subarray(0, 4).toString('ascii') !== '%PDF') {
+            return res.status(415).send('Target resource is not a valid PDF document');
+        }
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', 'inline');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        const buffer = await fetchRes.arrayBuffer();
-        return res.send(Buffer.from(buffer));
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        return res.send(buf);
     }
     catch (err) {
         return res.status(500).send('PDF Relay error: ' + err.message);

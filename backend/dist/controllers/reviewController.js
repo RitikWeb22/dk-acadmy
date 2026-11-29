@@ -33,7 +33,7 @@ export const getAllReviews = async (req, res) => {
                 { courseTitle: { $regex: q, $options: 'i' } }
             ];
         }
-        const { limit: safeLimit, skip } = getPagination(page, limit, 50, 100);
+        const { page: safePage, limit: safeLimit, skip } = getPagination(page, limit, 50, 100);
         const reviews = await Review.find(filter)
             .sort({ createdAt: -1 })
             .skip(skip)
@@ -46,8 +46,8 @@ export const getAllReviews = async (req, res) => {
             data: reviews,
             pagination: {
                 total,
-                page: Number(page),
-                pages: Math.ceil(total / Number(limit))
+                page: safePage,
+                pages: Math.ceil(total / safeLimit)
             }
         });
     }

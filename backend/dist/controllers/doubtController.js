@@ -22,19 +22,23 @@ export const getDoubts = async (req, res) => {
             const q = escapeRegex(String(search).trim());
             filter.$or = [
                 { studentName: { $regex: q, $options: 'i' } },
-                { studentEmail: { $regex: q, $options: 'i' } },
                 { question: { $regex: q, $options: 'i' } },
                 { chapter: { $regex: q, $options: 'i' } },
                 { topic: { $regex: q, $options: 'i' } },
                 { courseTitle: { $regex: q, $options: 'i' } }
             ];
         }
-        const { limit: safeLimit, skip } = getPagination(page, limit, 50, 100);
-        const doubts = await Doubt.find(filter)
+        const { page: safePage, limit: safeLimit, skip } = getPagination(page, limit, 50, 100);
+        const requesterRole = String(req.user?.role || '').toUpperCase();
+        const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'COUNSELOR', 'CMS_MANAGER', 'LEAD_MANAGER'].includes(requesterRole);
+        const query = Doubt.find(filter)
             .sort({ createdAt: -1 })
             .skip(skip)
-            .limit(safeLimit)
-            .lean();
+            .limit(safeLimit);
+        if (!isStaff) {
+            query.select('-studentEmail -studentPhone');
+        }
+        const doubts = await query.lean();
         const total = await Doubt.countDocuments(filter);
         // Return actual doubts from database
         res.status(200).json({
@@ -42,8 +46,8 @@ export const getDoubts = async (req, res) => {
             data: doubts,
             pagination: {
                 total,
-                page: Number(page),
-                pages: Math.ceil(total / Number(limit))
+                page: safePage,
+                pages: Math.ceil(total / safeLimit)
             }
         });
     }

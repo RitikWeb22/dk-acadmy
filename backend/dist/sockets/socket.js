@@ -25,8 +25,12 @@ export const initSocket = (server) => {
                     allowedOrigins.some((allowed) => allowed === origin || (allowed && allowed.includes(origin)))) {
                     return callback(null, true);
                 }
-                // Fallback: permit connection to prevent WebSocket handshake failures
-                return callback(null, true);
+                // Allow Vercel preview deployments matching strict pattern
+                if (/^https:\/\/[a-zA-Z0-9-]+\.vercel\.app$/.test(origin)) {
+                    return callback(null, true);
+                }
+                // Reject unauthorized cross-origin WebSocket connections
+                return callback(new Error(`Socket CORS Security Violation: Origin ${origin} not authorized.`));
             },
             methods: ['GET', 'POST', 'PUT', 'DELETE'],
             credentials: true
@@ -76,7 +80,16 @@ export const initSocket = (server) => {
         }
         next();
     });
+    const ADMIN_SOCKET_ROLES = new Set(['SUPER_ADMIN', 'ADMIN', 'COUNSELOR', 'FACULTY', 'TEACHER', 'CMS_MANAGER', 'LEAD_MANAGER', 'DIRECTOR']);
     io.on('connection', (socket) => {
+        // Auto-join user & admin rooms if handshake already carried a verified JWT
+        if (socket.data?.user?.id) {
+            socket.join(`user:${socket.data.user.id}`);
+            const roleUpper = String(socket.data.user.role || '').toUpperCase();
+            if (ADMIN_SOCKET_ROLES.has(roleUpper)) {
+                socket.join('admin_room');
+            }
+        }
         // Simple per-socket message rate limiting (max 30 events per 10 seconds)
         let eventCount = 0;
         const rateLimitTimer = setInterval(() => {
@@ -93,8 +106,12 @@ export const initSocket = (server) => {
                     return;
                 const decoded = jwt.verify(data.token, env.JWT_SECRET, { algorithms: ['HS256'] });
                 socket.data.user = decoded;
+                if (decoded?.id) {
+                    socket.join(`user:${decoded.id}`);
+                }
                 // Auto-join admin room if role permits
-                if (['SUPER_ADMIN', 'ADMIN', 'COUNSELOR', 'FACULTY', 'LEAD_MANAGER'].includes(decoded.role)) {
+                const roleUpper = String(decoded?.role || '').toUpperCase();
+                if (ADMIN_SOCKET_ROLES.has(roleUpper)) {
                     socket.join('admin_room');
                 }
                 socket.emit('authenticated', { userId: decoded.id, role: decoded.role });
@@ -114,9 +131,17 @@ export const initSocket = (server) => {
             }
             const restrictedAdminRooms = ['admin_room', 'counselor_room', 'staff_room'];
             if (restrictedAdminRooms.includes(room)) {
-                const userRole = socket.data?.user?.role;
-                const allowedRoles = ['SUPER_ADMIN', 'ADMIN', 'COUNSELOR', 'FACULTY', 'LEAD_MANAGER'];
-                if (!userRole || !allowedRoles.includes(userRole)) {
+                const userRole = String(socket.data?.user?.role || '').toUpperCase();
+                if (!userRole || !ADMIN_SOCKET_ROLES.has(userRole)) {
+                    socket.emit('unauthorized_room', { room });
+                    return;
+                }
+            }
+            if (room.startsWith('user:')) {
+                const targetId = room.slice(5);
+                const authedId = String(socket.data?.user?.id || '');
+                const userRole = String(socket.data?.user?.role || '').toUpperCase();
+                if (!authedId || (authedId !== targetId && !ADMIN_SOCKET_ROLES.has(userRole))) {
                     socket.emit('unauthorized_room', { room });
                     return;
                 }
@@ -135,20 +160,20 @@ export const getIO = () => {
     }
     return io;
 };
-// Real-time broadcast helpers
+// Real-time broadcast helpers (PII-bearing events scoped strictly to admin_room / target user)
 export const broadcastNewLead = (lead) => {
     if (io) {
-        io.emit('new_lead', lead);
+        io.to('admin_room').emit('new_lead', lead);
     }
 };
 export const broadcastLeadUpdated = (lead) => {
     if (io) {
-        io.emit('lead_updated', lead);
+        io.to('admin_room').emit('lead_updated', lead);
     }
 };
 export const broadcastLeadDeleted = (leadId) => {
     if (io) {
-        io.emit('lead_deleted', { id: leadId });
+        io.to('admin_room').emit('lead_deleted', { id: leadId });
     }
 };
 export const broadcastCMSUpdated = (type, id, data) => {
@@ -180,9 +205,9 @@ export const broadcastCourseDeleted = (courseId) => {
 export const broadcastPaymentSuccess = (paymentData) => {
     if (io) {
         console.log(`[Socket.IO] Emitting payment:success for order: ${paymentData.orderId || paymentData.paymentId}`);
-        io.emit('payment:success', paymentData);
-        io.emit('order:created', paymentData);
-        io.emit('cms_updated', { type: 'enrollment', data: paymentData, timestamp: Date.now() });
+        io.to('admin_room').emit('payment:success', paymentData);
+        io.to('admin_room').emit('order:created', paymentData);
+        io.emit('cms_updated', { type: 'enrollment', courseId: paymentData.courseId, timestamp: Date.now() });
     }
 };
 export const broadcastAnnouncement = (announcement) => {
@@ -192,7 +217,7 @@ export const broadcastAnnouncement = (announcement) => {
 };
 export const broadcastStudentRegistered = (student) => {
     if (io) {
-        io.emit('student_registered', student);
+        io.to('admin_room').emit('student_registered', student);
     }
 };
 export const broadcastTestSeriesCreated = (testSeries) => {
@@ -285,7 +310,6 @@ export const broadcastDoubtAnswered = (doubt) => {
             doubtId: doubt._id || doubt.id,
             studentId: doubt.studentId,
             studentName: doubt.studentName,
-            studentEmail: doubt.studentEmail,
             courseId: doubt.courseId,
             courseTitle: doubt.courseTitle,
             subject: doubt.subject,
@@ -298,15 +322,18 @@ export const broadcastDoubtAnswered = (doubt) => {
             answeredAt: doubt.answer?.answeredAt || new Date(),
             timestamp: Date.now()
         };
-        // Emit targeted user message and global event
-        io.emit('doubt:answered', payload);
-        io.emit('cms_updated', { type: 'doubts', action: 'answer', data: doubt, timestamp: Date.now() });
+        // Emit to admin room and targeted student room (never leak studentEmail/phone globally)
+        io.to('admin_room').emit('doubt:answered', { ...payload, studentEmail: doubt.studentEmail });
+        if (doubt.studentId) {
+            io.to(`user:${String(doubt.studentId)}`).emit('doubt:answered', payload);
+        }
+        io.emit('cms_updated', { type: 'doubts', action: 'answer', timestamp: Date.now() });
     }
 };
 export const broadcastNewDoubt = (doubt) => {
     if (io) {
-        io.emit('doubt:new', doubt);
-        io.emit('notification:new', {
+        io.to('admin_room').emit('doubt:new', doubt);
+        io.to('admin_room').emit('notification:new', {
             title: `New Doubt Raised by ${doubt.studentName}`,
             description: `${doubt.subject}: "${doubt.question?.slice(0, 80)}..."`,
             type: 'doubt',
@@ -314,7 +341,7 @@ export const broadcastNewDoubt = (doubt) => {
             unread: true,
             meta: doubt
         });
-        io.emit('cms_updated', { type: 'doubts', action: 'create', data: doubt, timestamp: Date.now() });
+        io.emit('cms_updated', { type: 'doubts', action: 'create', timestamp: Date.now() });
     }
 };
 export const broadcastReviewCreated = (review) => {

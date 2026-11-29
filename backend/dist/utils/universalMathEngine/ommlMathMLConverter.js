@@ -129,9 +129,9 @@ function escapeLatexDelimiter(value, side) {
         '}': side === 'left' ? '\\left\\{' : '\\right\\}',
         '|': side === 'left' ? '\\left|' : '\\right|',
         '‖': side === 'left' ? '\\left\\|' : '\\right\\|',
-        '⌈': side === 'left' ? '\\left\\lceil ' : '\\right\\lceil',
+        '⌈': side === 'left' ? '\\left\\lceil ' : '\\right\\rceil',
         '⌉': side === 'left' ? '\\left\\rceil' : '\\right\\rceil',
-        '⌊': side === 'left' ? '\\left\\lfloor ' : '\\right\\rfloor',
+        '⌊': side === 'left' ? '\\left\\lfloor ' : '\\right\\lfloor',
         '⌋': side === 'left' ? '\\left\\rfloor' : '\\right\\rfloor',
         '⟨': side === 'left' ? '\\left\\langle ' : '\\right\\langle',
         '⟩': side === 'left' ? '\\left\\rangle' : '\\right\\rangle',
@@ -216,8 +216,18 @@ export function ommlNodeToLatex(node) {
             const supLatex = exponent ? ommlNodeToLatex(exponent).trim() : '';
             if (!baseLatex || !supLatex)
                 return baseLatex;
-            if (/^(?:['′]|\\prime)$/.test(supLatex))
-                return `${baseLatex}'`;
+            if (/^(?:['′]\s*){1,4}$/.test(supLatex) ||
+                /^″$/.test(supLatex) ||
+                /^‴$/.test(supLatex) ||
+                /^(?:\\prime\s*){1,4}$/.test(supLatex)) {
+                const normalizedPrimes = supLatex
+                    .replace(/‴/g, "'''")
+                    .replace(/″/g, "''")
+                    .replace(/′/g, "'")
+                    .replace(/\\prime/g, "'")
+                    .replace(/\s+/g, '');
+                return `${baseLatex}${normalizedPrimes}`;
+            }
             const op = normalizeOperatorName(baseLatex);
             const trigOperators = new Set(['sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'sinh', 'cosh', 'tanh', 'log', 'ln']);
             if (trigOperators.has(op))
@@ -322,6 +332,10 @@ export function ommlNodeToLatex(node) {
                     end = ')';
                 else if (begin === '[')
                     end = ']';
+                else if (begin === '|')
+                    end = '|';
+                else if (begin === '‖')
+                    end = '‖';
                 else if (begin === '{') {
                     // If it is NOT a cases environment and expressions <= 1, resolve to matching '}'
                     // (prevents set curly braces from disappearing into '\right.')

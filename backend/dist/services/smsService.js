@@ -136,3 +136,108 @@ export const sendFast2SmsOtp = async (rawPhone, otp) => {
         };
     }
 };
+/**
+ * Dispatches an OTP via Fast2SMS Managed OTP API (POST https://www.fast2sms.com/dev/otp/send).
+ */
+export const sendFast2SmsManagedOtp = async (rawPhone) => {
+    const clean10 = normalizeIndianPhone(rawPhone);
+    if (!clean10) {
+        return {
+            success: false,
+            provider: 'fast2sms',
+            error: 'Invalid 10-digit Indian mobile number.'
+        };
+    }
+    const apiKey = (process.env.FAST2SMS_API_KEY || '').trim();
+    if (!apiKey) {
+        return {
+            success: false,
+            provider: 'fast2sms',
+            error: 'SMS service is not configured (FAST2SMS_API_KEY missing).'
+        };
+    }
+    try {
+        const response = await fetch('https://www.fast2sms.com/dev/otp/send', {
+            method: 'POST',
+            headers: {
+                Authorization: apiKey,
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+            },
+            body: JSON.stringify({ mobile: clean10 })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (response.ok && data?.return) {
+            logger.info({ phone: maskIndianPhone(clean10), route: 'otp_api' }, '[SmsService] Fast2SMS Managed OTP sent');
+            return {
+                success: true,
+                provider: 'fast2sms',
+                routeUsed: 'otp_api',
+                messageId: data?.request_id
+            };
+        }
+        const msg = Array.isArray(data?.message)
+            ? data.message.join(', ')
+            : String(data?.message || `Fast2SMS OTP send failed (${response.status})`);
+        return { success: false, provider: 'fast2sms', error: msg };
+    }
+    catch (err) {
+        return {
+            success: false,
+            provider: 'fast2sms',
+            error: err?.message || 'Network error contacting Fast2SMS OTP API'
+        };
+    }
+};
+/**
+ * Verifies an OTP via Fast2SMS Managed OTP API (POST https://www.fast2sms.com/dev/otp/verify).
+ */
+export const verifyFast2SmsManagedOtp = async (rawPhone, otp) => {
+    const clean10 = normalizeIndianPhone(rawPhone);
+    const cleanOtp = String(otp || '').trim();
+    if (!clean10 || !/^\d{4,8}$/.test(cleanOtp)) {
+        return {
+            success: false,
+            statusCode: 400,
+            message: 'Valid 10-digit mobile number and OTP are required.'
+        };
+    }
+    const apiKey = (process.env.FAST2SMS_API_KEY || '').trim();
+    if (!apiKey) {
+        return {
+            success: false,
+            statusCode: 500,
+            message: 'SMS service is not configured (FAST2SMS_API_KEY missing).'
+        };
+    }
+    try {
+        const response = await fetch('https://www.fast2sms.com/dev/otp/verify', {
+            method: 'POST',
+            headers: {
+                Authorization: apiKey,
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+            },
+            body: JSON.stringify({
+                mobile: clean10,
+                otp: cleanOtp
+            })
+        });
+        const data = await response.json().catch(() => ({}));
+        const statusCode = Number(data?.status_code || response.status);
+        const msg = Array.isArray(data?.message)
+            ? data.message.join(', ')
+            : String(data?.message || (response.ok ? 'OTP verified successfully' : 'Invalid OTP'));
+        if (response.ok && data?.return) {
+            return { success: true, statusCode: 200, message: msg };
+        }
+        return { success: false, statusCode, message: msg };
+    }
+    catch (err) {
+        return {
+            success: false,
+            statusCode: 500,
+            message: err?.message || 'Network error verifying OTP with Fast2SMS'
+        };
+    }
+};

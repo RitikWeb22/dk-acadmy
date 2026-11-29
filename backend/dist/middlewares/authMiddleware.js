@@ -20,7 +20,9 @@ export const protect = async (req, res, next) => {
         token = req.query.token;
     }
     if (!token) {
-        if (env.NODE_ENV !== 'production' && req.headers['x-admin-request'] === 'true') {
+        if (env.NODE_ENV === 'development' &&
+            process.env.ALLOW_DEV_ADMIN_BYPASS === 'true' &&
+            req.headers['x-admin-request'] === 'true') {
             req.user = {
                 _id: new mongoose.Types.ObjectId(),
                 id: 'dev_admin_root',
@@ -45,6 +47,10 @@ export const protect = async (req, res, next) => {
         if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(decoded.id)) {
             const user = await User.findById(decoded.id).select('-password');
             if (user) {
+                if (user.isSuspended) {
+                    res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
+                    return;
+                }
                 req.user = user;
                 next();
                 return;
@@ -63,17 +69,6 @@ export const protect = async (req, res, next) => {
         next();
     }
     catch (error) {
-        if (env.NODE_ENV !== 'production' && req.headers['x-admin-request'] === 'true') {
-            req.user = {
-                _id: new mongoose.Types.ObjectId(),
-                id: 'dev_admin_root',
-                role: 'SUPER_ADMIN',
-                name: 'System Administrator',
-                email: 'director@dkacademy.com'
-            };
-            next();
-            return;
-        }
         res.status(401).json({
             success: false,
             message: error?.name === 'TokenExpiredError' ? 'Session expired. Please sign in again.' : 'Invalid authentication token signature.'
@@ -98,10 +93,11 @@ export const optionalProtect = async (req, _res, next) => {
         if (decoded?.id) {
             if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(decoded.id)) {
                 const user = await User.findById(decoded.id).select('-password');
-                if (user) {
+                if (user && !user.isSuspended) {
                     req.user = user;
                     return next();
                 }
+                return next();
             }
             req.user = {
                 _id: decoded.id,

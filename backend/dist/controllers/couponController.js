@@ -91,11 +91,33 @@ export const createCoupon = async (req, res) => {
 export const updateCoupon = async (req, res) => {
     try {
         const id = String(req.params.id);
-        const updates = { ...req.body };
-        if (updates.code) {
-            updates.code = updates.code.trim().toUpperCase();
+        const allowedFields = [
+            'code',
+            'discountType',
+            'discountValue',
+            'label',
+            'description',
+            'usageLimit',
+            'minCoursePrice',
+            'maxDiscountAmount',
+            'applicableCourses',
+            'expiryDate',
+            'isActive'
+        ];
+        const updates = {};
+        for (const key of allowedFields) {
+            if (req.body[key] !== undefined) {
+                updates[key] = req.body[key];
+            }
         }
-        const updated = await Coupon.findOneAndUpdate({ $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { code: id.toUpperCase() }] }, { $set: updates }, { new: true, runValidators: true });
+        if (updates.code !== undefined) {
+            updates.code = String(updates.code).trim().toUpperCase();
+        }
+        if (updates.discountValue !== undefined && Number(updates.discountValue) <= 0) {
+            res.status(400).json({ success: false, message: 'Discount value must be greater than 0' });
+            return;
+        }
+        const updated = await Coupon.findOneAndUpdate({ $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { code: id.toUpperCase() }] }, { $set: updates }, { returnDocument: 'after', runValidators: true });
         if (!updated) {
             res.status(404).json({ success: false, message: 'Coupon not found' });
             return;
@@ -130,7 +152,7 @@ export const validateAndApplyCoupon = async (req, res) => {
             return;
         }
         const formattedCode = String(code).trim().toUpperCase();
-        const coupon = await Coupon.findOne({ code: formattedCode });
+        let coupon = await Coupon.findOne({ code: formattedCode });
         if (!coupon) {
             res.status(404).json({ success: false, message: 'Invalid coupon code. Please check and try again.' });
             return;
@@ -170,10 +192,28 @@ export const validateAndApplyCoupon = async (req, res) => {
         else {
             discountAmount = Math.min(coupon.discountValue, price);
         }
-        // If apply is true (e.g. upon actual successful purchase confirmation), increment usedCount
+        // Only allow mutating usedCount when authenticated and atomically within usageLimit
         if (apply === true) {
-            coupon.usedCount += 1;
-            await coupon.save();
+            if (!req.user) {
+                res.status(401).json({
+                    success: false,
+                    message: 'Authentication required to apply coupon redemption.'
+                });
+                return;
+            }
+            const updatedCoupon = await Coupon.findOneAndUpdate({
+                _id: coupon._id,
+                isActive: true,
+                $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
+            }, { $inc: { usedCount: 1 } }, { returnDocument: 'after' });
+            if (!updatedCoupon) {
+                res.status(400).json({
+                    success: false,
+                    message: `This coupon has reached its maximum limit (${coupon.usageLimit} students). No more redemptions allowed.`
+                });
+                return;
+            }
+            coupon = updatedCoupon;
         }
         res.status(200).json({
             success: true,

@@ -263,7 +263,7 @@ describe('DK Academy JEE — Phase 5: Production Readiness & Distributed Reliabi
   // ==========================================
   describe('Task B: Exam Autosave Consistency & Duplicate Submission Protection', () => {
     test('Autosave rejects with 409 Conflict if exam has already been submitted', async () => {
-      const studentId = `std-submit-guard-${Date.now()}`;
+      const studentId = `guest-submit-guard-${Date.now()}`;
       const submissionId = `sub-guard-${Date.now()}`;
 
       // Create a finalized exam submission
@@ -305,7 +305,7 @@ describe('DK Academy JEE — Phase 5: Production Readiness & Distributed Reliabi
     });
 
     test('Monotonic out-of-order autosave packets are safely ignored', async () => {
-      const studentId = `std-jitter-${Date.now()}`;
+      const studentId = `guest-jitter-${Date.now()}`;
       const now = Date.now();
 
       // Send packet 2 first (newer timestamp)

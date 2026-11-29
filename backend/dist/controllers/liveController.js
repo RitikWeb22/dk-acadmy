@@ -48,27 +48,34 @@ export const getLiveToken = async (req, res) => {
             (isTeacher ? `teacher_${Date.now()}` : `student_${Math.random().toString(36).substring(2, 9)}`);
         const effectiveName = authUser?.name ||
             (isTeacher ? 'Dharmendra Kumar (DK Sir)' : `Student ${effectiveUserId.slice(-4)}`);
+        // Derive targetBatch authoritatively from LiveSession in DB when room exists (prevents client-side batchId bypass)
+        const sessionRecord = await LiveSession.findOne({ roomId }).lean().catch(() => null);
         // Verify batch enrollment for students
         if (!isTeacher) {
-            const targetBatch = batchId || 'all';
+            const targetBatch = sessionRecord?.batchId || batchId || 'all';
             // If batch is specified and not public/demo, check student enrollment
             if (targetBatch !== 'all' && targetBatch !== 'free-demo' && targetBatch !== 'public') {
                 const studentRecord = authUser ||
                     (userId && userId.match(/^[0-9a-fA-F]{24}$/) ? await User.findById(userId) : null);
-                if (studentRecord) {
-                    const enrolledList = studentRecord.enrolledCourses || [];
-                    const isEnrolled = enrolledList.some((c) => {
-                        const cId = typeof c === 'string' ? c : c?.courseId || c?.id;
-                        return cId === targetBatch || cId === 'all-access' || targetBatch.includes(cId);
+                if (!studentRecord) {
+                    res.status(401).json({
+                        success: false,
+                        message: 'Authentication required to enter this live classroom.'
                     });
-                    // If not enrolled in this specific paid batch
-                    if (!isEnrolled && studentRecord.role === 'STUDENT') {
-                        res.status(403).json({
-                            success: false,
-                            message: `Access denied: Student is not enrolled in batch "${targetBatch}". Please complete course enrollment to enter this live classroom.`
-                        });
-                        return;
-                    }
+                    return;
+                }
+                const enrolledList = studentRecord.enrolledCourses || [];
+                const isEnrolled = enrolledList.some((c) => {
+                    const cId = typeof c === 'string' ? c : c?.courseId || c?.id || String(c);
+                    return cId === targetBatch || cId === 'all-access';
+                });
+                // If not enrolled in this specific paid batch
+                if (!isEnrolled && studentRecord.role === 'STUDENT') {
+                    res.status(403).json({
+                        success: false,
+                        message: `Access denied: Student is not enrolled in batch "${targetBatch}". Please complete course enrollment to enter this live classroom.`
+                    });
+                    return;
                 }
             }
         }

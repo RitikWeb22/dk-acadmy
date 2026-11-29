@@ -77,6 +77,7 @@ export const getMongoPoolMetrics = (): MongoPoolMetrics => {
 };
 
 let isReconnecting = false;
+let intentionalDisconnect = false;
 let cmapListenersAttached = false;
 
 const attachCmapListeners = (client: any) => {
@@ -106,6 +107,7 @@ const attachCmapListeners = (client: any) => {
 };
 
 export const connectDB = async (): Promise<void> => {
+  intentionalDisconnect = false;
   const uri = env.MONGO_URI;
 
   const tryConnect = async (targetUri: string) => {
@@ -147,26 +149,29 @@ export const connectDB = async (): Promise<void> => {
     });
 
     mongoose.connection.on('disconnected', () => {
-      console.warn('[MongoDB] Connection lost. Scheduling reconnection...');
-      scheduleReconnect();
+      if (!intentionalDisconnect) {
+        console.warn('[MongoDB] Connection lost. Scheduling reconnection...');
+        scheduleReconnect();
+      }
     });
   }
 };
 
 const scheduleReconnect = () => {
-  if (process.env.NODE_ENV === 'test') return;
+  if (intentionalDisconnect || process.env.NODE_ENV === 'test') return;
   if (isReconnecting) return;
   isReconnecting = true;
   setTimeout(async () => {
     isReconnecting = false;
-    if (mongoose.connection.readyState === 0) {
+    if (!intentionalDisconnect && mongoose.connection.readyState === 0) {
       console.log('[MongoDB] Retrying database connection...');
       await connectDB();
     }
-  }, 5000);
+  }, 5000).unref();
 };
 
 export const disconnectDB = async (): Promise<void> => {
+  intentionalDisconnect = true;
   if (mongoose.connection.readyState !== 0) {
     await mongoose.disconnect();
     console.log('[MongoDB] Connection closed successfully');

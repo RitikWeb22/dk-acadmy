@@ -11,6 +11,7 @@ import { Coupon } from '../models/Coupon.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
 import type { AuthRequest } from '../middlewares/authMiddleware.js';
 import { broadcastPaymentSuccess, broadcastCMSUpdated } from '../sockets/socket.js';
+import { getPagination } from '../utils/sanitize.js';
 
 export const createOrder = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -49,7 +50,15 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
         }
       }
 
-      if (targetItem && targetItem.price > 0) {
+      if (!targetItem) {
+        res.status(404).json({
+          success: false,
+          message: `Requested course or test series ("${courseId}") was not found.`
+        });
+        return;
+      }
+
+      if (targetItem.price > 0) {
         let expectedPrice = targetItem.price;
 
         if (couponCode) {
@@ -89,10 +98,11 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
     const options = {
       amount: Math.round(numericAmount * 100), // convert to paise
       currency: 'INR',
-      receipt: `rcpt_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      receipt: `rcpt_${Date.now()}_${crypto.randomInt(100, 999)}`,
       notes: {
         courseId: courseId || '',
         courseTitle: courseTitle || '',
+        couponCode: couponCode ? String(couponCode).trim().toUpperCase() : '',
         studentId: req.user?._id?.toString() || 'guest'
       }
     };
@@ -111,40 +121,36 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
-    // Persist order in MongoDB
-    try {
-      const cleanContact = studentPhone ? studentPhone.toString().replace(/\D/g, '').slice(-10) : '';
-      const validPhone = cleanContact.length === 10 && cleanContact !== '8287384970' ? cleanContact : undefined;
+    // Persist order in MongoDB (fail fast if persistence fails so paid orders are never orphaned)
+    const cleanContact = studentPhone ? studentPhone.toString().replace(/\D/g, '').slice(-10) : '';
+    const validPhone = cleanContact.length === 10 && cleanContact !== '8287384970' ? cleanContact : undefined;
 
-      await Order.create({
-        orderId: order.id,
-        userId: req.user?._id,
-        studentName: studentName || req.user?.name || 'Student Aspirant',
-        studentEmail: studentEmail || req.user?.email || 'student@dkacademy.com',
-        studentPhone: validPhone || req.user?.phone,
-        courseId: courseId || 'general',
-        courseTitle: courseTitle || 'JEE Academic Cohort',
-        amount: Number(amount),
-        currency: 'INR',
-        status: 'PENDING',
-        paymentGateway: 'Razorpay',
-        notes: options.notes
-      });
+    await Order.create({
+      orderId: order.id,
+      userId: req.user?._id,
+      studentName: studentName || req.user?.name || 'Student Aspirant',
+      studentEmail: studentEmail || req.user?.email || 'student@dkacademy.com',
+      studentPhone: validPhone || req.user?.phone,
+      courseId: courseId || 'general',
+      courseTitle: courseTitle || 'JEE Academic Cohort',
+      amount: Number(amount),
+      currency: 'INR',
+      status: 'PENDING',
+      paymentGateway: 'Razorpay',
+      notes: options.notes
+    });
 
-      // Synchronize real phone number to student user record if missing
-      if (validPhone) {
-        if (req.user && (!req.user.phone || req.user.phone.includes('8287384970'))) {
-          req.user.phone = validPhone;
-          User.findByIdAndUpdate(req.user._id, { phone: validPhone }).catch(() => {});
-        } else if (!req.user && studentEmail) {
-          User.findOneAndUpdate(
-            { email: studentEmail.trim().toLowerCase(), $or: [{ phone: { $exists: false } }, { phone: '' }, { phone: '8287384970' }] },
-            { phone: validPhone }
-          ).catch(() => {});
-        }
+    // Synchronize real phone number to student user record if missing
+    if (validPhone) {
+      if (req.user && (!req.user.phone || req.user.phone.includes('8287384970'))) {
+        req.user.phone = validPhone;
+        User.findByIdAndUpdate(req.user._id, { phone: validPhone }).catch(() => {});
+      } else if (!req.user && studentEmail) {
+        User.findOneAndUpdate(
+          { email: studentEmail.trim().toLowerCase(), $or: [{ phone: { $exists: false } }, { phone: '' }, { phone: '8287384970' }] },
+          { phone: validPhone }
+        ).catch(() => {});
       }
-    } catch (dbErr) {
-      console.error('[Order DB Error]:', dbErr);
     }
 
     res.status(200).json({
@@ -197,12 +203,14 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
-    if (req.user && existingOrder.userId && existingOrder.userId.toString() !== req.user._id.toString()) {
-      res.status(403).json({
-        success: false,
-        message: 'Security violation: Order belongs to a different student account'
-      });
-      return;
+    if (existingOrder.userId) {
+      if (!req.user || existingOrder.userId.toString() !== req.user._id.toString()) {
+        res.status(403).json({
+          success: false,
+          message: 'Security violation: Order belongs to a different student account'
+        });
+        return;
+      }
     }
 
     // 1. Atomically transition Order status in MongoDB to prevent race conditions with Webhooks
@@ -230,6 +238,17 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
     }
     const targetCourseId = currentOrder.courseId || courseId;
     const targetUserId = req.user?._id || currentOrder.userId;
+
+    if (becameSuccessInThisCall && currentOrder.notes?.couponCode) {
+      await Coupon.findOneAndUpdate(
+        {
+          code: String(currentOrder.notes.couponCode).trim().toUpperCase(),
+          isActive: true,
+          $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
+        },
+        { $inc: { usedCount: 1 } }
+      ).catch(() => {});
+    }
 
     if (becameSuccessInThisCall && targetCourseId && targetUserId) {
       const studentToEnroll = (req.user && typeof req.user.save === 'function')
@@ -267,9 +286,9 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
       orderId: razorpay_order_id,
       paymentId: razorpay_payment_id,
       courseId: targetCourseId,
-      studentName: existingOrder.studentName || req.user?.name || 'Enrolled Student',
-      studentEmail: existingOrder.studentEmail || req.user?.email || 'student@dkacademy.com',
-      amount: existingOrder.amount || 0,
+      studentName: currentOrder.studentName || req.user?.name || 'Enrolled Student',
+      studentEmail: currentOrder.studentEmail || req.user?.email || 'student@dkacademy.com',
+      amount: currentOrder.amount || 0,
       status: 'SUCCESS',
       timestamp: Date.now()
     });
@@ -281,7 +300,7 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
       success: true,
       message: 'Payment verified and enrollment confirmed',
       paymentId: razorpay_payment_id,
-      order: existingOrder
+      order: currentOrder
     });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
@@ -371,6 +390,16 @@ export const handleRazorpayWebhook = async (req: Request, res: Response): Promis
         const order = transitionResult || (await Order.findOne({ orderId }));
 
         // Only increment enrolment count if this webhook call successfully transitioned the order to SUCCESS
+        if (transitionResult && order?.notes?.couponCode) {
+          await Coupon.findOneAndUpdate(
+            {
+              code: String(order.notes.couponCode).trim().toUpperCase(),
+              isActive: true,
+              $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
+            },
+            { $inc: { usedCount: 1 } }
+          ).catch(() => {});
+        }
         if (transitionResult && order?.userId && order?.courseId) {
           await User.findByIdAndUpdate(order.userId, {
             $addToSet: { enrolledCourses: order.courseId }
@@ -464,11 +493,11 @@ export const getOrdersList = async (req: Request, res: Response): Promise<void> 
       filter.courseId = courseId;
     }
 
-    const skip = (Number(page) - 1) * Number(limit);
+    const { page: safePage, limit: safeLimit, skip } = getPagination(page, limit, 50, 100);
     const orders = await Order.find(filter)
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(Number(limit));
+      .limit(safeLimit);
 
     const total = await Order.countDocuments(filter);
 
@@ -499,8 +528,8 @@ export const getOrdersList = async (req: Request, res: Response): Promise<void> 
       data: orders,
       pagination: {
         total,
-        page: Number(page),
-        pages: Math.ceil(total / Number(limit))
+        page: safePage,
+        pages: Math.ceil(total / safeLimit)
       },
       summary: {
         totalGrossRevenue: stats?.totalGrossRevenue || 0,

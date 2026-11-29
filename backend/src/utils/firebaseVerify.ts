@@ -47,12 +47,14 @@ export const verifyFirebaseIdToken = async (
     throw new Error('Invalid Firebase verification token.');
   }
 
-  const configuredProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
-  const projectId = configuredProjectId || String(decodedComplete.payload.aud).trim();
+  const configuredProjectId =
+    process.env.FIREBASE_PROJECT_ID?.trim() ||
+    process.env.VITE_FIREBASE_PROJECT_ID?.trim();
 
-  if (!projectId) {
-    throw new Error('Firebase project ID is missing.');
+  if (!configuredProjectId) {
+    throw new Error('Firebase Phone Auth is not configured on the server (FIREBASE_PROJECT_ID missing).');
   }
+  const projectId = configuredProjectId;
 
   let certs = await fetchGooglePublicCerts();
   let cert = certs[decodedComplete.header.kid];

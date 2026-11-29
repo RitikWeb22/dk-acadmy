@@ -148,12 +148,38 @@ export const uploadMedia = async (req, res) => {
         // -------------------------------------------------------------
         // CASE 2: Base64 / Remote URL (req.body.file)
         // -------------------------------------------------------------
-        if (!file) {
+        if (!file || typeof file !== 'string') {
             res.status(400).json({
                 success: false,
                 message: 'Please provide a file to upload (via form-data file or base64 file string).'
             });
             return;
+        }
+        // Restrict string uploads to valid data URIs or public https URLs (prevent local file / SSRF injection)
+        const isDataUri = file.startsWith('data:');
+        if (!isDataUri) {
+            let isSafeHttps = false;
+            try {
+                const u = new URL(file);
+                const h = u.hostname.toLowerCase();
+                isSafeHttps =
+                    u.protocol === 'https:' &&
+                        h !== 'localhost' &&
+                        !h.startsWith('127.') &&
+                        !h.startsWith('10.') &&
+                        !h.startsWith('192.168.') &&
+                        !h.startsWith('169.254.');
+            }
+            catch {
+                isSafeHttps = false;
+            }
+            if (!isSafeHttps) {
+                res.status(400).json({
+                    success: false,
+                    message: 'Invalid file payload: must be a base64 data URI or public HTTPS URL.'
+                });
+                return;
+            }
         }
         const uploadOptions = {
             folder: folder || 'dk-academy',
@@ -210,7 +236,7 @@ export const uploadMedia = async (req, res) => {
                         fs.mkdirSync(uploadsDir, { recursive: true });
                     }
                     const filePath = path.join(uploadsDir, filename);
-                    if (!path.resolve(filePath).startsWith(uploadsDir)) {
+                    if (!path.resolve(filePath).startsWith(uploadsDir + path.sep)) {
                         res.status(400).json({ success: false, message: 'Invalid target path' });
                         return;
                     }
@@ -272,12 +298,20 @@ export const deleteMedia = async (req, res) => {
             res.status(400).json({ success: false, message: 'Invalid file path or public ID format' });
             return;
         }
-        if (storage === 'local' || publicId.startsWith('dk_')) {
+        if (storage === 'local' ||
+            publicId.startsWith('dk_') ||
+            publicId.startsWith('syllabus-') ||
+            /^[0-9a-f-]{36}\./i.test(publicId)) {
             const sanitizedFileName = path.basename(publicId);
-            const baseUploadDir = path.resolve(process.cwd(), 'public', 'uploads');
-            const localPath = path.join(baseUploadDir, sanitizedFileName);
-            if (path.resolve(localPath).startsWith(baseUploadDir) && fs.existsSync(localPath)) {
-                fs.unlinkSync(localPath);
+            const candidateDirs = [
+                path.resolve(process.cwd(), 'backend', 'public', 'uploads'),
+                path.resolve(process.cwd(), 'public', 'uploads')
+            ];
+            for (const baseUploadDir of candidateDirs) {
+                const localPath = path.join(baseUploadDir, sanitizedFileName);
+                if (path.resolve(localPath).startsWith(baseUploadDir + path.sep) && fs.existsSync(localPath)) {
+                    fs.unlinkSync(localPath);
+                }
             }
             res.status(200).json({
                 success: true,

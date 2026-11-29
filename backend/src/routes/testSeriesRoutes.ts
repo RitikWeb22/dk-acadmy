@@ -94,9 +94,11 @@ router.post(
   unlockTestSeries
 );
 
-// Mathematical KaTeX formatting utility
+// Mathematical KaTeX formatting utility (Staff/Admin protected to protect Gemini API quota)
 router.post(
   '/ai-format-math',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
   formatMathWithAi
 );
 

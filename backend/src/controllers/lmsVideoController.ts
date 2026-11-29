@@ -124,8 +124,20 @@ export const lmsVideoController = {
 
       const index = parseInt(chunkIndex, 10);
       const total = parseInt(totalChunks, 10);
+      const safeUploadId = path.basename(String(uploadId)).replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!safeUploadId || isNaN(index) || isNaN(total) || index < 0 || total < 1 || index >= total) {
+        if (file.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+        res.status(400).json({ success: false, message: 'Invalid chunk uploadId or indices' });
+        return;
+      }
 
-      const tempDir = path.join(process.cwd(), 'storage', 'private', 'chunks', uploadId);
+      const baseChunkDir = path.resolve(process.cwd(), 'storage', 'private', 'chunks');
+      const tempDir = path.join(baseChunkDir, safeUploadId);
+      if (!path.resolve(tempDir).startsWith(baseChunkDir + path.sep)) {
+        if (file.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+        res.status(400).json({ success: false, message: 'Invalid chunk directory' });
+        return;
+      }
       if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
 
       const chunkFilePath = path.join(tempDir, `chunk_${index}`);
@@ -165,24 +177,28 @@ export const lmsVideoController = {
           metadata: metaJson.metadata || {}
         };
 
-        // Reassemble chunks
+        // Reassemble chunks and wait for writeStream flush before transcoding
         const rawDir = path.join(process.cwd(), 'storage', 'private', 'raw-videos');
         if (!fs.existsSync(rawDir)) fs.mkdirSync(rawDir, { recursive: true });
 
         const videoId = new (await import('mongoose')).default.Types.ObjectId().toString();
-        const extension = path.extname(metaJson.originalName) || '.mp4';
+        const extension = path.extname(path.basename(metaJson.originalName || 'video.mp4')) || '.mp4';
         const finalFilePath = path.join(rawDir, `${videoId}${extension}`);
         const writeStream = fs.createWriteStream(finalFilePath);
 
-        for (let i = 0; i < total; i++) {
-          const partPath = path.join(tempDir, `chunk_${i}`);
-          if (fs.existsSync(partPath)) {
-            const data = fs.readFileSync(partPath);
-            writeStream.write(data);
-            try { fs.unlinkSync(partPath); } catch (_) {}
+        await new Promise<void>((resolve, reject) => {
+          writeStream.on('finish', () => resolve());
+          writeStream.on('error', (err) => reject(err));
+          for (let i = 0; i < total; i++) {
+            const partPath = path.join(tempDir, `chunk_${i}`);
+            if (fs.existsSync(partPath)) {
+              const data = fs.readFileSync(partPath);
+              writeStream.write(data);
+              try { fs.unlinkSync(partPath); } catch (_) {}
+            }
           }
-        }
-        writeStream.end();
+          writeStream.end();
+        });
 
         // Cleanup temp chunk dir
         try {
@@ -264,8 +280,9 @@ export const lmsVideoController = {
       // Feature A: Course-based Access Control
       let hasAccess = false;
 
-      // 1. Check if user is staff/admin
-      if (['ADMIN', 'SUPER_ADMIN', 'CMS_MANAGER', 'LEAD_MANAGER'].includes(user.role)) {
+      // 1. Check if user is staff/admin/faculty
+      const normalizedRole = String(user.role || '').toUpperCase();
+      if (['ADMIN', 'SUPER_ADMIN', 'CMS_MANAGER', 'LEAD_MANAGER', 'TEACHER'].includes(normalizedRole)) {
         hasAccess = true;
       }
 
@@ -354,8 +371,7 @@ export const lmsVideoController = {
       const playbackToken = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '15m' });
 
       // Unmasked user email for forensic anti-piracy dynamic watermark (Feature C)
-      const isInternalEmail = user.email && (user.email.includes('ritikweb30') || user.email.includes('royr21035'));
-      const watermarkEmail = isInternalEmail ? 'student@dkacademyjee.com' : user.email;
+      const watermarkEmail = user.email || user.phone || 'student@dkacademyjee.com';
 
       res.status(200).json({
         success: true,
@@ -406,7 +422,7 @@ export const lmsVideoController = {
       const vId = path.basename(String(req.params.videoId));
       const playlistPath = path.join(baseHlsDir, vId, 'master.m3u8');
 
-      if (!path.resolve(playlistPath).startsWith(baseHlsDir) || !fs.existsSync(playlistPath)) {
+      if (!path.resolve(playlistPath).startsWith(baseHlsDir + path.sep) || !fs.existsSync(playlistPath)) {
         res.status(404).json({ success: false, message: 'HLS master playlist not found or still processing' });
         return;
       }
@@ -447,15 +463,24 @@ export const lmsVideoController = {
         return;
       }
 
+      let decoded: any;
       try {
-        jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+        decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
       } catch (err) {
         res.status(403).json({ success: false, message: 'Forbidden: Playback token expired or invalid' });
         return;
       }
 
+      if (decoded?.sessionId) {
+        const session = await PlaybackSession.findOne({ sessionId: decoded.sessionId });
+        if (session && session.revoked) {
+          res.status(403).json({ success: false, message: 'Session terminated: Another device is currently playing' });
+          return;
+        }
+      }
+
       const filePath = path.join(baseHlsDir, vId, pName);
-      if (!path.resolve(filePath).startsWith(baseHlsDir) || !fs.existsSync(filePath)) {
+      if (!path.resolve(filePath).startsWith(baseHlsDir + path.sep) || !fs.existsSync(filePath)) {
         res.status(404).json({ success: false, message: 'Variant playlist not found' });
         return;
       }
@@ -496,15 +521,24 @@ export const lmsVideoController = {
         return;
       }
 
+      let decoded: any;
       try {
-        jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+        decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
       } catch (err) {
         res.status(403).json({ success: false, message: 'Forbidden: Segment authorization expired' });
         return;
       }
 
+      if (decoded?.sessionId) {
+        const session = await PlaybackSession.findOne({ sessionId: decoded.sessionId });
+        if (session && session.revoked) {
+          res.status(403).json({ success: false, message: 'Session terminated: Another device is currently playing' });
+          return;
+        }
+      }
+
       const segmentPath = path.join(baseHlsDir, vId, sName);
-      if (!path.resolve(segmentPath).startsWith(baseHlsDir) || !fs.existsSync(segmentPath)) {
+      if (!path.resolve(segmentPath).startsWith(baseHlsDir + path.sep) || !fs.existsSync(segmentPath)) {
         res.status(404).json({ success: false, message: 'Video segment not found' });
         return;
       }

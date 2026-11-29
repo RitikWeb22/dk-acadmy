@@ -831,8 +831,8 @@ export function reconstructLinearEquation(input) {
             text = reconstructFractions(text);
         }
         // Brace unbraced \sqrt or \frac in superscripts/subscripts
-        text = text.replace(/([\^_])\s*(\\sqrt(?:\[[^\]]*\])?\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})/g, '$1{$2}');
-        text = text.replace(/([\^_])\s*(\\(?:d?frac)\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})/g, '$1{$2}');
+        text = text.replace(/([\^_])\s*(\\sqrt(?:\[[^\]\r\n]*\])?\{[^{}\r\n]+\})/g, '$1{$2}');
+        text = text.replace(/([\^_])\s*(\\(?:d?frac)\{[^{}\r\n]+\}\{[^{}\r\n]+\})/g, '$1{$2}');
         // Strip leftover Word linear formatting tokens
         text = text.replace(/[█■┤□▒]/g, '');
         return text.trim();
@@ -867,8 +867,8 @@ export function reconstructLinearEquation(input) {
     // 10. Fractions
     text = reconstructFractions(text);
     // 10.5 Ensure \sqrt and \frac in superscripts/subscripts are braced
-    text = text.replace(/([\^_])\s*(\\sqrt(?:\[[^\]]*\])?\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})/g, '$1{$2}');
-    text = text.replace(/([\^_])\s*(\\(?:d?frac)\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})/g, '$1{$2}');
+    text = text.replace(/([\^_])\s*(\\sqrt(?:\[[^\]\r\n]*\])?\{[^{}\r\n]+\})/g, '$1{$2}');
+    text = text.replace(/([\^_])\s*(\\(?:d?frac)\{[^{}\r\n]+\}\{[^{}\r\n]+\})/g, '$1{$2}');
     // 10.55 Ensure any unbraced \sqrt commands have valid braces (fixes "Missing radicand argument for \sqrt")
     text = text.replace(/\\sqrt(?:\s*\[([^\]]*)\])?\s*(?!\{)(?!\[)([a-zA-Z0-9\u0370-\u03FF]+|\\[a-zA-Z]+)/g, (_m, deg, tok) => deg ? `\\sqrt[${deg}]{${tok}}` : `\\sqrt{${tok}}`);
     text = text.replace(/\\sqrt(?:\s*\[([^\]]*)\])?\s*(?!\{|\[|\s*[a-zA-Z0-9\\])([^\s\$\\\{\}\(\)\[\]]+)/g, (_m, deg, tok) => deg ? `\\sqrt[${deg}]{${tok}}` : `\\sqrt{${tok}}`);

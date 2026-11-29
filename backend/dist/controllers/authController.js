@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
@@ -10,7 +11,7 @@ import { Order } from '../models/Order.js';
 import { broadcastStudentRegistered } from '../sockets/socket.js';
 import { generateStudentId, generateTeacherId } from '../utils/uuid.js';
 import { sendPasswordResetOtpEmail } from '../services/emailService.js';
-import { sendFast2SmsOtp, normalizeIndianPhone, maskIndianPhone } from '../services/smsService.js';
+import { sendFast2SmsOtp, sendFast2SmsManagedOtp, verifyFast2SmsManagedOtp, normalizeIndianPhone, maskIndianPhone } from '../services/smsService.js';
 import { verifyFirebaseIdToken } from '../utils/firebaseVerify.js';
 import { logger } from '../config/logger.js';
 const generateToken = (id, role) => {
@@ -39,7 +40,7 @@ export const register = async (req, res) => {
         if (cleanEmail) {
             const userExists = await User.findOne({ email: cleanEmail });
             if (userExists) {
-                res.status(400).json({ success: false, message: 'An account is already registered with this email address.' });
+                res.status(400).json({ success: false, message: 'An account already exists with this email address.' });
                 return;
             }
         }
@@ -120,6 +121,11 @@ export const googleAuth = async (req, res) => {
                 return;
             }
             googleUser = (await googleRes.json());
+            const expectedGoogleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim();
+            if (expectedGoogleClientId && googleUser?.aud && googleUser.aud !== expectedGoogleClientId) {
+                res.status(401).json({ success: false, message: 'Google token audience mismatch.' });
+                return;
+            }
         }
         else if (accessToken) {
             // 2. Or verify Access Token via Google UserInfo endpoint
@@ -136,9 +142,17 @@ export const googleAuth = async (req, res) => {
             res.status(400).json({ success: false, message: 'Could not retrieve verified email from Google.' });
             return;
         }
+        if (googleUser.email_verified === false || googleUser.email_verified === 'false') {
+            res.status(403).json({ success: false, message: 'Google account email is not verified.' });
+            return;
+        }
         const cleanEmail = googleUser.email.trim().toLowerCase();
         let user = await User.findOne({ email: cleanEmail });
         if (user) {
+            if (user.isSuspended) {
+                res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
+                return;
+            }
             // Existing user: Link googleId and avatar if not present
             let needsSave = false;
             if (!user.googleId && googleUser.sub) {
@@ -224,7 +238,8 @@ export const login = async (req, res) => {
             res.status(400).json({ success: false, message: genericErrorMessage });
             return;
         }
-        const cleanDigits = rawLookup.replace(/\D/g, '').slice(-10);
+        const isPhoneInput = /^\+?[\d\s\-()]{10,16}$/.test(rawLookup);
+        const cleanDigits = isPhoneInput ? rawLookup.replace(/\D/g, '').slice(-10) : '';
         const cleanEmail = rawLookup.toLowerCase();
         // Query by either email address, mobile number, or student ID
         const queryConditions = [];
@@ -246,6 +261,10 @@ export const login = async (req, res) => {
         const user = await User.findOne({ $or: queryConditions }).select('+password');
         if (!user) {
             res.status(401).json({ success: false, message: genericErrorMessage });
+            return;
+        }
+        if (user.isSuspended) {
+            res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
             return;
         }
         // Check account lockout
@@ -324,6 +343,13 @@ export const adminLogin = async (req, res) => {
             res.status(401).json({ success: false, message: genericErrorMessage });
             return;
         }
+        if (user.isSuspended) {
+            res.status(403).json({
+                success: false,
+                message: 'Your administrative account has been suspended. Please contact a Super Administrator.'
+            });
+            return;
+        }
         // Check account lockout
         if (user.lockUntil && user.lockUntil.getTime() > Date.now()) {
             const remainingMinutes = Math.ceil((user.lockUntil.getTime() - Date.now()) / (60 * 1000));
@@ -334,15 +360,7 @@ export const adminLogin = async (req, res) => {
             });
             return;
         }
-        let isMatch = await user.comparePassword(password);
-        // Backward-compatible fallback for director DK Sir if transitioning between admin@123 and admin@1234
-        if (!isMatch && user.email === 'dharmendra@dkacademy.com') {
-            if (['admin@1234', 'admin@123'].includes(password)) {
-                isMatch = true;
-                user.password = password;
-                await user.save();
-            }
-        }
+        const isMatch = await user.comparePassword(password);
         if (!isMatch) {
             const currentAttempts = (user.failedLoginAttempts || 0) + 1;
             const updates = { failedLoginAttempts: currentAttempts };
@@ -419,6 +437,10 @@ export const updateProfile = async (req, res) => {
     try {
         if (!req.user) {
             res.status(401).json({ success: false, message: 'Unauthorized' });
+            return;
+        }
+        if (typeof req.user.save !== 'function') {
+            res.status(401).json({ success: false, message: 'Authenticated user record not found in database.' });
             return;
         }
         // 1. Email update handling
@@ -610,10 +632,11 @@ export const createStudentByAdmin = async (req, res) => {
             return;
         }
         const cleanPhone = phone && phone.trim() ? phone.trim().replace(/\D/g, '').slice(-10) : '';
+        const initialPassword = crypto.randomBytes(9).toString('base64url');
         const student = await User.create({
             name: name.trim(),
             email: email.trim().toLowerCase(),
-            password: 'studentpassword123',
+            password: initialPassword,
             phone: cleanPhone.length === 10 ? cleanPhone : undefined,
             targetClass: targetClass || 'Class 11',
             targetYear: targetYear || 'Target JEE 2028',
@@ -677,9 +700,10 @@ export const updateStudentByAdmin = async (req, res) => {
         res.status(500).json({ success: false, message: error.message || 'Failed to update student' });
     }
 };
+const VALID_STAFF_ROLES = new Set(['TEACHER', 'COUNSELOR', 'LEAD_MANAGER', 'CMS_MANAGER', 'ADMIN', 'SUPER_ADMIN']);
 export const createStaffByAdmin = async (req, res) => {
     try {
-        const { name, email, phone, role = 'TEACHER', department, specialization, password } = req.body;
+        const { name, email, phone, role = 'TEACHER', department, designation, specialization, password } = req.body;
         if (!name || !email) {
             res.status(400).json({ success: false, message: 'Name and email are required' });
             return;
@@ -690,14 +714,13 @@ export const createStaffByAdmin = async (req, res) => {
             res.status(400).json({ success: false, message: 'Staff member with this email already exists' });
             return;
         }
-        const initialPassword = password && password.trim().length >= 6 ? password.trim() : 'staffpassword123';
-        const normalizedRole = role.toUpperCase() === 'ADMIN'
-            ? 'ADMIN'
-            : role.toUpperCase() === 'SUPER_ADMIN'
-                ? 'SUPER_ADMIN'
-                : 'TEACHER';
-        const callerRole = req.user?.role;
-        if ((normalizedRole === 'ADMIN' || normalizedRole === 'SUPER_ADMIN') && callerRole !== 'SUPER_ADMIN') {
+        const initialPassword = password && String(password).trim().length >= 6
+            ? String(password).trim()
+            : crypto.randomBytes(9).toString('base64url');
+        const requestedRole = String(role || 'TEACHER').toUpperCase().replace(/[\s-]+/g, '_');
+        const normalizedRole = VALID_STAFF_ROLES.has(requestedRole) ? requestedRole : 'TEACHER';
+        const callerRole = String(req.user?.role || '').toUpperCase();
+        if ((normalizedRole === 'ADMIN' || normalizedRole === 'SUPER_ADMIN') && callerRole !== 'SUPER_ADMIN' && callerRole !== 'DIRECTOR') {
             res.status(403).json({
                 success: false,
                 message: 'Forbidden: Only SUPER_ADMIN can create an ADMIN or SUPER_ADMIN account'
@@ -708,7 +731,9 @@ export const createStaffByAdmin = async (req, res) => {
             name: name.trim(),
             email: cleanEmail,
             password: initialPassword,
-            phone: phone?.trim() || '+91 98112 34567',
+            phone: phone?.trim() || undefined,
+            designation: designation?.trim() || specialization?.trim() || undefined,
+            department: department?.trim() || undefined,
             role: normalizedRole,
             teacherId: generateTeacherId()
         });
@@ -858,7 +883,7 @@ export const updateStaffByAdmin = async (req, res) => {
         if (phone)
             staff.phone = phone.trim();
         if (role) {
-            const targetRole = role.toUpperCase();
+            const targetRole = String(role).toUpperCase().replace(/[\s-]+/g, '_');
             if ((targetRole === 'SUPER_ADMIN' || targetRole === 'ADMIN') && !isSuperAdmin) {
                 res.status(403).json({
                     success: false,
@@ -866,7 +891,14 @@ export const updateStaffByAdmin = async (req, res) => {
                 });
                 return;
             }
-            staff.role = targetRole === 'ADMIN' ? 'ADMIN' : targetRole === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'TEACHER';
+            if (!VALID_STAFF_ROLES.has(targetRole)) {
+                res.status(400).json({
+                    success: false,
+                    message: `Invalid staff role "${role}"`
+                });
+                return;
+            }
+            staff.role = targetRole;
         }
         if (password && password.trim().length >= 6) {
             staff.password = password.trim();
@@ -983,6 +1015,13 @@ export const forgotPassword = async (req, res) => {
             });
             return;
         }
+        if (user.isSuspended) {
+            res.status(403).json({
+                success: false,
+                message: 'Your account has been suspended. Please contact support.'
+            });
+            return;
+        }
         // Cooldown check: prevent requesting more than once every 45 seconds
         if (user.resetPasswordExpires &&
             user.resetPasswordExpires.getTime() - Date.now() > 9 * 60 * 1000 + 15 * 1000) {
@@ -993,32 +1032,53 @@ export const forgotPassword = async (req, res) => {
             return;
         }
         // Generate cryptographically secure 6-digit numeric OTP
-        const rawOtp = Math.floor(100000 + Math.random() * 900000).toString();
+        const rawOtp = crypto.randomInt(100000, 1000000).toString();
         // Hash OTP before storing in database
         const salt = await bcrypt.genSalt(10);
         const hashedOtp = await bcrypt.hash(rawOtp, salt);
         const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes expiry
-        user.resetPasswordOtp = hashedOtp;
-        user.resetPasswordExpires = expiresAt;
-        user.resetPasswordAttempts = 0;
-        await user.save();
         if (channel === 'sms') {
-            await PhoneOtp.findOneAndUpdate({ phone: value, purpose: 'FORGOT_PASSWORD' }, {
-                $set: {
-                    otpHash: hashedOtp,
-                    attempts: 0,
-                    verified: false,
-                    expiresAt
+            const managedRes = await sendFast2SmsManagedOtp(value);
+            if (managedRes.success) {
+                user.resetPasswordOtp = '__FAST2SMS_MANAGED__';
+                user.resetPasswordExpires = expiresAt;
+                user.resetPasswordAttempts = 0;
+                await user.save();
+                await PhoneOtp.findOneAndUpdate({ phone: value, purpose: 'FORGOT_PASSWORD' }, {
+                    $set: {
+                        otpHash: '__FAST2SMS_MANAGED__',
+                        attempts: 0,
+                        verified: false,
+                        expiresAt
+                    }
+                }, { upsert: true }).catch((e) => logger.warn({ err: e?.message }, '[PhoneOtp] Upsert warning'));
+            }
+            else {
+                const smsResult = await sendFast2SmsOtp(value, rawOtp);
+                if (!smsResult.success) {
+                    const rawErr = smsResult.error || managedRes.error || '';
+                    logger.error({ err: rawErr, phone: maskIndianPhone(value) }, '[Auth] Fast2SMS OTP dispatch failed');
+                    const isVendorBillingOrConfigError = /100\s*inr|transaction|api\s*route|api\s*key|authorization|insufficient|balance|wallet|recharge|blacklisted|dlt/i.test(rawErr);
+                    res.status(502).json({
+                        success: false,
+                        message: !rawErr || isVendorBillingOrConfigError
+                            ? 'Mobile SMS OTP service is temporarily unavailable. Please try recovering with your registered email address.'
+                            : rawErr
+                    });
+                    return;
                 }
-            }, { upsert: true }).catch((e) => logger.warn({ err: e?.message }, '[PhoneOtp] Upsert warning'));
-            const smsResult = await sendFast2SmsOtp(value, rawOtp);
-            if (!smsResult.success) {
-                logger.error({ err: smsResult.error, phone: maskIndianPhone(value) }, '[Auth] Fast2SMS OTP dispatch failed');
-                res.status(502).json({
-                    success: false,
-                    message: smsResult.error || 'Failed to send SMS OTP via Fast2SMS. Please try again or use email recovery.'
-                });
-                return;
+                user.resetPasswordOtp = hashedOtp;
+                user.resetPasswordExpires = expiresAt;
+                user.resetPasswordAttempts = 0;
+                await user.save();
+                await PhoneOtp.findOneAndUpdate({ phone: value, purpose: 'FORGOT_PASSWORD' }, {
+                    $set: {
+                        otpHash: hashedOtp,
+                        attempts: 0,
+                        verified: false,
+                        expiresAt
+                    }
+                }, { upsert: true }).catch((e) => logger.warn({ err: e?.message }, '[PhoneOtp] Upsert warning'));
             }
             const maskedPhone = maskIndianPhone(value);
             res.status(200).json({
@@ -1033,6 +1093,10 @@ export const forgotPassword = async (req, res) => {
             });
             return;
         }
+        user.resetPasswordOtp = hashedOtp;
+        user.resetPasswordExpires = expiresAt;
+        user.resetPasswordAttempts = 0;
+        await user.save();
         const targetEmail = user.email || value;
         // Send email via Nodemailer
         const emailResult = await sendPasswordResetOtpEmail(targetEmail, user.name, rawOtp);
@@ -1077,6 +1141,10 @@ export const verifyResetOtp = async (req, res) => {
             });
             return;
         }
+        if (user.isSuspended) {
+            res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
+            return;
+        }
         // Check expiration
         if (user.resetPasswordExpires.getTime() < Date.now()) {
             res.status(400).json({
@@ -1098,16 +1166,33 @@ export const verifyResetOtp = async (req, res) => {
             return;
         }
         // Verify OTP
-        const isOtpValid = await bcrypt.compare(cleanOtp, user.resetPasswordOtp);
-        if (!isOtpValid) {
-            user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
-            await user.save();
-            const remainingAttempts = 5 - user.resetPasswordAttempts;
-            res.status(400).json({
-                success: false,
-                message: `Incorrect recovery code. ${remainingAttempts} attempt${remainingAttempts === 1 ? '' : 's'} remaining.`
-            });
-            return;
+        if (channel === 'sms' && user.resetPasswordOtp === '__FAST2SMS_MANAGED__') {
+            const verifyRes = await verifyFast2SmsManagedOtp(value, cleanOtp);
+            if (!verifyRes.success) {
+                user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
+                await user.save();
+                res.status(verifyRes.statusCode === 404 ? 404 : 400).json({
+                    success: false,
+                    message: verifyRes.message || 'Invalid OTP'
+                });
+                return;
+            }
+            const salt = await bcrypt.genSalt(10);
+            const verifiedHash = await bcrypt.hash(cleanOtp, salt);
+            await PhoneOtp.findOneAndUpdate({ phone: value, purpose: 'FORGOT_PASSWORD' }, { $set: { verified: true, otpHash: verifiedHash } }).catch(() => { });
+        }
+        else {
+            const isOtpValid = await bcrypt.compare(cleanOtp, user.resetPasswordOtp);
+            if (!isOtpValid) {
+                user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
+                await user.save();
+                const remainingAttempts = 5 - user.resetPasswordAttempts;
+                res.status(400).json({
+                    success: false,
+                    message: `Incorrect recovery code. ${remainingAttempts} attempt${remainingAttempts === 1 ? '' : 's'} remaining.`
+                });
+                return;
+            }
         }
         res.status(200).json({
             success: true,
@@ -1147,6 +1232,10 @@ export const resetPassword = async (req, res) => {
             });
             return;
         }
+        if (user.isSuspended) {
+            res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
+            return;
+        }
         if (user.resetPasswordExpires.getTime() < Date.now()) {
             res.status(400).json({
                 success: false,
@@ -1154,11 +1243,50 @@ export const resetPassword = async (req, res) => {
             });
             return;
         }
-        // Verify OTP again
-        const isOtpValid = await bcrypt.compare(cleanOtp, user.resetPasswordOtp);
-        if (!isOtpValid) {
-            res.status(400).json({ success: false, message: 'Invalid recovery code.' });
+        // Enforce attempt lockout on resetPassword as well (prevents direct OTP brute-force bypassing verifyResetOtp)
+        if ((user.resetPasswordAttempts || 0) >= 5) {
+            user.resetPasswordOtp = undefined;
+            user.resetPasswordExpires = undefined;
+            user.resetPasswordAttempts = 0;
+            await user.save();
+            res.status(429).json({
+                success: false,
+                message: 'Too many incorrect attempts. Recovery session cancelled. Please request a new code.'
+            });
             return;
+        }
+        // Verify OTP again
+        if (channel === 'sms' && user.resetPasswordOtp === '__FAST2SMS_MANAGED__') {
+            const phoneOtpDoc = await PhoneOtp.findOne({ phone: value, purpose: 'FORGOT_PASSWORD' });
+            const alreadyVerified = phoneOtpDoc?.verified &&
+                phoneOtpDoc.otpHash !== '__FAST2SMS_MANAGED__' &&
+                (await bcrypt.compare(cleanOtp, phoneOtpDoc.otpHash));
+            if (!alreadyVerified) {
+                const verifyRes = await verifyFast2SmsManagedOtp(value, cleanOtp);
+                if (!verifyRes.success) {
+                    user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
+                    await user.save();
+                    res.status(verifyRes.statusCode === 404 ? 404 : 400).json({
+                        success: false,
+                        message: verifyRes.message || 'Invalid recovery code.'
+                    });
+                    return;
+                }
+            }
+            await PhoneOtp.deleteOne({ phone: value, purpose: 'FORGOT_PASSWORD' }).catch(() => { });
+        }
+        else {
+            const isOtpValid = await bcrypt.compare(cleanOtp, user.resetPasswordOtp);
+            if (!isOtpValid) {
+                user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
+                await user.save();
+                const remainingAttempts = Math.max(0, 5 - user.resetPasswordAttempts);
+                res.status(400).json({
+                    success: false,
+                    message: `Invalid recovery code. ${remainingAttempts} attempt${remainingAttempts === 1 ? '' : 's'} remaining.`
+                });
+                return;
+            }
         }
         // Set new password
         user.password = finalPassword;

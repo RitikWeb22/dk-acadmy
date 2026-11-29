@@ -20,11 +20,6 @@ node_modules/
 /public/
 /.github/
 
-# Root markdown documentation (except README.md)
-*.md
-!README.md
-!backend/**/*.md
-
 # Temporary root scripts
 db.js
 index.js

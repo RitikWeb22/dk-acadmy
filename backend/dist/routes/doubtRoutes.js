@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDoubts, createDoubt, answerDoubt, updateDoubtStatus, deleteDoubt, toggleLikeDoubt } from '../controllers/doubtController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, authorize, optionalProtect } from '../middlewares/authMiddleware.js';
 import { validate, idParamSchema } from '../middlewares/validateMiddleware.js';
 const router = Router();
 const createDoubtSchema = z
@@ -37,9 +37,9 @@ const answerDoubtSchema = z
     path: ['answerText']
 });
 // Retrieve doubts (admin & student view)
-router.get('/', getDoubts);
+router.get('/', optionalProtect, getDoubts);
 // Student submits doubt
-router.post('/', validate({ body: createDoubtSchema }), createDoubt);
+router.post('/', optionalProtect, validate({ body: createDoubtSchema }), createDoubt);
 // Like doubt
 router.put('/:id/like', validate({ params: idParamSchema }), toggleLikeDoubt);
 // Admin & Faculty answers doubt (broadcasts real-time Socket.IO notification to student)

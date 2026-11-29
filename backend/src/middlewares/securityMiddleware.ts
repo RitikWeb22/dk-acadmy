@@ -1,5 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import rateLimit from 'express-rate-limit';
+import jwt from 'jsonwebtoken';
+import { env } from '../config/env.js';
 
 /**
  * Global API Rate Limiter
@@ -11,21 +13,19 @@ export const globalApiLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => {
-    // Never rate limit administrative sessions, internal analytics, or authenticated users
+    // Only skip rate limiting for cryptographically verified administrative tokens
     const auth = req.headers.authorization;
     if (auth && auth.startsWith('Bearer ')) {
-      return true;
-    }
-    const path = req.path || req.originalUrl || '';
-    if (
-      path.includes('/admin') ||
-      path.includes('/analytics') ||
-      path.includes('/payment') ||
-      path.includes('/coupons') ||
-      path.includes('/auth/students') ||
-      path.includes('/auth/staff')
-    ) {
-      return true;
+      try {
+        const token = auth.split(' ')[1];
+        const decoded = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] }) as any;
+        const role = String(decoded?.role || '').toUpperCase();
+        if (['SUPER_ADMIN', 'ADMIN', 'DIRECTOR'].includes(role)) {
+          return true;
+        }
+      } catch {
+        // Invalid/forged token must still be rate-limited
+      }
     }
     return false;
   },

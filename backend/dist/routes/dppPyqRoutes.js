@@ -33,7 +33,7 @@ const createDppPyqSchema = z
 })
     .passthrough();
 // 1. PDF Studio Import & Extraction Routes
-router.post('/ai-format-math', formatMathWithAi);
+router.post('/ai-format-math', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), formatMathWithAi);
 router.post('/import-pdf', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), uploadPdfMiddleware.single('file'), importPdfQuestions);
 router.post('/bulk-upload', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), uploadPdfMiddleware.array('files', 15), bulkUploadDppPyqDocuments);
 router.get('/pdf-history', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), getPdfImportHistory);

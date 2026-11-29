@@ -218,8 +218,8 @@ app.use(cors((req, callback) => {
             allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
         });
     }
-    // Reject unapproved origins in all environments (no arbitrary origin reflection with credentials)
-    return callback(new Error(`CORS Security Violation: Origin ${origin} not authorized.`));
+    // Reject unapproved origins cleanly without triggering 500 error logs
+    return callback(null, { origin: false });
 }));
 // Razorpay Webhook endpoint mounted with raw body parser BEFORE global express.json()
 app.post(['/api/v1/payment/webhook', '/api/payment/webhook'], express.raw({ type: 'application/json' }), handleRazorpayWebhook);

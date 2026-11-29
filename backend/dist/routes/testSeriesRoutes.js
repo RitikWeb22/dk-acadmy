@@ -59,8 +59,8 @@ router.get('/:id/solution-admin-overview', protect, authorize('SUPER_ADMIN', 'AD
 router.patch('/:id/solution-config', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), updateTestSeriesSolutionConfig);
 // Post-payment test unlock (Strictly protected)
 router.post('/:id/unlock', protect, unlockTestSeries);
-// Mathematical KaTeX formatting utility
-router.post('/ai-format-math', formatMathWithAi);
+// Mathematical KaTeX formatting utility (Staff/Admin protected to protect Gemini API quota)
+router.post('/ai-format-math', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), formatMathWithAi);
 router.post('/', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), validate({ body: createTestSeriesSchema }), createTestSeries);
 router.put('/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), validate({ params: idOrSlugParamSchema }), updateTestSeries);
 router.delete('/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), validate({ params: idOrSlugParamSchema }), deleteTestSeries);

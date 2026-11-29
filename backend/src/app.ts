@@ -241,8 +241,8 @@ app.use(
       });
     }
 
-    // Reject unapproved origins in all environments (no arbitrary origin reflection with credentials)
-    return callback(new Error(`CORS Security Violation: Origin ${origin} not authorized.`));
+    // Reject unapproved origins cleanly without triggering 500 error logs
+    return callback(null, { origin: false });
   })
 );
 
