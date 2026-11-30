@@ -81,17 +81,41 @@ const userSchema = new Schema({
         type: String,
         default: 'Hinglish'
     },
+    gender: {
+        type: String,
+        trim: true
+    },
     city: {
         type: String
     },
     state: {
         type: String
     },
+    address: {
+        houseNo: { type: String, trim: true },
+        area: { type: String, trim: true },
+        city: { type: String, trim: true },
+        state: { type: String, trim: true },
+        pincode: { type: String, trim: true }
+    },
+    parentRelation: {
+        type: String,
+        trim: true
+    },
     parentName: {
         type: String
     },
     parentPhone: {
         type: String
+    },
+    parentAltPhone: {
+        type: String,
+        trim: true
+    },
+    parentEmail: {
+        type: String,
+        trim: true,
+        lowercase: true
     },
     schoolName: {
         type: String

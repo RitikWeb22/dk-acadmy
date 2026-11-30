@@ -16,11 +16,22 @@ export interface IUser extends Document {
   designation?: string;
   department?: string;
   dob?: string;
+  gender?: string;
   preferredLanguage?: string;
   city?: string;
   state?: string;
+  address?: {
+    houseNo?: string;
+    area?: string;
+    city?: string;
+    state?: string;
+    pincode?: string;
+  };
+  parentRelation?: string;
   parentName?: string;
   parentPhone?: string;
+  parentAltPhone?: string;
+  parentEmail?: string;
   schoolName?: string;
   board?: string;
   googleId?: string;
@@ -119,17 +130,41 @@ const userSchema = new Schema<IUser>(
       type: String,
       default: 'Hinglish'
     },
+    gender: {
+      type: String,
+      trim: true
+    },
     city: {
       type: String
     },
     state: {
       type: String
     },
+    address: {
+      houseNo: { type: String, trim: true },
+      area: { type: String, trim: true },
+      city: { type: String, trim: true },
+      state: { type: String, trim: true },
+      pincode: { type: String, trim: true }
+    },
+    parentRelation: {
+      type: String,
+      trim: true
+    },
     parentName: {
       type: String
     },
     parentPhone: {
       type: String
+    },
+    parentAltPhone: {
+      type: String,
+      trim: true
+    },
+    parentEmail: {
+      type: String,
+      trim: true,
+      lowercase: true
     },
     schoolName: {
       type: String

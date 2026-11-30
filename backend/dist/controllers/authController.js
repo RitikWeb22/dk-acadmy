@@ -657,7 +657,7 @@ export const createStudentByAdmin = async (req, res) => {
 export const updateStudentByAdmin = async (req, res) => {
     try {
         const id = String(req.params.id || '').trim();
-        const { name, email, phone, targetGrade, targetClass, status, targetExam, targetYear } = req.body;
+        const { name, email, phone, targetGrade, targetClass, status, targetExam, targetYear, parentRelation, parentName, parentPhone, parentAltPhone, parentEmail, city, state, address } = req.body;
         let student = null;
         if (mongoose.Types.ObjectId.isValid(id)) {
             student = await User.findById(id);
@@ -686,6 +686,26 @@ export const updateStudentByAdmin = async (req, res) => {
             student.targetExam = targetExam;
         if (targetYear)
             student.targetYear = targetYear;
+        if (parentRelation !== undefined)
+            student.parentRelation = String(parentRelation || '').trim() || undefined;
+        if (parentName !== undefined)
+            student.parentName = String(parentName || '').trim() || undefined;
+        if (parentPhone !== undefined) {
+            const cleanPPhone = parentPhone ? parentPhone.toString().replace(/\D/g, '').slice(-10) : '';
+            student.parentPhone = cleanPPhone.length === 10 ? cleanPPhone : undefined;
+        }
+        if (parentAltPhone !== undefined) {
+            const cleanAlt = parentAltPhone ? parentAltPhone.toString().replace(/\D/g, '').slice(-10) : '';
+            student.parentAltPhone = cleanAlt.length === 10 ? cleanAlt : undefined;
+        }
+        if (parentEmail !== undefined)
+            student.parentEmail = String(parentEmail || '').trim().toLowerCase() || undefined;
+        if (city !== undefined)
+            student.city = String(city || '').trim() || undefined;
+        if (state !== undefined)
+            student.state = String(state || '').trim() || undefined;
+        if (address !== undefined && typeof address === 'object')
+            student.address = address;
         if (status !== undefined) {
             student.isSuspended = (status === 'SUSPENDED');
         }

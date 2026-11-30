@@ -12,7 +12,7 @@ import { broadcastPaymentSuccess, broadcastCMSUpdated } from '../sockets/socket.
 import { getPagination } from '../utils/sanitize.js';
 export const createOrder = async (req, res) => {
     try {
-        const { amount, courseId, courseTitle, studentName, studentEmail, studentPhone, couponCode } = req.body;
+        const { amount, courseId, courseTitle, studentName, studentEmail, studentPhone, couponCode, parentDetails, studentMeta } = req.body;
         const numericAmount = Number(amount);
         if (!numericAmount || numericAmount <= 0 || isNaN(numericAmount)) {
             res.status(400).json({ success: false, message: 'Please provide valid payment amount' });
@@ -111,28 +111,85 @@ export const createOrder = async (req, res) => {
         // Persist order in MongoDB (fail fast if persistence fails so paid orders are never orphaned)
         const cleanContact = studentPhone ? studentPhone.toString().replace(/\D/g, '').slice(-10) : '';
         const validPhone = cleanContact.length === 10 && cleanContact !== '8287384970' ? cleanContact : undefined;
+        const cleanTenDigit = (val) => {
+            const digits = val ? String(val).replace(/\D/g, '').slice(-10) : '';
+            return digits.length === 10 ? digits : undefined;
+        };
+        const sanitizedParent = parentDetails && typeof parentDetails === 'object'
+            ? {
+                relation: parentDetails.parentRelation ? String(parentDetails.parentRelation).trim() : undefined,
+                name: parentDetails.guardianName ? String(parentDetails.guardianName).trim() : undefined,
+                phone: cleanTenDigit(parentDetails.parentPhone),
+                altPhone: cleanTenDigit(parentDetails.parentAltPhone),
+                email: parentDetails.parentEmail ? String(parentDetails.parentEmail).trim().toLowerCase() : undefined
+            }
+            : undefined;
+        const rawAddr = studentMeta?.address;
+        const sanitizedAddress = rawAddr && typeof rawAddr === 'object'
+            ? {
+                houseNo: rawAddr.houseNo ? String(rawAddr.houseNo).trim() : undefined,
+                area: rawAddr.area ? String(rawAddr.area).trim() : undefined,
+                city: rawAddr.city ? String(rawAddr.city).trim() : undefined,
+                state: rawAddr.state ? String(rawAddr.state).trim() : undefined,
+                pincode: rawAddr.pincode ? String(rawAddr.pincode).replace(/\D/g, '').slice(0, 6) : undefined
+            }
+            : undefined;
         await Order.create({
             orderId: order.id,
             userId: req.user?._id,
             studentName: studentName || req.user?.name || 'Student Aspirant',
             studentEmail: studentEmail || req.user?.email || 'student@dkacademy.com',
             studentPhone: validPhone || req.user?.phone,
+            parentDetails: sanitizedParent,
+            address: sanitizedAddress,
             courseId: courseId || 'general',
             courseTitle: courseTitle || 'JEE Academic Cohort',
             amount: Number(amount),
             currency: 'INR',
             status: 'PENDING',
             paymentGateway: 'Razorpay',
-            notes: options.notes
-        });
-        // Synchronize real phone number to student user record if missing
-        if (validPhone) {
-            if (req.user && (!req.user.phone || req.user.phone.includes('8287384970'))) {
-                req.user.phone = validPhone;
-                User.findByIdAndUpdate(req.user._id, { phone: validPhone }).catch(() => { });
+            notes: {
+                ...options.notes,
+                ...(sanitizedParent?.name ? { parentRelation: sanitizedParent.relation, parentName: sanitizedParent.name, parentPhone: sanitizedParent.phone } : {}),
+                ...(sanitizedAddress?.city ? { city: sanitizedAddress.city, state: sanitizedAddress.state } : {})
             }
-            else if (!req.user && studentEmail) {
-                User.findOneAndUpdate({ email: studentEmail.trim().toLowerCase(), $or: [{ phone: { $exists: false } }, { phone: '' }, { phone: '8287384970' }] }, { phone: validPhone }).catch(() => { });
+        });
+        // Synchronize student phone, parent details, and address to student user record
+        const userUpdates = {};
+        if (validPhone && (!req.user?.phone || req.user.phone.includes('8287384970'))) {
+            userUpdates.phone = validPhone;
+        }
+        if (sanitizedParent?.relation)
+            userUpdates.parentRelation = sanitizedParent.relation;
+        if (sanitizedParent?.name)
+            userUpdates.parentName = sanitizedParent.name;
+        if (sanitizedParent?.phone)
+            userUpdates.parentPhone = sanitizedParent.phone;
+        if (sanitizedParent?.altPhone)
+            userUpdates.parentAltPhone = sanitizedParent.altPhone;
+        if (sanitizedParent?.email)
+            userUpdates.parentEmail = sanitizedParent.email;
+        if (studentMeta?.gender)
+            userUpdates.gender = String(studentMeta.gender).trim();
+        if (studentMeta?.dob)
+            userUpdates.dob = String(studentMeta.dob).trim();
+        if (studentMeta?.targetExam)
+            userUpdates.targetExam = String(studentMeta.targetExam).trim();
+        if (sanitizedAddress) {
+            userUpdates.address = sanitizedAddress;
+            if (sanitizedAddress.city)
+                userUpdates.city = sanitizedAddress.city;
+            if (sanitizedAddress.state)
+                userUpdates.state = sanitizedAddress.state;
+        }
+        if (Object.keys(userUpdates).length > 0) {
+            if (req.user) {
+                if (userUpdates.phone)
+                    req.user.phone = userUpdates.phone;
+                User.findByIdAndUpdate(req.user._id, { $set: userUpdates }).catch(() => { });
+            }
+            else if (studentEmail) {
+                User.findOneAndUpdate({ email: studentEmail.trim().toLowerCase() }, { $set: userUpdates }).catch(() => { });
             }
         }
         res.status(200).json({
@@ -215,12 +272,31 @@ export const verifyPayment = async (req, res) => {
                 ? req.user
                 : await User.findById(targetUserId);
             if (studentToEnroll) {
-                // Synchronize student's verified contact number from checkout order
+                // Synchronize student's verified contact number & parent/address details from checkout order
                 if ((!studentToEnroll.phone || studentToEnroll.phone.includes('8287384970')) && currentOrder.studentPhone) {
                     const cleanPhone = currentOrder.studentPhone.toString().replace(/\D/g, '').slice(-10);
                     if (cleanPhone.length === 10 && cleanPhone !== '8287384970') {
                         studentToEnroll.phone = cleanPhone;
                     }
+                }
+                if (currentOrder.parentDetails) {
+                    if (currentOrder.parentDetails.relation)
+                        studentToEnroll.parentRelation = currentOrder.parentDetails.relation;
+                    if (currentOrder.parentDetails.name)
+                        studentToEnroll.parentName = currentOrder.parentDetails.name;
+                    if (currentOrder.parentDetails.phone)
+                        studentToEnroll.parentPhone = currentOrder.parentDetails.phone;
+                    if (currentOrder.parentDetails.altPhone)
+                        studentToEnroll.parentAltPhone = currentOrder.parentDetails.altPhone;
+                    if (currentOrder.parentDetails.email)
+                        studentToEnroll.parentEmail = currentOrder.parentDetails.email;
+                }
+                if (currentOrder.address) {
+                    studentToEnroll.address = currentOrder.address;
+                    if (currentOrder.address.city)
+                        studentToEnroll.city = currentOrder.address.city;
+                    if (currentOrder.address.state)
+                        studentToEnroll.state = currentOrder.address.state;
                 }
                 const courses = studentToEnroll.enrolledCourses || [];
                 if (!courses.map((c) => c.toString()).includes(targetCourseId.toString())) {
