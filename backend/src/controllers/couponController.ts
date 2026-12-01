@@ -52,6 +52,44 @@ export const getAllCoupons = async (_req: Request, res: Response): Promise<void>
   }
 };
 
+export const getActiveCoupons = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const count = await Coupon.countDocuments();
+    if (count === 0) {
+      await Coupon.insertMany(SEED_COUPONS);
+    }
+
+    const now = new Date();
+    const coupons = await Coupon.find({ isActive: true })
+      .select('code discountType discountValue label description minCoursePrice maxDiscountAmount applicableCourses expiryDate usageLimit usedCount isActive')
+      .sort({ createdAt: -1 });
+
+    const activeCoupons = coupons
+      .filter((c) => {
+        const notExpired = !c.expiryDate || new Date(c.expiryDate) > now;
+        const withinLimit = !c.usageLimit || c.usedCount < c.usageLimit;
+        return notExpired && withinLimit;
+      })
+      .map((c) => ({
+        _id: c._id,
+        code: c.code,
+        discountType: c.discountType,
+        discountValue: c.discountValue,
+        label: c.label,
+        description: c.description,
+        minCoursePrice: c.minCoursePrice,
+        maxDiscountAmount: c.maxDiscountAmount,
+        applicableCourses: c.applicableCourses,
+        expiryDate: c.expiryDate,
+        isActive: c.isActive
+      }));
+
+    res.status(200).json({ success: true, count: activeCoupons.length, data: activeCoupons });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 export const createCoupon = async (req: Request, res: Response): Promise<void> => {
   try {
     const {

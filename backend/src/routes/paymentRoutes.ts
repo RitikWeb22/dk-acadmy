@@ -22,8 +22,10 @@ const createOrderSchema = z
     courseTitle: z.string().trim().optional(),
     couponCode: z.string().trim().optional(),
     studentName: z.string().trim().optional(),
-    studentEmail: z.string().trim().email().optional(),
-    studentPhone: z.string().trim().optional()
+    studentEmail: z.union([z.string().trim().email(), z.literal('')]).optional(),
+    studentPhone: z.string().trim().optional(),
+    parentDetails: z.record(z.string(), z.unknown()).optional(),
+    studentMeta: z.record(z.string(), z.unknown()).optional()
   })
   .strict();
 

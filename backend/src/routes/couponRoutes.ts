@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import {
   getAllCoupons,
+  getActiveCoupons,
   createCoupon,
   updateCoupon,
   deleteCoupon,
@@ -36,6 +37,7 @@ const validateCouponSchema = z
   })
   .strict();
 
+router.get('/active', optionalProtect, getActiveCoupons);
 router.get('/', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER'), getAllCoupons);
 router.post('/', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER'), validate({ body: createCouponSchema }), createCoupon);
 router.post('/validate', optionalProtect, validate({ body: validateCouponSchema }), validateAndApplyCoupon);
