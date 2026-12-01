@@ -673,14 +673,15 @@ export const deleteOrder = async (req, res) => {
     try {
         const { id } = req.params;
         const idStr = String(id).trim();
+        const escapedId = idStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const isObjectId = mongoose.Types.ObjectId.isValid(idStr) && idStr.length === 24;
         const matchConditions = [
             ...(isObjectId ? [{ _id: new mongoose.Types.ObjectId(idStr) }] : []),
             { orderId: idStr },
             { paymentId: idStr },
             { 'notes.invoiceNo': idStr },
-            { 'notes.invoiceNo': new RegExp(`^${idStr}$`, 'i') },
-            { orderId: new RegExp(`${idStr}$`, 'i') }
+            { 'notes.invoiceNo': new RegExp(`^${escapedId}$`, 'i') },
+            { orderId: new RegExp(`${escapedId}$`, 'i') }
         ];
         const order = await Order.findOneAndDelete({ $or: matchConditions });
         broadcastCMSUpdated('orders', String(id));

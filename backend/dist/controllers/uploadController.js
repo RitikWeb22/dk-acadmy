@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { cloudinary } from '../config/cloudinary.js';
+import { env } from '../config/env.js';
 import { verifyMagicBytes } from '../utils/fileValidation.js';
 /**
  * Upload single media asset (image, video, document)
@@ -128,6 +129,21 @@ export const uploadMedia = async (req, res) => {
                 return;
             }
             catch (cloudErr) {
+                const hasCloudinaryConfig = Boolean(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET);
+                if (hasCloudinaryConfig && isImage) {
+                    console.error('[Cloudinary Image Upload Error]:', cloudErr?.message || cloudErr);
+                    try {
+                        if (fs.existsSync(uploadedFile.path)) {
+                            fs.unlinkSync(uploadedFile.path);
+                        }
+                    }
+                    catch { }
+                    res.status(502).json({
+                        success: false,
+                        message: `Cloudinary image upload failed: ${cloudErr?.message || 'Unknown error'}`
+                    });
+                    return;
+                }
                 console.warn('[Cloudinary Notice]:', cloudErr.message, '- Falling back to local static storage.');
                 // Use root-relative URL so it works seamlessly over HTTP/HTTPS, localhost, and custom domains without Mixed Content blocks
                 const fileUrl = `/uploads/${uploadedFile.filename}`;

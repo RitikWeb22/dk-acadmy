@@ -5,7 +5,9 @@ import {
   getCourseBySlug,
   createCourse,
   updateCourse,
-  deleteCourse
+  deleteCourse,
+  duplicateCourse,
+  updateCourseStatus
 } from '../controllers/courseController.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
@@ -89,6 +91,20 @@ router.put(
   authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
   validate({ params: idOrSlugParamSchema }),
   updateCourse
+);
+router.post(
+  '/:id/duplicate',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
+  validate({ params: idOrSlugParamSchema }),
+  duplicateCourse
+);
+router.patch(
+  '/:id/status',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
+  validate({ params: idOrSlugParamSchema }),
+  updateCourseStatus
 );
 router.delete(
   '/:id',

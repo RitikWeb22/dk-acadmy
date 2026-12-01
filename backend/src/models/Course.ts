@@ -66,13 +66,118 @@ export interface ISection {
   lectures: ILecture[];
 }
 
+export interface IFacultyInfo {
+  name: string;
+  designation?: string;
+  experience?: string;
+  profileImage?: string;
+  description?: string;
+  isVerified?: boolean;
+}
+
+export interface ICourseBenefit {
+  id: string;
+  title: string;
+  description?: string;
+  icon?: string;
+  displayOrder?: number;
+  isActive?: boolean;
+}
+
+export interface IDeliveryFormat {
+  formatType: 'live' | 'recorded' | 'offline' | 'test-series' | 'dlp' | string;
+  isEnabled: boolean;
+  settings?: {
+    liveBatchSchedule?: string;
+    liveTimings?: string;
+    startDate?: string;
+    branchLocation?: string;
+    classroomTimings?: string;
+    batchCapacity?: number;
+    videoAccessType?: 'lifetime' | 'limited';
+    totalMockTests?: number;
+    testFrequency?: string;
+    examPattern?: string;
+  };
+}
+
+export interface IPricingConfig {
+  originalPrice: number;
+  sellingPrice: number;
+  discountPercentage?: number;
+  registrationFee?: number;
+  includesGst?: boolean;
+  couponEligible?: boolean;
+  installmentAvailable?: boolean;
+  enrollmentStartDate?: string;
+  enrollmentEndDate?: string;
+  batchStartDate?: string;
+  availableSeats?: number;
+  enrollmentStatus?: 'open' | 'coming_soon' | 'closed' | 'sold_out';
+}
+
+export interface ICurriculumChapter {
+  id: string;
+  title: string;
+  description?: string;
+  chapterNumber?: number;
+  estimatedDuration?: string;
+  lectureCount?: number;
+  difficultyLevel?: 'Easy' | 'Medium' | 'Hard' | 'Advanced' | string;
+  learningObjectives?: string[];
+  displayOrder?: number;
+  lectures: ILecture[];
+}
+
+export interface ICurriculumUnit {
+  id: string;
+  title: string;
+  description?: string;
+  displayOrder?: number;
+  chapters: ICurriculumChapter[];
+}
+
+export interface ICurriculumSubject {
+  id: string;
+  name: string;
+  icon?: string;
+  displayOrder?: number;
+  units: ICurriculumUnit[];
+}
+
+export interface ICourseHighlights {
+  differentiators?: {
+    heading?: string;
+    description?: string;
+    featureCards?: { title: string; desc: string; icon?: string; image?: string }[];
+  };
+  weeklyStudyPlan?: {
+    dayOrTime: string;
+    title: string;
+    subtitle?: string;
+    activityType?: string;
+  }[];
+  studentSuccessStories?: {
+    studentName: string;
+    photoUrl?: string;
+    achievement: string;
+    exam: string;
+    rankScore?: string;
+    videoTestimonialUrl?: string;
+    displayPriority?: number;
+  }[];
+}
+
 export interface ICourse extends Document {
   title: string;
+  subtitle?: string;
   slug: string;
   shortDescription?: string;
   description?: string;
   category: string;
+  goal?: 'jee' | 'classes-8-12' | 'neet' | 'other' | string;
   targetClass: string;
+  academicSession?: string;
   targetYear: string;
   targetExam?: string;
   instructor?: string;
@@ -80,31 +185,64 @@ export interface ICourse extends Document {
   learningOutcomes?: string[];
   prerequisites?: string;
   language?: string;
+  mediumOfInstruction?: 'Hinglish' | 'English' | 'Hindi' | string;
   seoTitle?: string;
   seoDescription?: string;
+  seo?: {
+    metaTitle?: string;
+    metaDescription?: string;
+    ogImage?: string;
+    canonicalUrl?: string;
+    noIndex?: boolean;
+  };
   price: number;
   originalPrice?: number;
+  pricingConfig?: IPricingConfig;
   level?: string;
   tier?: string;
   deliveryMode?: string;
   mode?: string;
   courseType?: string;
+  deliveryFormats?: IDeliveryFormat[];
+  leadFaculty?: IFacultyInfo;
+  additionalFaculty?: IFacultyInfo[];
   tags?: string[];
   badge?: string;
   isPopular?: boolean;
   isBestValue?: boolean;
+  isFeatured?: boolean;
+  sortOrder?: number;
   startDate?: string;
   duration?: string;
   coverImage?: string;
   bannerImage?: string;
+  promotionalVideoUrl?: string;
+  demoVideoUrl?: string;
   syllabusPdfUrl?: string;
   testSchedulePdfUrl?: string;
   brochurePdfUrl?: string;
+  courseBenefits?: ICourseBenefit[];
+  curriculumSubjects?: ICurriculumSubject[];
+  syllabus?: {
+    physics?: string[];
+    chemistry?: string[];
+    mathematics?: string[];
+  };
+  mediums?: string[];
+  batchSchedules?: string[];
+  batchStartDate?: string;
+  lastBatchDate?: string;
+  feeBreakdownMode?: 'auto' | 'manual';
+  feeBreakdown?: { label: string; amount: number }[];
+  weeklyPlan?: { title: string; subtitle: string }[];
+  highlights?: ICourseHighlights;
+  faqs?: { q: string; a: string; displayOrder?: number; isActive?: boolean }[];
+  advantages?: { title: string; subtitle: string; bullets: string[] }[];
+  provenStats?: { value: string; label: string }[];
   curriculumSections: ISection[];
   features?: string[];
-  demoVideoUrl?: string;
   isPublished: boolean;
-  status: 'draft' | 'published' | 'archived';
+  status: 'draft' | 'published' | 'archived' | 'Draft' | 'Published' | 'Archived';
   enrolmentCount: number;
   rating: number;
   reviewCount: number;
@@ -205,25 +343,142 @@ const sectionSchema = new Schema<ISection>(
   { _id: false }
 );
 
+const facultyInfoSchema = new Schema<IFacultyInfo>(
+  {
+    name: { type: String, required: true },
+    designation: { type: String },
+    experience: { type: String },
+    profileImage: { type: String },
+    description: { type: String },
+    isVerified: { type: Boolean, default: true }
+  },
+  { _id: false }
+);
+
+const courseBenefitSchema = new Schema<ICourseBenefit>(
+  {
+    id: { type: String, required: true },
+    title: { type: String, required: true },
+    description: { type: String },
+    icon: { type: String, default: 'CheckCircle2' },
+    displayOrder: { type: Number, default: 0 },
+    isActive: { type: Boolean, default: true }
+  },
+  { _id: false }
+);
+
+const deliveryFormatSchema = new Schema<IDeliveryFormat>(
+  {
+    formatType: { type: String, required: true },
+    isEnabled: { type: Boolean, default: false },
+    settings: {
+      liveBatchSchedule: { type: String },
+      liveTimings: { type: String },
+      startDate: { type: String },
+      branchLocation: { type: String },
+      classroomTimings: { type: String },
+      batchCapacity: { type: Number },
+      videoAccessType: { type: String, enum: ['lifetime', 'limited'], default: 'lifetime' },
+      totalMockTests: { type: Number },
+      testFrequency: { type: String },
+      examPattern: { type: String }
+    }
+  },
+  { _id: false }
+);
+
+const curriculumChapterSchema = new Schema<ICurriculumChapter>(
+  {
+    id: { type: String, required: true },
+    title: { type: String, required: true },
+    description: { type: String },
+    chapterNumber: { type: Number },
+    estimatedDuration: { type: String },
+    lectureCount: { type: Number, default: 0 },
+    difficultyLevel: { type: String, default: 'Medium' },
+    learningObjectives: [{ type: String }],
+    displayOrder: { type: Number, default: 0 },
+    lectures: [lectureSchema]
+  },
+  { _id: false }
+);
+
+const curriculumUnitSchema = new Schema<ICurriculumUnit>(
+  {
+    id: { type: String, required: true },
+    title: { type: String, required: true },
+    description: { type: String },
+    displayOrder: { type: Number, default: 0 },
+    chapters: [curriculumChapterSchema]
+  },
+  { _id: false }
+);
+
+const curriculumSubjectSchema = new Schema<ICurriculumSubject>(
+  {
+    id: { type: String, required: true },
+    name: { type: String, required: true },
+    icon: { type: String },
+    displayOrder: { type: Number, default: 0 },
+    units: [curriculumUnitSchema]
+  },
+  { _id: false }
+);
+
 const courseSchema = new Schema<ICourse>(
   {
     title: { type: String, required: true, trim: true },
+    subtitle: { type: String, trim: true },
     slug: { type: String, required: true, unique: true, lowercase: true, trim: true },
     shortDescription: { type: String },
     description: { type: String },
     category: { type: String, required: true },
+    goal: {
+      type: String,
+      enum: ['jee', 'classes-8-12', 'neet', 'other', 'JEE', 'Classes 8-12', 'NEET', 'Other'],
+      default: 'jee'
+    },
     targetClass: { type: String, required: true },
+    academicSession: { type: String, default: '2026-27' },
     targetYear: { type: String, required: true },
     targetExam: { type: String, default: 'JEE Main & Advanced' },
     instructor: { type: String, default: 'Prof. R.K. Verma & DK Sir' },
+    leadFaculty: facultyInfoSchema,
+    additionalFaculty: [facultyInfoSchema],
     targetAudience: { type: String },
     learningOutcomes: [{ type: String }],
     prerequisites: { type: String },
     language: { type: String, default: 'Hinglish' },
+    mediumOfInstruction: { type: String, default: 'Hinglish' },
     seoTitle: { type: String },
     seoDescription: { type: String },
+    seo: {
+      metaTitle: { type: String },
+      metaDescription: { type: String },
+      ogImage: { type: String },
+      canonicalUrl: { type: String },
+      noIndex: { type: Boolean, default: false }
+    },
     price: { type: Number, required: true, min: 0 },
     originalPrice: { type: Number, min: 0 },
+    pricingConfig: {
+      originalPrice: { type: Number },
+      sellingPrice: { type: Number },
+      discountPercentage: { type: Number },
+      registrationFee: { type: Number, default: 0 },
+      includesGst: { type: Boolean, default: true },
+      couponEligible: { type: Boolean, default: true },
+      installmentAvailable: { type: Boolean, default: false },
+      enrollmentStartDate: { type: String },
+      enrollmentEndDate: { type: String },
+      batchStartDate: { type: String },
+      availableSeats: { type: Number, default: 100 },
+      enrollmentStatus: {
+        type: String,
+        enum: ['open', 'coming_soon', 'closed', 'sold_out'],
+        default: 'open'
+      }
+    },
     level: { type: String },
     tier: { type: String },
     deliveryMode: {
@@ -232,20 +487,102 @@ const courseSchema = new Schema<ICourse>(
     },
     mode: { type: String, default: 'Online Live' },
     courseType: { type: String, default: 'live' },
+    deliveryFormats: [deliveryFormatSchema],
     tags: [{ type: String, trim: true }],
     badge: { type: String, trim: true },
     isPopular: { type: Boolean, default: false },
     isBestValue: { type: Boolean, default: false },
+    isFeatured: { type: Boolean, default: false },
+    sortOrder: { type: Number, default: 0 },
     startDate: { type: String },
     duration: { type: String },
     coverImage: { type: String },
     bannerImage: { type: String },
+    promotionalVideoUrl: { type: String, trim: true, default: '' },
+    demoVideoUrl: { type: String, trim: true, default: '' },
     syllabusPdfUrl: { type: String },
     testSchedulePdfUrl: { type: String },
     brochurePdfUrl: { type: String },
+    courseBenefits: [courseBenefitSchema],
+    curriculumSubjects: [curriculumSubjectSchema],
+    syllabus: {
+      physics: [{ type: String }],
+      chemistry: [{ type: String }],
+      mathematics: [{ type: String }]
+    },
+    mediums: [{ type: String }],
+    batchSchedules: [{ type: String }],
+    batchStartDate: { type: String },
+    lastBatchDate: { type: String },
+    feeBreakdownMode: { type: String, enum: ['auto', 'manual'], default: 'auto' },
+    feeBreakdown: [
+      {
+        label: { type: String },
+        amount: { type: Number }
+      }
+    ],
+    weeklyPlan: [
+      {
+        title: { type: String },
+        subtitle: { type: String }
+      }
+    ],
+    highlights: {
+      differentiators: {
+        heading: { type: String },
+        description: { type: String },
+        featureCards: [
+          {
+            title: { type: String },
+            desc: { type: String },
+            icon: { type: String },
+            image: { type: String }
+          }
+        ]
+      },
+      weeklyStudyPlan: [
+        {
+          dayOrTime: { type: String },
+          title: { type: String },
+          subtitle: { type: String },
+          activityType: { type: String }
+        }
+      ],
+      studentSuccessStories: [
+        {
+          studentName: { type: String },
+          photoUrl: { type: String },
+          achievement: { type: String },
+          exam: { type: String },
+          rankScore: { type: String },
+          videoTestimonialUrl: { type: String },
+          displayPriority: { type: Number, default: 0 }
+        }
+      ]
+    },
+    faqs: [
+      {
+        q: { type: String },
+        a: { type: String },
+        displayOrder: { type: Number, default: 0 },
+        isActive: { type: Boolean, default: true }
+      }
+    ],
+    advantages: [
+      {
+        title: { type: String },
+        subtitle: { type: String },
+        bullets: [{ type: String }]
+      }
+    ],
+    provenStats: [
+      {
+        value: { type: String },
+        label: { type: String }
+      }
+    ],
     curriculumSections: [sectionSchema],
     features: [{ type: String }],
-    demoVideoUrl: { type: String, trim: true, default: '' },
     isPublished: { type: Boolean, default: true },
     status: {
       type: String,
@@ -262,6 +599,8 @@ const courseSchema = new Schema<ICourse>(
 );
 
 courseSchema.index({ isPublished: 1, status: 1, category: 1 });
+courseSchema.index({ goal: 1, targetClass: 1, academicSession: 1 });
+courseSchema.index({ sortOrder: 1, isPopular: -1, createdAt: -1 });
 courseSchema.index({ status: 1, createdAt: -1 });
 courseSchema.index({ targetClass: 1, targetExam: 1 });
 courseSchema.index(

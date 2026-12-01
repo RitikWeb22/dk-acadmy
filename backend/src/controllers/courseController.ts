@@ -11,16 +11,128 @@ import {
 } from '../sockets/socket.js';
 import { cacheGet, cacheSet, cacheDel, cacheDelPattern } from '../config/redis.js';
 
+function normalizeCoursePayload(data: any): any {
+  const normalized = { ...data };
+
+  // Normalize pricing
+  if (typeof normalized.price === 'string') {
+    const parsed = parseInt(normalized.price.replace(/\D/g, ''), 10);
+    normalized.price = isNaN(parsed) ? 0 : parsed;
+  } else if (normalized.numericPrice !== undefined) {
+    normalized.price = Number(normalized.numericPrice);
+  }
+
+  if (typeof normalized.originalPrice === 'string') {
+    const parsed = parseInt(normalized.originalPrice.replace(/\D/g, ''), 10);
+    normalized.originalPrice = isNaN(parsed) ? undefined : parsed;
+  }
+
+  // Auto calculate discount percentage
+  if (normalized.originalPrice && normalized.originalPrice > normalized.price && normalized.price >= 0) {
+    const calcDiscount = Math.round(((normalized.originalPrice - normalized.price) / normalized.originalPrice) * 100);
+    normalized.discountPercentage = calcDiscount;
+    if (normalized.pricingConfig) {
+      normalized.pricingConfig.discountPercentage = calcDiscount;
+    }
+  }
+
+  // Synchronize pricingConfig if passed separately or vice versa
+  if (normalized.pricingConfig) {
+    if (!normalized.pricingConfig.originalPrice && normalized.originalPrice) {
+      normalized.pricingConfig.originalPrice = normalized.originalPrice;
+    }
+    if (!normalized.pricingConfig.sellingPrice && normalized.price !== undefined) {
+      normalized.pricingConfig.sellingPrice = normalized.price;
+    }
+  } else if (normalized.price !== undefined) {
+    normalized.pricingConfig = {
+      originalPrice: normalized.originalPrice || normalized.price,
+      sellingPrice: normalized.price,
+      discountPercentage: normalized.discountPercentage || 0,
+      registrationFee: 0,
+      includesGst: true,
+      couponEligible: true,
+      installmentAvailable: false,
+      enrollmentStatus: 'open'
+    };
+  }
+
+  // Derive goal from category or targetClass if not explicitly set
+  if (!normalized.goal) {
+    const str = `${normalized.category || ''} ${normalized.targetClass || ''} ${normalized.title || ''}`.toLowerCase();
+    if (str.includes('neet')) normalized.goal = 'neet';
+    else if (str.includes('foundation') || str.includes('class 8') || str.includes('class 9') || str.includes('class 10')) normalized.goal = 'classes-8-12';
+    else normalized.goal = 'jee';
+  } else {
+    normalized.goal = normalized.goal.toLowerCase();
+  }
+
+  // Synchronize curriculumSubjects and curriculumSections
+  if (Array.isArray(normalized.curriculumSubjects) && normalized.curriculumSubjects.length > 0) {
+    const sections: any[] = [];
+    const syllabusObj: { physics: string[]; chemistry: string[]; mathematics: string[] } = {
+      physics: [],
+      chemistry: [],
+      mathematics: []
+    };
+
+    normalized.curriculumSubjects.forEach((subj: any) => {
+      const sName = (subj.name || '').toLowerCase();
+      const targetSyllabus = sName.includes('phys') ? syllabusObj.physics
+        : sName.includes('chem') ? syllabusObj.chemistry
+        : sName.includes('math') ? syllabusObj.mathematics
+        : null;
+
+      (subj.units || []).forEach((unit: any, uIdx: number) => {
+        (unit.chapters || []).forEach((chap: any, cIdx: number) => {
+          if (targetSyllabus && chap.title && !targetSyllabus.includes(chap.title)) {
+            targetSyllabus.push(chap.title);
+          }
+          sections.push({
+            id: chap.id || `sec-${uIdx}-${cIdx}`,
+            title: `${subj.name ? `${subj.name} - ` : ''}${unit.title ? `${unit.title}: ` : ''}${chap.title || `Chapter ${cIdx + 1}`}`,
+            description: chap.description || unit.description || '',
+            lectures: Array.isArray(chap.lectures) ? chap.lectures : []
+          });
+        });
+      });
+    });
+
+    if (sections.length > 0) {
+      normalized.curriculumSections = sections;
+    }
+    if (!normalized.syllabus || (normalized.syllabus.physics?.length === 0 && normalized.syllabus.chemistry?.length === 0 && normalized.syllabus.mathematics?.length === 0)) {
+      normalized.syllabus = syllabusObj;
+    }
+  }
+
+  // Synchronize leadFaculty and instructor
+  if (normalized.leadFaculty?.name && !normalized.instructor) {
+    normalized.instructor = normalized.leadFaculty.name;
+  } else if (normalized.instructor && (!normalized.leadFaculty || !normalized.leadFaculty.name)) {
+    normalized.leadFaculty = {
+      name: normalized.instructor,
+      designation: 'Senior Faculty',
+      experience: '15+ Years',
+      profileImage: '/img/dk-sir-real.jpg',
+      description: 'Expert faculty member dedicated to IIT-JEE and Foundation excellence.',
+      isVerified: true
+    };
+  }
+
+  return normalized;
+}
+
 export const getAllCourses = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { category, targetClass, mode, search, page, limit } = req.query;
+    const { category, targetClass, mode, goal, academicSession, status, includeDrafts, search, page, limit } = req.query;
     const filter: any = {};
 
     // Exclude permanently deleted courses
     const deletedConfig = await CMSConfig.findOne({ key: 'deleted_course_ids' }).lean().catch(() => null);
     const deletedIds: string[] = Array.isArray(deletedConfig?.data) ? deletedConfig.data : [];
 
-    const isDefaultQuery = !category && !targetClass && !mode && !search && !page && !limit;
+    const isDefaultQuery = !category && !targetClass && !mode && !goal && !academicSession && !status && !includeDrafts && !search && !page && !limit;
     if (isDefaultQuery) {
       const cachedCourses = await cacheGet<any[]>('courses:all');
       if (cachedCourses && Array.isArray(cachedCourses)) {
@@ -47,13 +159,35 @@ export const getAllCourses = async (req: Request, res: Response): Promise<void> 
     if (category && category !== 'All') filter.category = category;
     if (targetClass && targetClass !== 'All') filter.targetClass = targetClass;
     if (mode && mode !== 'All') filter.deliveryMode = mode;
+    if (goal && goal !== 'All' && goal !== 'all') {
+      filter.$or = [
+        { goal: String(goal).toLowerCase() },
+        { goal: String(goal) }
+      ];
+    }
+    if (academicSession && academicSession !== 'All') {
+      filter.academicSession = academicSession;
+    }
+    if (status && status !== 'All') {
+      filter.status = String(status).toLowerCase();
+    } else if (includeDrafts !== 'true') {
+      // Rule 1 & 2: By default on student-facing queries, hide draft and archived courses
+      filter.status = { $nin: ['draft', 'archived'] };
+    }
+
     if (search && typeof search === 'string' && search.trim()) {
       const q = escapeRegex(search.trim());
-      filter.$or = [
+      const searchConditions = [
         { title: { $regex: q, $options: 'i' } },
         { subtitle: { $regex: q, $options: 'i' } },
         { slug: { $regex: q, $options: 'i' } }
       ];
+      if (filter.$or) {
+        filter.$and = [{ $or: filter.$or }, { $or: searchConditions }];
+        delete filter.$or;
+      } else {
+        filter.$or = searchConditions;
+      }
     }
 
     if (limit) {
@@ -301,7 +435,7 @@ export const getCourseBySlug = async (req: Request, res: Response): Promise<void
 
 export const createCourse = async (req: Request, res: Response): Promise<void> => {
   try {
-    const courseData = { ...req.body };
+    let courseData = normalizeCoursePayload({ ...req.body });
 
     if (!courseData.title) {
       res.status(400).json({ success: false, message: 'Course title is required' });
@@ -400,7 +534,7 @@ export const createCourse = async (req: Request, res: Response): Promise<void> =
 export const updateCourse = async (req: Request, res: Response): Promise<void> => {
   try {
     const id = String(req.params.id);
-    const updates = { ...req.body };
+    const updates = normalizeCoursePayload({ ...req.body });
 
     // 1. Normalize price if passed as string or numeric
     if (typeof updates.price === 'string') {
@@ -612,6 +746,97 @@ export const deleteCourse = async (req: Request, res: Response): Promise<void> =
     });
   } catch (error: any) {
     console.error('[DeleteCourse Error]:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const duplicateCourse = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const cleanId = String(id).trim();
+    const source = await Course.findOne({
+      $or: [
+        { _id: cleanId.match(/^[0-9a-fA-F]{24}$/) ? cleanId : null },
+        { slug: cleanId },
+        { id: cleanId }
+      ]
+    }).lean();
+
+    if (!source) {
+      res.status(404).json({ success: false, message: 'Course not found to duplicate' });
+      return;
+    }
+
+    const { _id, createdAt, updatedAt, __v, ...dataToClone } = source as any;
+    const baseSlug = `${source.slug || 'course'}-copy`;
+    let uniqueSlug = baseSlug;
+    let counter = 1;
+    while (await Course.findOne({ slug: uniqueSlug })) {
+      uniqueSlug = `${baseSlug}-${counter++}`;
+    }
+
+    const clonedCourse = await Course.create({
+      ...dataToClone,
+      title: `${source.title} (Copy)`,
+      slug: uniqueSlug,
+      status: 'draft',
+      isPublished: false,
+      enrolmentCount: 0
+    });
+
+    await cacheDel('courses:all');
+    broadcastCourseCreated(clonedCourse);
+
+    res.status(201).json({
+      success: true,
+      message: 'Course duplicated successfully as draft',
+      data: clonedCourse
+    });
+  } catch (error: any) {
+    console.error('[DuplicateCourse Error]:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const updateCourseStatus = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+    if (!status || !['draft', 'published', 'archived', 'Draft', 'Published', 'Archived'].includes(status)) {
+      res.status(400).json({ success: false, message: 'Invalid course status provided' });
+      return;
+    }
+
+    const normStatus = String(status).toLowerCase();
+    const isPublished = normStatus === 'published';
+
+    const cleanId = String(id).trim();
+    const updated = await Course.findOneAndUpdate(
+      {
+        $or: [
+          { _id: cleanId.match(/^[0-9a-fA-F]{24}$/) ? cleanId : null },
+          { slug: cleanId }
+        ]
+      },
+      { status: normStatus, isPublished },
+      { new: true }
+    );
+
+    if (!updated) {
+      res.status(404).json({ success: false, message: 'Course not found to update status' });
+      return;
+    }
+
+    await cacheDel('courses:all', `course:${updated.slug}`, `course:${updated._id}`);
+    broadcastCourseUpdated(updated);
+
+    res.status(200).json({
+      success: true,
+      message: `Course status changed to ${normStatus}`,
+      data: updated
+    });
+  } catch (error: any) {
+    console.error('[UpdateCourseStatus Error]:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
