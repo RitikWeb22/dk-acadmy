@@ -202,6 +202,8 @@ const courseSchema = new Schema({
         default: 'Online Live'
     },
     mode: { type: String, default: 'Online Live' },
+    isOfflineBatch: { type: Boolean, default: false },
+    offlineCenters: [{ type: String, trim: true }],
     courseType: { type: String, default: 'live' },
     deliveryFormats: [deliveryFormatSchema],
     tags: [{ type: String, trim: true }],

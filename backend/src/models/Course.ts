@@ -202,6 +202,8 @@ export interface ICourse extends Document {
   tier?: string;
   deliveryMode?: string;
   mode?: string;
+  isOfflineBatch?: boolean;
+  offlineCenters?: string[];
   courseType?: string;
   deliveryFormats?: IDeliveryFormat[];
   leadFaculty?: IFacultyInfo;
@@ -486,6 +488,8 @@ const courseSchema = new Schema<ICourse>(
       default: 'Online Live'
     },
     mode: { type: String, default: 'Online Live' },
+    isOfflineBatch: { type: Boolean, default: false },
+    offlineCenters: [{ type: String, trim: true }],
     courseType: { type: String, default: 'live' },
     deliveryFormats: [deliveryFormatSchema],
     tags: [{ type: String, trim: true }],
