@@ -144,7 +144,7 @@ export const getAllCourses = async (req: Request, res: Response): Promise<void> 
               !deletedIds.includes(c.title)
             )
           : cachedCourses;
-        res.status(200).json({ success: true, count: filteredCached.length, data: filteredCached });
+        res.status(200).json({ success: true, count: filteredCached.length, deletedIds, data: filteredCached });
         return;
       }
     }
@@ -303,7 +303,7 @@ export const getAllCourses = async (req: Request, res: Response): Promise<void> 
     if (isDefaultQuery) {
       await cacheSet('courses:all', courses, 60);
     }
-    res.status(200).json({ success: true, count: courses.length, data: courses });
+    res.status(200).json({ success: true, count: courses.length, deletedIds, data: courses });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
   }
