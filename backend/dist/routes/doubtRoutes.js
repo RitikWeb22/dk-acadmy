@@ -38,10 +38,10 @@ const answerDoubtSchema = z
 });
 // Retrieve doubts (admin & student view)
 router.get('/', optionalProtect, getDoubts);
-// Student submits doubt
+// Student submits doubt (rate-limited)
 router.post('/', optionalProtect, validate({ body: createDoubtSchema }), createDoubt);
-// Like doubt
-router.put('/:id/like', validate({ params: idParamSchema }), toggleLikeDoubt);
+// Like doubt (M-08: requires authentication to prevent spoofed userId / unbounded likedBy DoS)
+router.put('/:id/like', protect, validate({ params: idParamSchema }), toggleLikeDoubt);
 // Admin & Faculty answers doubt (broadcasts real-time Socket.IO notification to student)
 router.put('/:id/answer', protect, authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER'), validate({ params: idParamSchema, body: answerDoubtSchema }), answerDoubt);
 // Admin moderation

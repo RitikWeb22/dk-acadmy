@@ -150,12 +150,20 @@ class VideoTranscodeService {
     }
     getVideoDuration(filePath) {
         return new Promise((resolve) => {
-            const proc = spawn('ffmpeg', ['-i', filePath]);
+            const proc = spawn('ffmpeg', ['-protocol_whitelist', 'file', '-i', filePath]);
+            const timer = setTimeout(() => {
+                try {
+                    proc.kill('SIGKILL');
+                }
+                catch { }
+                resolve(60);
+            }, 30000);
             let output = '';
             proc.stderr.on('data', (data) => {
                 output += data.toString();
             });
             proc.on('close', () => {
+                clearTimeout(timer);
                 // Parse "Duration: 00:01:23.45"
                 const match = output.match(/Duration:\s*(\d+):(\d+):(\d+\.?\d*)/);
                 if (match) {
@@ -170,13 +178,23 @@ class VideoTranscodeService {
                 }
             });
             proc.on('error', () => {
+                clearTimeout(timer);
                 resolve(60);
             });
         });
     }
     runFFmpeg(args, videoId, totalDuration) {
         return new Promise((resolve, reject) => {
-            const proc = spawn('ffmpeg', args);
+            // Security (M-15): Restrict FFmpeg to local file protocol only and enforce max transcoding timeout (30 min)
+            const safeArgs = ['-protocol_whitelist', 'file', ...args];
+            const proc = spawn('ffmpeg', safeArgs);
+            const timeoutTimer = setTimeout(() => {
+                try {
+                    proc.kill('SIGKILL');
+                }
+                catch { }
+                reject(new Error('FFmpeg transcoding timed out after 30 minutes'));
+            }, 30 * 60 * 1000);
             proc.stderr.on('data', async (data) => {
                 const text = data.toString();
                 // Extract time=00:00:12.34 to calculate progress
@@ -194,6 +212,7 @@ class VideoTranscodeService {
                 }
             });
             proc.on('close', (code) => {
+                clearTimeout(timeoutTimer);
                 if (code === 0) {
                     resolve();
                 }
@@ -202,6 +221,7 @@ class VideoTranscodeService {
                 }
             });
             proc.on('error', (err) => {
+                clearTimeout(timeoutTimer);
                 reject(err);
             });
         });

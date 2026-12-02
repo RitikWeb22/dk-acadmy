@@ -75,16 +75,21 @@ export const getLiveToken = async (req: Request, res: Response): Promise<void> =
     // Derive targetBatch authoritatively from LiveSession in DB when room exists (prevents client-side batchId bypass)
     const sessionRecord = await LiveSession.findOne({ roomId }).lean().catch(() => null);
 
-    // Verify batch enrollment for students
+    // Verify batch enrollment for students (C-07: never trust client-supplied userId)
     if (!isTeacher) {
+      if (!sessionRecord && !authUser) {
+        res.status(401).json({
+          success: false,
+          message: 'Authentication required to enter this live classroom.'
+        });
+        return;
+      }
+
       const targetBatch = sessionRecord?.batchId || batchId || 'all';
 
-      // If batch is specified and not public/demo, check student enrollment
+      // If batch is specified and not public/demo, verify authenticated student enrollment
       if (targetBatch !== 'all' && targetBatch !== 'free-demo' && targetBatch !== 'public') {
-        const studentRecord = authUser ||
-          (userId && userId.match(/^[0-9a-fA-F]{24}$/) ? await User.findById(userId) : null);
-
-        if (!studentRecord) {
+        if (!authUser) {
           res.status(401).json({
             success: false,
             message: 'Authentication required to enter this live classroom.'
@@ -92,14 +97,14 @@ export const getLiveToken = async (req: Request, res: Response): Promise<void> =
           return;
         }
 
-        const enrolledList: any[] = studentRecord.enrolledCourses || [];
+        const enrolledList: any[] = authUser.enrolledCourses || [];
         const isEnrolled = enrolledList.some((c: any) => {
           const cId = typeof c === 'string' ? c : c?.courseId || c?.id || String(c);
           return cId === targetBatch || cId === 'all-access';
         });
 
         // If not enrolled in this specific paid batch
-        if (!isEnrolled && studentRecord.role === 'STUDENT') {
+        if (!isEnrolled && authUser.role === 'STUDENT') {
           res.status(403).json({
             success: false,
             message: `Access denied: Student is not enrolled in batch "${targetBatch}". Please complete course enrollment to enter this live classroom.`

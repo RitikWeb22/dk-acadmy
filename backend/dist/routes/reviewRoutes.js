@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getAllReviews, createReview, updateReviewStatus, replyToReview, deleteReview } from '../controllers/reviewController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 const router = Router();
 const createReviewSchema = z
@@ -31,9 +31,9 @@ const replyToReviewSchema = z
     responderName: z.string().optional()
 })
     .passthrough();
-// Public review retrieval (for courses page) & review submission
-router.get('/', getAllReviews);
-router.post('/', validate({ body: createReviewSchema }), createReview);
+// Public approved review retrieval & authenticated review submission (H-13)
+router.get('/', optionalProtect, getAllReviews);
+router.post('/', protect, validate({ body: createReviewSchema }), createReview);
 // Review moderation & reply (Admin & Faculty Protected)
 router.put('/:id/status', protect, authorize('SUPER_ADMIN', 'ADMIN'), validate({ params: idOrSlugParamSchema, body: updateReviewStatusSchema }), updateReviewStatus);
 router.post('/:id/reply', protect, authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER'), validate({ params: idOrSlugParamSchema, body: replyToReviewSchema }), replyToReview);

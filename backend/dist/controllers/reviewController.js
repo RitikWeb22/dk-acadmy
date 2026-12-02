@@ -8,15 +8,23 @@ import { escapeRegex, getPagination } from '../utils/sanitize.js';
 export const getAllReviews = async (req, res) => {
     try {
         const { courseId, rating, status, hasReply, search, page = 1, limit = 50 } = req.query;
+        const roleUpper = String(req.user?.role || '').toUpperCase();
+        const isAdmin = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER', 'DIRECTOR'].includes(roleUpper);
         const filter = {};
         if (courseId && courseId !== 'ALL') {
-            filter.courseId = courseId;
+            filter.courseId = String(courseId);
         }
         if (rating && rating !== 'ALL') {
             filter.rating = Number(rating);
         }
-        if (status && status !== 'ALL') {
-            filter.status = status;
+        // Security (H-13): Public visitors only see APPROVED reviews; admins can filter any status
+        if (isAdmin) {
+            if (status && status !== 'ALL') {
+                filter.status = String(status);
+            }
+        }
+        else {
+            filter.status = 'APPROVED';
         }
         if (hasReply === 'true') {
             filter['adminReply.content'] = { $exists: true, $ne: '' };
@@ -34,13 +42,16 @@ export const getAllReviews = async (req, res) => {
             ];
         }
         const { page: safePage, limit: safeLimit, skip } = getPagination(page, limit, 50, 100);
-        const reviews = await Review.find(filter)
+        // Security (H-13): Strip studentEmail PII from public review responses
+        const query = Review.find(filter)
             .sort({ createdAt: -1 })
             .skip(skip)
-            .limit(safeLimit)
-            .lean();
+            .limit(safeLimit);
+        if (!isAdmin) {
+            query.select('-studentEmail');
+        }
+        const reviews = await query.lean();
         const total = await Review.countDocuments(filter);
-        // Return actual reviews from database
         res.status(200).json({
             success: true,
             data: reviews,
@@ -56,11 +67,15 @@ export const getAllReviews = async (req, res) => {
     }
 };
 /**
- * Submit student review (public / verified)
+ * Submit student review (authenticated, enrollment-verified)
  */
 export const createReview = async (req, res) => {
     try {
-        const { courseId, courseTitle, lectureId, lectureTitle, rating, confidenceLevel, satisfiedWithDepth, title, content, studentName, studentEmail } = req.body;
+        if (!req.user) {
+            res.status(401).json({ success: false, message: 'Authentication required to submit a review.' });
+            return;
+        }
+        const { courseId, courseTitle, lectureId, lectureTitle, rating, confidenceLevel, satisfiedWithDepth, title, content } = req.body;
         if (!courseId || !rating) {
             res.status(400).json({ success: false, message: 'Course ID and rating are required' });
             return;
@@ -71,24 +86,32 @@ export const createReview = async (req, res) => {
         const safeTitle = (title && String(title).trim())
             ? String(title).trim()
             : (lectureTitle ? `Feedback on ${lectureTitle}` : safeContent.slice(0, 60));
+        // Security (H-13): Verify enrollment server-side rather than hardcoding isVerifiedPurchase: true
+        const enrolled = Array.isArray(req.user.enrolledCourses) ? req.user.enrolledCourses : [];
+        const isVerifiedPurchase = enrolled.some((c) => {
+            const cId = typeof c === 'string' ? c : c?.courseId || c?.id || String(c);
+            return cId === String(courseId) || cId === 'all-access';
+        });
         const review = await Review.create({
-            studentId: req.user?._id,
-            studentName: studentName || req.user?.name || 'Aspirant',
-            studentEmail: studentEmail || req.user?.email || 'student@dkacademy.com',
-            courseId,
-            courseTitle: courseTitle || 'JEE Course',
-            lectureId: lectureId || '',
-            lectureTitle: lectureTitle || '',
+            studentId: req.user._id,
+            studentName: req.user.name || 'Aspirant',
+            studentEmail: req.user.email || '',
+            courseId: String(courseId),
+            courseTitle: courseTitle ? String(courseTitle).trim() : 'JEE Course',
+            lectureId: lectureId ? String(lectureId).trim() : '',
+            lectureTitle: lectureTitle ? String(lectureTitle).trim() : '',
             rating: Number(rating),
-            confidenceLevel: confidenceLevel || '',
-            satisfiedWithDepth: satisfiedWithDepth || '',
+            confidenceLevel: confidenceLevel ? String(confidenceLevel).trim() : '',
+            satisfiedWithDepth: satisfiedWithDepth ? String(satisfiedWithDepth).trim() : '',
             title: safeTitle,
             content: safeContent,
-            status: 'APPROVED',
-            isVerifiedPurchase: true
+            status: isVerifiedPurchase ? 'APPROVED' : 'PENDING',
+            isVerifiedPurchase
         });
         broadcastReviewCreated(review);
-        res.status(201).json({ success: true, data: review });
+        const safeReview = review.toObject();
+        delete safeReview.studentEmail;
+        res.status(201).json({ success: true, data: safeReview });
     }
     catch (error) {
         res.status(500).json({ success: false, message: error.message });

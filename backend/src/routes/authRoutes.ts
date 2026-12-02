@@ -24,9 +24,9 @@ import {
   checkRecoveryPhone,
   resetPasswordWithFirebase
 } from '../controllers/authController.js';
-import { protect, authorize, directoryProtect } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize, directoryProtect } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
 const router = Router();
 
@@ -39,13 +39,34 @@ const authLimiter = rateLimit({
   message: { success: false, message: 'Too many login attempts from this network. Please wait 1 minute before trying again.' }
 });
 
-// Dedicated OTP limiter to prevent SMS/email bombardment
+// Dedicated IP-based OTP limiter to prevent SMS/email bombardment
 const otpLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many recovery requests from this IP. Please wait 15 minutes before requesting again.' }
+});
+
+// Per-phone / per-email OTP limiter (blocks distributed-IP SMS/email bombing against one account)
+const otpIdentifierLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => {
+    const raw = String(req.body?.phone || req.body?.email || req.body?.identifier || '')
+      .trim()
+      .toLowerCase();
+    const digits = raw.replace(/\D/g, '').slice(-10);
+    if (!raw.includes('@') && digits.length === 10) return `otp_phone:${digits}`;
+    if (raw) return `otp_id:${raw}`;
+    return `otp_ip:${ipKeyGenerator(req.ip || '0.0.0.0')}`;
+  },
+  message: {
+    success: false,
+    message: 'Too many recovery attempts for this account. Please wait 15 minutes before trying again.'
+  }
 });
 
 // Zod Validation Schemas
@@ -166,6 +187,7 @@ const updateProfileSchema = z
     bio: z.string().trim().optional(),
     designation: z.string().trim().optional(),
     department: z.string().trim().optional(),
+    currentPassword: z.string().min(1).optional(),
     password: z.string().min(6).optional()
   })
   .strict();
@@ -187,14 +209,14 @@ router.post('/register', authLimiter, validate({ body: registerSchema }), regist
 router.post('/login', authLimiter, validate({ body: loginSchema }), login);
 router.post('/google', authLimiter, validate({ body: googleAuthSchema }), googleAuth);
 router.post('/admin-login', authLimiter, validate({ body: loginSchema }), adminLogin);
-router.post('/logout', logout);
+router.post('/logout', optionalProtect, logout);
 
 // Password Recovery & OTP Endpoints
-router.post('/forgot-password', otpLimiter, validate({ body: forgotPasswordSchema }), forgotPassword);
-router.post('/verify-reset-otp', otpLimiter, validate({ body: verifyOtpSchema }), verifyResetOtp);
-router.post('/reset-password', authLimiter, validate({ body: resetPasswordSchema }), resetPassword);
-router.post('/check-recovery-phone', otpLimiter, validate({ body: checkRecoveryPhoneSchema }), checkRecoveryPhone);
-router.post('/reset-password-firebase', authLimiter, validate({ body: resetPasswordFirebaseSchema }), resetPasswordWithFirebase);
+router.post('/forgot-password', otpLimiter, otpIdentifierLimiter, validate({ body: forgotPasswordSchema }), forgotPassword);
+router.post('/verify-reset-otp', otpLimiter, otpIdentifierLimiter, validate({ body: verifyOtpSchema }), verifyResetOtp);
+router.post('/reset-password', authLimiter, otpIdentifierLimiter, validate({ body: resetPasswordSchema }), resetPassword);
+router.post('/check-recovery-phone', otpLimiter, otpIdentifierLimiter, validate({ body: checkRecoveryPhoneSchema }), checkRecoveryPhone);
+router.post('/reset-password-firebase', authLimiter, otpIdentifierLimiter, validate({ body: resetPasswordFirebaseSchema }), resetPasswordWithFirebase);
 
 // Protected Student / User Endpoints
 router.get('/me', protect, getMe);

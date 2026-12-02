@@ -177,9 +177,14 @@ router.post(
  */
 router.post(
   '/validate',
+  protect,
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { statement = '', options = [], isOcrOrAi = false } = req.body;
+      if (typeof statement !== 'string' || statement.length > 100000) {
+        res.status(413).json({ error: 'Statement payload exceeds 100KB limit' });
+        return;
+      }
 
       const validation = validateQuestion(statement, options, Boolean(isOcrOrAi));
 
@@ -199,9 +204,14 @@ router.post(
  */
 router.post(
   '/normalize',
+  protect,
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { text = '' } = req.body;
+      if (typeof text !== 'string' || text.length > 100000) {
+        res.status(413).json({ error: 'Text payload exceeds 100KB limit' });
+        return;
+      }
       const normalized = normalizeCanonicalMath(text);
       const validation = validateTextField(normalized);
 

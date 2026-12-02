@@ -235,10 +235,57 @@ export const invalidateDppPyqCache = () => {
   lastDppPyqCacheTime = 0;
 };
 
+const isDppAdmin = (req: Request): boolean => {
+  const role = String((req as any).user?.role || '').toUpperCase();
+  return ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY', 'DIRECTOR'].includes(role);
+};
+
+const hasDppAccess = (doc: any, req: Request): boolean => {
+  if (isDppAdmin(req)) return true;
+  const isPaid = doc?.isFree === false || String(doc?.accessMode || '').toLowerCase() === 'paid';
+  if (!isPaid) return true;
+  const user = (req as any).user;
+  if (!user) return false;
+  const uid = user._id?.toString?.() || user.id;
+  const enrolled: any[] = Array.isArray(user.enrolledCourses) ? user.enrolledCourses : [];
+  if (Array.isArray(doc.unlockedStudents) && uid && doc.unlockedStudents.includes(uid)) return true;
+  return enrolled.some((c: any) => {
+    const cId = typeof c === 'string' ? c : c?.courseId || c?.id;
+    return cId === doc.id || cId === doc.slug || cId === String(doc._id) || cId === doc.courseId;
+  });
+};
+
+const sanitizeDppDocForRequester = (raw: any, req: Request) => {
+  const doc = { ...raw };
+  if (
+    Array.isArray(doc.questions) &&
+    doc.questions.length === 4 &&
+    doc.questions.every((q: any) => q.id && (String(q.id).startsWith('q-sample-') || String(q.id).startsWith('q-math-')))
+  ) {
+    doc.questions = [];
+    doc.questionsCount = 0;
+  }
+
+  const admin = isDppAdmin(req);
+  if (!admin) {
+    delete doc.unlockedStudents;
+    const access = hasDppAccess(doc, req);
+    if (!access) {
+      doc.isLocked = true;
+      doc.questions = [];
+      delete doc.pdfUrl;
+      delete doc.solutionPdfUrl;
+      delete doc.videoUrl;
+    }
+  }
+  return doc;
+};
+
 export const getAllDppPyq = async (req: Request, res: Response): Promise<void> => {
   try {
     const { moduleType, subject, status, search, targetClass, class: classQuery, force, page, limit } = req.query;
     const isForce = force === 'true' || force === '1';
+    const admin = isDppAdmin(req);
     const filter: any = {};
 
     if (moduleType && moduleType !== 'ALL') {
@@ -248,7 +295,11 @@ export const getAllDppPyq = async (req: Request, res: Response): Promise<void> =
       filter.subject = { $regex: new RegExp(`^${escapeRegex(String(subject).trim())}$`, 'i') };
     }
     if (status && status !== 'ALL') {
-      filter.status = status;
+      filter.status = String(status);
+    }
+    // Security (C-06): Non-admins must never see Draft or Scheduled DPP/PYQ sets
+    if (!admin) {
+      filter.status = { $nin: ['Draft', 'Scheduled'] };
     }
     const reqClass = targetClass || classQuery;
     if (reqClass && reqClass !== 'ALL') {
@@ -267,9 +318,10 @@ export const getAllDppPyq = async (req: Request, res: Response): Promise<void> =
     }
 
     const hasFilters = Object.keys(filter).length > 0;
+    const isAnonPublic = !admin && !(req as any).user;
 
-    // Fast memory cache path
-    if (!hasFilters && !isForce && !page && !limit && cachedDppPyqList && (Date.now() - lastDppPyqCacheTime < DPP_CACHE_TTL)) {
+    // Fast memory cache path (only for unauthenticated public listing)
+    if (isAnonPublic && !hasFilters && !isForce && !page && !limit && cachedDppPyqList && (Date.now() - lastDppPyqCacheTime < DPP_CACHE_TTL)) {
       res.status(200).json(cachedDppPyqList);
       return;
     }
@@ -287,7 +339,9 @@ export const getAllDppPyq = async (req: Request, res: Response): Promise<void> =
         DppPyq.countDocuments(filter)
       ]);
 
-      const sortedPageItems = items.sort((a: any, b: any) => {
+      const sanitizedPageItems = items.map((item: any) => sanitizeDppDocForRequester(item, req));
+
+      const sortedPageItems = sanitizedPageItems.sort((a: any, b: any) => {
         const ordA = typeof a.order === 'number' && a.order > 0 ? a.order : 999999;
         const ordB = typeof b.order === 'number' && b.order > 0 ? b.order : 999999;
         if (ordA !== ordB) return ordA - ordB;
@@ -309,18 +363,7 @@ export const getAllDppPyq = async (req: Request, res: Response): Promise<void> =
     }
 
     const items = await DppPyq.find(filter).sort({ order: 1, createdAt: -1 }).lean().maxTimeMS(4000);
-    const sanitizedItems = items.map((item: any) => {
-      const doc = { ...item };
-      if (
-        Array.isArray(doc.questions) &&
-        doc.questions.length === 4 &&
-        doc.questions.every((q: any) => q.id && (String(q.id).startsWith('q-sample-') || String(q.id).startsWith('q-math-')))
-      ) {
-        doc.questions = [];
-        doc.questionsCount = 0;
-      }
-      return doc;
-    });
+    const sanitizedItems = items.map((item: any) => sanitizeDppDocForRequester(item, req));
 
     sanitizedItems.sort((a: any, b: any) => {
       const ordA = typeof a.order === 'number' && a.order > 0 ? a.order : 999999;
@@ -331,7 +374,7 @@ export const getAllDppPyq = async (req: Request, res: Response): Promise<void> =
       return timeB - timeA;
     });
 
-    if (!hasFilters && !page && !limit) {
+    if (isAnonPublic && !hasFilters && !page && !limit) {
       cachedDppPyqList = sanitizedItems;
       lastDppPyqCacheTime = Date.now();
     }
@@ -359,15 +402,13 @@ export const getDppPyqByIdOrSlug = async (req: Request, res: Response): Promise<
       return;
     }
 
-    const doc = item.toObject ? item.toObject() : item;
-    if (
-      Array.isArray(doc.questions) &&
-      doc.questions.length === 4 &&
-      doc.questions.every((q: any) => q.id && (String(q.id).startsWith('q-sample-') || String(q.id).startsWith('q-math-')))
-    ) {
-      doc.questions = [];
-      doc.questionsCount = 0;
+    const rawDoc = item.toObject ? item.toObject() : item;
+    if (!isDppAdmin(req) && (rawDoc.status === 'Draft' || rawDoc.status === 'Scheduled')) {
+      res.status(404).json({ error: 'DPP/PYQ item not found' });
+      return;
     }
+
+    const doc = sanitizeDppDocForRequester(rawDoc, req);
     res.status(200).json(doc);
   } catch (error: any) {
     console.error('Error fetching DPP/PYQ item:', error);

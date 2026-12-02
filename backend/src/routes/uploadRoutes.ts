@@ -88,8 +88,15 @@ const upload = multer({
   }
 });
 
-// Support both multipart file upload (`file` field) and JSON base64 payload (Authenticated user protected)
-router.post('/', protect, uploadRateLimiter, upload.single('file'), uploadMedia);
+// Support both multipart file upload (`file` field) and JSON base64 payload (H-10: Staff/Admin protected)
+router.post(
+  '/',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
+  uploadRateLimiter,
+  upload.single('file'),
+  uploadMedia
+);
 
 // Delete media asset (Admin & Staff protected)
 router.post('/delete', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), deleteMedia);
@@ -143,21 +150,37 @@ const isAllowedPdfProxyUrl = (rawUrl: string): URL | null => {
 
 router.get('/view-pdf', async (req, res) => {
   const targetUrl = String(req.query.url || '').trim();
-  const parsedUrl = isAllowedPdfProxyUrl(targetUrl);
-  if (!parsedUrl) {
+  let currentUrl = isAllowedPdfProxyUrl(targetUrl);
+  if (!currentUrl) {
     return res.status(400).send('Invalid or unauthorized PDF URL parameter');
   }
   try {
-    const fetchRes = await fetch(parsedUrl.toString(), {
-      signal: AbortSignal.timeout(15000),
-      redirect: 'follow'
-    });
-    if (!fetchRes.ok) {
-      return res.status(fetchRes.status).send(`Failed to fetch external PDF (HTTP ${fetchRes.status})`);
+    // Security (M-04): Follow redirects manually and validate every Location hop against allowlisted hosts
+    let fetchRes: globalThis.Response | null = null;
+    for (let hop = 0; hop < 4; hop++) {
+      fetchRes = await fetch(currentUrl.toString(), {
+        signal: AbortSignal.timeout(15000),
+        redirect: 'manual'
+      });
+      if (fetchRes.status >= 300 && fetchRes.status < 400) {
+        const location = fetchRes.headers.get('location');
+        if (!location) {
+          return res.status(502).send('Invalid redirect response from upstream PDF host');
+        }
+        const resolvedNext = new URL(location, currentUrl).toString();
+        const validatedNext = isAllowedPdfProxyUrl(resolvedNext);
+        if (!validatedNext) {
+          return res.status(403).send('Blocked redirect to unauthorized host');
+        }
+        currentUrl = validatedNext;
+        continue;
+      }
+      break;
     }
-    const finalParsed = isAllowedPdfProxyUrl(fetchRes.url || parsedUrl.toString());
-    if (!finalParsed) {
-      return res.status(403).send('Blocked redirect to unauthorized host');
+
+    if (!fetchRes || !fetchRes.ok) {
+      const code = fetchRes?.status || 502;
+      return res.status(code >= 400 ? code : 502).send(`Failed to fetch external PDF (HTTP ${code})`);
     }
     const contentLength = Number(fetchRes.headers.get('content-length') || 0);
     if (contentLength > 25 * 1024 * 1024) {
@@ -175,7 +198,7 @@ router.get('/view-pdf', async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     return res.send(buf);
   } catch (err: any) {
-    return res.status(500).send('PDF Relay error: ' + err.message);
+    return res.status(500).send('PDF Relay error');
   }
 });
 

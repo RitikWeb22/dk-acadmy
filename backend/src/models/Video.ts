@@ -39,8 +39,8 @@ const videoSchema = new Schema<IVideo>(
     lectureId: { type: String, trim: true },
     uploaderId: { type: Schema.Types.ObjectId, ref: 'User' },
     rawFileName: { type: String, required: true },
-    rawFilePath: { type: String, required: true },
-    hlsDirectory: { type: String, required: true },
+    rawFilePath: { type: String, required: true, select: false },
+    hlsDirectory: { type: String, required: true, select: false },
     masterPlaylistUrl: { type: String, default: '' },
     qualities: [
       {

@@ -76,9 +76,10 @@ export const errorHandler = (err, req, res, next) => {
             logger.warn(errorDetails, `[Client Warning] ${req.method} ${req.originalUrl} -> ${statusCode}`);
         }
     }
+    const isProdInternalError = env.NODE_ENV === 'production' && statusCode >= 500 && !(err instanceof AppError);
     res.status(statusCode).json({
         success: false,
-        message,
+        message: isProdInternalError ? 'Internal Server Error' : message,
         ...(errors ? { errors } : {}),
         ...(env.NODE_ENV === 'production' ? {} : { stack: err.stack })
     });

@@ -25,7 +25,8 @@ const userSchema = new Schema({
     googleId: {
         type: String,
         sparse: true,
-        index: true
+        index: true,
+        select: false
     },
     authProvider: {
         type: String,
@@ -135,10 +136,21 @@ const userSchema = new Schema({
     },
     failedLoginAttempts: {
         type: Number,
-        default: 0
+        default: 0,
+        select: false
     },
     lockUntil: {
-        type: Date
+        type: Date,
+        select: false
+    },
+    tokenVersion: {
+        type: Number,
+        default: 0,
+        select: false
+    },
+    passwordChangedAt: {
+        type: Date,
+        select: false
     },
     resetPasswordOtp: {
         type: String,
@@ -154,7 +166,18 @@ const userSchema = new Schema({
         select: false
     }
 }, {
-    timestamps: true
+    timestamps: true,
+    toJSON: {
+        transform: (_doc, ret) => {
+            delete ret.password;
+            delete ret.tokenVersion;
+            delete ret.passwordChangedAt;
+            delete ret.resetPasswordOtp;
+            delete ret.resetPasswordExpires;
+            delete ret.resetPasswordAttempts;
+            return ret;
+        }
+    }
 });
 userSchema.index({ role: 1, createdAt: -1 });
 userSchema.index({ phone: 1 }, { sparse: true });
@@ -167,13 +190,17 @@ userSchema.pre('validate', function () {
         this.invalidate('email', 'Please provide email address');
     }
 });
-// Hash password before saving (cost factor 12)
+// Hash password before saving (cost factor 12) and revoke prior JWTs on password change
 userSchema.pre('save', async function () {
     if (!this.isModified('password') || !this.password) {
         return;
     }
     const salt = await bcrypt.genSalt(12);
     this.password = await bcrypt.hash(this.password, salt);
+    if (!this.isNew) {
+        this.passwordChangedAt = new Date(Date.now() - 1000);
+        this.tokenVersion = (this.tokenVersion || 0) + 1;
+    }
 });
 // Compare password method
 userSchema.methods.comparePassword = async function (enteredPassword) {

@@ -181,7 +181,7 @@ export const deleteCoupon = async (req, res) => {
 };
 export const validateAndApplyCoupon = async (req, res) => {
     try {
-        const { code, coursePrice = 0, apply = false } = req.body;
+        const { code, coursePrice = 0, courseId, apply = false } = req.body;
         if (!code) {
             res.status(400).json({ success: false, message: 'Please provide a coupon code' });
             return;
@@ -208,8 +208,22 @@ export const validateAndApplyCoupon = async (req, res) => {
             });
             return;
         }
+        // Security (H-09): Enforce applicableCourses restriction when configured on the coupon
+        const applicableList = Array.isArray(coupon.applicableCourses)
+            ? coupon.applicableCourses.map((c) => String(c).trim()).filter(Boolean)
+            : [];
+        if (applicableList.length > 0 && !applicableList.includes('ALL')) {
+            const reqCourseId = courseId ? String(courseId).trim() : '';
+            if (!reqCourseId || !applicableList.includes(reqCourseId)) {
+                res.status(400).json({
+                    success: false,
+                    message: 'This coupon code is not applicable to the selected course.'
+                });
+                return;
+            }
+        }
         const price = Number(coursePrice) || 0;
-        if (coupon.minCoursePrice && price > 0 && price < coupon.minCoursePrice) {
+        if (coupon.minCoursePrice && coupon.minCoursePrice > 0 && price < coupon.minCoursePrice) {
             res.status(400).json({
                 success: false,
                 message: `This coupon is valid on course prices of ₹${coupon.minCoursePrice.toLocaleString('en-IN')} or above.`
@@ -227,12 +241,20 @@ export const validateAndApplyCoupon = async (req, res) => {
         else {
             discountAmount = Math.min(coupon.discountValue, price);
         }
-        // Only allow mutating usedCount when authenticated and atomically within usageLimit
+        // Security (H-09): Prevent coupon exhaustion DoS — direct apply:true mutation requires ADMIN/SUPER_ADMIN
         if (apply === true) {
+            const roleUpper = String(req.user?.role || '').toUpperCase();
             if (!req.user) {
                 res.status(401).json({
                     success: false,
                     message: 'Authentication required to apply coupon redemption.'
+                });
+                return;
+            }
+            if (!['ADMIN', 'SUPER_ADMIN', 'DIRECTOR'].includes(roleUpper)) {
+                res.status(403).json({
+                    success: false,
+                    message: 'Coupon usage is finalized automatically upon payment verification.'
                 });
                 return;
             }

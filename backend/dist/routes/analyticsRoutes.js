@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { getDashboardAnalytics } from '../controllers/analyticsController.js';
-import { directoryProtect } from '../middlewares/authMiddleware.js';
+import { protect, authorize } from '../middlewares/authMiddleware.js';
 const router = Router();
-// Dashboard analytics overview (supports valid JWT and admin session)
-router.get('/', directoryProtect, getDashboardAnalytics);
+// Executive financial & dashboard analytics (H-14: strictly ADMIN / SUPER_ADMIN)
+router.get('/', protect, authorize('SUPER_ADMIN', 'ADMIN'), getDashboardAnalytics);
 export default router;

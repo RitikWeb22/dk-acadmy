@@ -13,24 +13,51 @@ export interface AuthRequest extends Request {
 interface DecodedToken {
   id: string;
   role: string;
+  tv?: number;
   iat: number;
   exp: number;
 }
 
-export const protect = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
-  let token: string | undefined;
-
-  if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-    token = req.headers.authorization.split(' ')[1];
-  } else if (req.headers['x-access-token']) {
-    token = req.headers['x-access-token'] as string;
-  } else if ((req as any).cookies?.token) {
-    token = (req as any).cookies.token;
-  } else if ((req as any).cookies?.adminToken) {
-    token = (req as any).cookies.adminToken;
-  } else if (req.query?.token && typeof req.query.token === 'string') {
-    token = req.query.token;
+const extractToken = (req: Request): string | undefined => {
+  if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+    return req.headers.authorization.slice(7).trim();
   }
+  if (typeof req.headers['x-access-token'] === 'string' && req.headers['x-access-token'].trim()) {
+    return req.headers['x-access-token'].trim();
+  }
+  const cookies = (req as any).cookies;
+  if (cookies && typeof cookies === 'object') {
+    if (typeof cookies.token === 'string' && cookies.token.trim()) {
+      return cookies.token.trim();
+    }
+    if (typeof cookies.adminToken === 'string' && cookies.adminToken.trim()) {
+      return cookies.adminToken.trim();
+    }
+  }
+  // Security: Never accept authentication tokens in URL query parameters (prevents log/Referer leakage)
+  return undefined;
+};
+
+const isTokenRevokedForUser = (decoded: DecodedToken, user: IUser): boolean => {
+  const currentVersion = user.tokenVersion || 0;
+  if (typeof decoded.tv === 'number') {
+    if (decoded.tv !== currentVersion) return true;
+  } else if (currentVersion > 0) {
+    // Legacy token without tv claim is invalidated once user logs out or rotates password
+    return true;
+  }
+
+  if (user.passwordChangedAt && decoded.iat) {
+    const changedAtMs = new Date(user.passwordChangedAt).getTime();
+    if (decoded.iat * 1000 < changedAtMs) {
+      return true;
+    }
+  }
+  return false;
+};
+
+export const protect = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+  const token = extractToken(req);
 
   if (!token) {
     if (
@@ -62,29 +89,58 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
       return;
     }
 
-    if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(decoded.id)) {
-      const user = await User.findById(decoded.id).select('-password');
-      if (user) {
-        if (user.isSuspended) {
-          res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
-          return;
-        }
-        req.user = user;
+    if (mongoose.connection.readyState !== 1) {
+      // Only permit stateless mock verification in automated unit tests without DB
+      if (env.NODE_ENV === 'test') {
+        req.user = {
+          _id: decoded.id as any,
+          id: decoded.id,
+          role: (decoded.role || 'STUDENT') as any
+        } as any;
         next();
         return;
-      } else {
-        res.status(401).json({ success: false, message: 'The user belonging to this token no longer exists.' });
-        return;
       }
+      res.status(503).json({
+        success: false,
+        message: 'Authentication service temporarily unavailable. Please retry shortly.'
+      });
+      return;
     }
 
-    // Cryptographically verified stateless fallback user (e.g. test runner mock IDs)
-    req.user = {
-      _id: decoded.id as any,
-      id: decoded.id,
-      role: (decoded.role || 'STUDENT') as any
-    } as any;
+    if (!mongoose.Types.ObjectId.isValid(decoded.id)) {
+      if (env.NODE_ENV === 'test') {
+        req.user = {
+          _id: decoded.id as any,
+          id: decoded.id,
+          role: (decoded.role || 'STUDENT') as any
+        } as any;
+        next();
+        return;
+      }
+      res.status(401).json({ success: false, message: 'Invalid authentication token subject.' });
+      return;
+    }
 
+    const user = await User.findById(decoded.id).select('-password +tokenVersion +passwordChangedAt');
+    if (!user) {
+      res.status(401).json({ success: false, message: 'The user belonging to this token no longer exists.' });
+      return;
+    }
+
+    if (user.isSuspended) {
+      res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
+      return;
+    }
+
+    if (isTokenRevokedForUser(decoded, user)) {
+      res.status(401).json({
+        success: false,
+        message: 'Session has been invalidated. Please sign in again.'
+      });
+      return;
+    }
+
+    req.user = user;
     next();
   } catch (error: any) {
     res.status(401).json({
@@ -95,15 +151,11 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
 };
 
 /**
- * Optional Authentication: Populates req.user if valid token is provided,
- * but does not reject unauthenticated visitors (e.g., checkout flows).
+ * Optional Authentication: Populates req.user if a valid, non-revoked token is provided,
+ * but does not reject unauthenticated visitors (e.g., public catalog / checkout flows).
  */
 export const optionalProtect = async (req: AuthRequest, _res: Response, next: NextFunction): Promise<void> => {
-  let token: string | undefined;
-
-  if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-    token = req.headers.authorization.split(' ')[1];
-  }
+  const token = extractToken(req);
 
   if (!token) {
     return next();
@@ -114,20 +166,23 @@ export const optionalProtect = async (req: AuthRequest, _res: Response, next: Ne
     const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] }) as DecodedToken;
 
     if (decoded?.id) {
-      if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(decoded.id)) {
-        const user = await User.findById(decoded.id).select('-password');
-        if (user && !user.isSuspended) {
-          req.user = user;
-          return next();
+      if (mongoose.connection.readyState !== 1) {
+        if (env.NODE_ENV === 'test') {
+          req.user = {
+            _id: decoded.id as any,
+            id: decoded.id,
+            role: (decoded.role || 'STUDENT') as any
+          } as any;
         }
         return next();
       }
 
-      req.user = {
-        _id: decoded.id as any,
-        id: decoded.id,
-        role: (decoded.role || 'STUDENT') as any
-      } as any;
+      if (mongoose.Types.ObjectId.isValid(decoded.id)) {
+        const user = await User.findById(decoded.id).select('-password +tokenVersion +passwordChangedAt');
+        if (user && !user.isSuspended && !isTokenRevokedForUser(decoded, user)) {
+          req.user = user;
+        }
+      }
     }
   } catch {
     // Ignore invalid optional tokens
@@ -146,7 +201,7 @@ export const directoryProtect = async (req: AuthRequest, res: Response, next: Ne
 export const authorize = (...roles: string[]) => {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
     const rawRole = String(req.user?.role || '').toUpperCase().replace(/[\s_-]+/g, '_');
-    
+
     // Super admin has unrestricted authorization
     if (rawRole === 'SUPER_ADMIN' || rawRole === 'DIRECTOR') {
       next();

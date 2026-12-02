@@ -111,15 +111,59 @@ function normalizeCoursePayload(data) {
     }
     return normalized;
 }
+const isCourseAdmin = (req) => {
+    const role = String(req.user?.role || '').toUpperCase();
+    return ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY', 'DIRECTOR'].includes(role);
+};
+const isUserEnrolledInCourse = (course, req) => {
+    if (isCourseAdmin(req))
+        return true;
+    if (Number(course?.price) === 0 || course?.isFree === true)
+        return true;
+    const user = req.user;
+    if (!user)
+        return false;
+    const enrolled = Array.isArray(user.enrolledCourses) ? user.enrolledCourses : [];
+    return enrolled.some((c) => {
+        const cId = typeof c === 'string' ? c : c?.courseId || c?.id || String(c);
+        return cId === course.id || cId === course.slug || cId === String(course._id) || cId === 'all-access';
+    });
+};
+const sanitizeCourseForRequester = (course, req) => {
+    if (!course || isUserEnrolledInCourse(course, req))
+        return course;
+    const clone = { ...course };
+    if (Array.isArray(clone.curriculumSections)) {
+        clone.curriculumSections = clone.curriculumSections.map((sec) => ({
+            ...sec,
+            lectures: Array.isArray(sec.lectures)
+                ? sec.lectures.map((lec) => {
+                    const isFreeLec = Boolean(lec?.isFreePreview || lec?.isFree || lec?.isPreview);
+                    if (isFreeLec && lec?.isLocked !== true)
+                        return lec;
+                    const lockedLec = { ...lec, isLocked: true };
+                    delete lockedLec.videoUrl;
+                    delete lockedLec.notesPdfUrl;
+                    delete lockedLec.dppPdfUrl;
+                    delete lockedLec.dppUrl;
+                    delete lockedLec.mcqs;
+                    return lockedLec;
+                })
+                : []
+        }));
+    }
+    return clone;
+};
 export const getAllCourses = async (req, res) => {
     try {
         const { category, targetClass, mode, goal, academicSession, status, includeDrafts, search, page, limit } = req.query;
         const filter = {};
+        const requesterIsAdmin = isCourseAdmin(req);
         // Exclude permanently deleted courses
         const deletedConfig = await CMSConfig.findOne({ key: 'deleted_course_ids' }).lean().catch(() => null);
         const deletedIds = Array.isArray(deletedConfig?.data) ? deletedConfig.data : [];
         const isDefaultQuery = !category && !targetClass && !mode && !goal && !academicSession && !status && !includeDrafts && !search && !page && !limit;
-        if (isDefaultQuery) {
+        if (isDefaultQuery && !requesterIsAdmin) {
             const cachedCourses = await cacheGet('courses:all');
             if (cachedCourses && Array.isArray(cachedCourses)) {
                 const filteredCached = deletedIds.length > 0
@@ -128,7 +172,8 @@ export const getAllCourses = async (req, res) => {
                         !deletedIds.includes(c.id) &&
                         !deletedIds.includes(c.title))
                     : cachedCourses;
-                res.status(200).json({ success: true, count: filteredCached.length, deletedIds, data: filteredCached });
+                const safeCached = filteredCached.map((c) => sanitizeCourseForRequester(c, req));
+                res.status(200).json({ success: true, count: safeCached.length, deletedIds, data: safeCached });
                 return;
             }
         }
@@ -139,11 +184,11 @@ export const getAllCourses = async (req, res) => {
             filter.title = { $nin: deletedIds };
         }
         if (category && category !== 'All')
-            filter.category = category;
+            filter.category = String(category);
         if (targetClass && targetClass !== 'All')
-            filter.targetClass = targetClass;
+            filter.targetClass = String(targetClass);
         if (mode && mode !== 'All')
-            filter.deliveryMode = mode;
+            filter.deliveryMode = String(mode);
         if (goal && goal !== 'All' && goal !== 'all') {
             filter.$or = [
                 { goal: String(goal).toLowerCase() },
@@ -151,14 +196,20 @@ export const getAllCourses = async (req, res) => {
             ];
         }
         if (academicSession && academicSession !== 'All') {
-            filter.academicSession = academicSession;
+            filter.academicSession = String(academicSession);
         }
-        if (status && status !== 'All') {
-            filter.status = String(status).toLowerCase();
+        // Security (C-09): Only admins may view draft/archived courses
+        if (requesterIsAdmin) {
+            if (status && status !== 'All') {
+                filter.status = String(status).toLowerCase();
+            }
+            else if (includeDrafts !== 'true') {
+                filter.status = { $nin: ['draft', 'archived'] };
+            }
         }
-        else if (includeDrafts !== 'true') {
-            // Rule 1 & 2: By default on student-facing queries, hide draft and archived courses
+        else {
             filter.status = { $nin: ['draft', 'archived'] };
+            filter.isPublished = { $ne: false };
         }
         if (search && typeof search === 'string' && search.trim()) {
             const q = escapeRegex(search.trim());
@@ -192,7 +243,7 @@ export const getAllCourses = async (req, res) => {
                 page: pagination.page,
                 totalPages: Math.ceil(total / pagination.limit),
                 hasMore: pagination.page * pagination.limit < total,
-                data: courses
+                data: courses.map((c) => sanitizeCourseForRequester(c, req))
             });
             return;
         }
@@ -277,10 +328,11 @@ export const getAllCourses = async (req, res) => {
             });
         });
         const courses = [...rawCourses, ...synthesizedTrackCourses];
-        if (isDefaultQuery) {
+        if (isDefaultQuery && !requesterIsAdmin) {
             await cacheSet('courses:all', courses, 60);
         }
-        res.status(200).json({ success: true, count: courses.length, deletedIds, data: courses });
+        const safeCourses = courses.map((c) => sanitizeCourseForRequester(c, req));
+        res.status(200).json({ success: true, count: safeCourses.length, deletedIds, data: safeCourses });
     }
     catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -290,9 +342,17 @@ export const getCourseBySlug = async (req, res) => {
     try {
         const slug = String(req.params.slug);
         const cacheKey = `course:${slug}`;
+        const requesterIsAdmin = isCourseAdmin(req);
         const cachedCourse = await cacheGet(cacheKey);
         if (cachedCourse) {
-            res.status(200).json({ success: true, data: cachedCourse });
+            if (!requesterIsAdmin &&
+                (String(cachedCourse.status || '').toLowerCase() === 'draft' ||
+                    String(cachedCourse.status || '').toLowerCase() === 'archived' ||
+                    cachedCourse.isPublished === false)) {
+                res.status(404).json({ success: false, message: 'Course not found' });
+                return;
+            }
+            res.status(200).json({ success: true, data: sanitizeCourseForRequester(cachedCourse, req) });
             return;
         }
         let course = await Course.findOne({
@@ -395,8 +455,15 @@ export const getCourseBySlug = async (req, res) => {
                 })
             }));
         }
+        if (!requesterIsAdmin &&
+            (String(course.status || '').toLowerCase() === 'draft' ||
+                String(course.status || '').toLowerCase() === 'archived' ||
+                course.isPublished === false)) {
+            res.status(404).json({ success: false, message: 'Course not found' });
+            return;
+        }
         await cacheSet(cacheKey, course, 60);
-        res.status(200).json({ success: true, data: course });
+        res.status(200).json({ success: true, data: sanitizeCourseForRequester(course, req) });
     }
     catch (error) {
         res.status(500).json({ success: false, message: error.message });

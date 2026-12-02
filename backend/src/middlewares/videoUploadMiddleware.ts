@@ -25,12 +25,13 @@ const videoDiskStorage = multer.diskStorage({
   }
 });
 
-// File filter: accept only video containers
+// File filter: accept only video containers (M-03: require BOTH allowed extension AND video/octet-stream MIME)
 const videoFilter = (_req: any, file: any, cb: any) => {
   const allowedExts = ['.mp4', '.mkv', '.mov', '.webm', '.avi', '.m4v'];
-  const ext = path.extname(file.originalname).toLowerCase();
-  
-  if (allowedExts.includes(ext) || file.mimetype?.startsWith('video/')) {
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  const mime = String(file.mimetype || '').toLowerCase();
+
+  if (allowedExts.includes(ext) && (mime.startsWith('video/') || mime === 'application/octet-stream')) {
     cb(null, true);
   } else {
     cb(new Error('Invalid video format. Supported formats: MP4, MKV, MOV, WEBM.'));

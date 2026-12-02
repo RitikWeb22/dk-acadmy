@@ -20,7 +20,7 @@ const fetchGooglePublicCerts = async () => {
     cachedCerts = { certs, expiresAt: now + ttlMs };
     return certs;
 };
-export const verifyFirebaseIdToken = async (idToken) => {
+export const verifyFirebaseIdToken = async (idToken, options) => {
     const decodedComplete = jwt.decode(idToken, { complete: true });
     if (!decodedComplete?.header?.kid || !decodedComplete?.payload?.aud) {
         throw new Error('Invalid Firebase verification token.');
@@ -48,6 +48,15 @@ export const verifyFirebaseIdToken = async (idToken) => {
     });
     if (!verified?.sub) {
         throw new Error('Firebase token missing subject.');
+    }
+    // Enforce recent authentication for sensitive flows (e.g., password reset)
+    const maxAge = options?.maxAuthAgeSeconds;
+    if (typeof maxAge === 'number' && maxAge > 0) {
+        const authTimeSec = Number(verified.auth_time || 0);
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (!authTimeSec || nowSec - authTimeSec > maxAge) {
+            throw new Error('Firebase OTP verification is too old. Please verify a fresh OTP.');
+        }
     }
     return verified;
 };

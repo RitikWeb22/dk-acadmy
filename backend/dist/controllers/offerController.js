@@ -95,9 +95,36 @@ export const getAllOffers = async (_req, res) => {
 };
 export const createOrUpdateOffer = async (req, res) => {
     try {
-        const { id, _id, ...offerData } = req.body;
+        const { id, _id } = req.body;
         const offerId = (id || _id);
-        if (!offerData.title || !offerData.title.trim()) {
+        // Security (H-14): Explicit field allowlist prevents mass assignment
+        const ALLOWED_OFFER_FIELDS = [
+            'title',
+            'subtitle',
+            'description',
+            'badge',
+            'offerType',
+            'discountPercent',
+            'discountAmount',
+            'couponCode',
+            'ctaText',
+            'ctaLink',
+            'imageUrl',
+            'backgroundColor',
+            'textColor',
+            'targetCourses',
+            'validFrom',
+            'validUntil',
+            'isActive',
+            'priority'
+        ];
+        const offerData = {};
+        for (const field of ALLOWED_OFFER_FIELDS) {
+            if (req.body[field] !== undefined) {
+                offerData[field] = req.body[field];
+            }
+        }
+        if (!offerData.title || typeof offerData.title !== 'string' || !offerData.title.trim()) {
             res.status(400).json({ success: false, message: 'Offer title is required' });
             return;
         }

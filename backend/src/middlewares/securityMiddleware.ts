@@ -9,7 +9,7 @@ import { env } from '../config/env.js';
  */
 export const globalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 10000, // Generous ceiling to prevent false-positive lockouts
+  max: 1000, // Balanced production ceiling per IP
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => {
@@ -54,6 +54,8 @@ export const sensitiveActionLimiter = rateLimit({
  * Recursively removes MongoDB operator keys (e.g. $gt, $ne, $regex) and dotted keys
  * to stop NoSQL injection attacks dead in their tracks.
  */
+const DANGEROUS_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function sanitizeObject(obj: any): any {
   if (!obj || typeof obj !== 'object') {
     return obj;
@@ -64,8 +66,8 @@ function sanitizeObject(obj: any): any {
   }
 
   for (const key of Object.keys(obj)) {
-    // Check for MongoDB injection operators or dot notation path traversal
-    if (key.startsWith('$') || key.includes('.')) {
+    // Check for MongoDB injection operators, dot notation, or JS prototype pollution keys
+    if (key.startsWith('$') || key.includes('.') || DANGEROUS_PROTO_KEYS.has(key)) {
       delete obj[key];
     } else {
       obj[key] = sanitizeObject(obj[key]);

@@ -7,7 +7,7 @@
  * If Pandoc binary is not installed or errors on host, provides seamless
  * fallback to the pure-Node JSZip OMML extractor (docxMathExtractor).
  */
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
@@ -15,13 +15,13 @@ import os from 'os';
 import crypto from 'crypto';
 import { extractQuestionsFromDocxNative } from '../../utils/docxMathExtractor.js';
 import { normalizeCanonicalMath } from './mathNormalizer.js';
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 /**
  * Checks if pandoc executable is available on the host environment.
  */
 export async function isPandocAvailable() {
     try {
-        await execAsync('pandoc --version');
+        await execFileAsync('pandoc', ['--version'], { timeout: 5000 });
         return true;
     }
     catch {
@@ -42,8 +42,8 @@ export async function extractDocxToMarkdown(buffer, subject = 'Mathematics', tar
         const hasPandoc = await isPandocAvailable();
         if (hasPandoc) {
             try {
-                const cmd = `pandoc -f docx -t markdown+tex_math_dollars --wrap=none --extract-media="${mediaDir}" "${docxPath}"`;
-                const { stdout } = await execAsync(cmd, { maxBuffer: 50 * 1024 * 1024 });
+                // Security (M-15): Use execFile (no shell) with bounded 30s timeout
+                const { stdout } = await execFileAsync('pandoc', ['-f', 'docx', '-t', 'markdown+tex_math_dollars', '--wrap=none', `--extract-media=${mediaDir}`, docxPath], { maxBuffer: 50 * 1024 * 1024, timeout: 30000 });
                 // Collect extracted media filenames
                 let mediaFiles = [];
                 if (fs.existsSync(mediaDir)) {

@@ -326,8 +326,9 @@ export const lmsVideoController = {
                 revoked: false,
                 lastHeartbeat: new Date()
             });
-            // Feature B: Short-lived Playback Token (15 minutes expiry)
+            // Feature B: Short-lived Playback Token (15 minutes expiry, scoped to videoId & PlaybackSession)
             const tokenPayload = {
+                purpose: 'hls_playback',
                 studentId: user._id.toString(),
                 email: user.email,
                 courseId,
@@ -335,7 +336,7 @@ export const lmsVideoController = {
                 videoId: videoId || '',
                 sessionId
             };
-            const playbackToken = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '15m' });
+            const playbackToken = jwt.sign(tokenPayload, JWT_SECRET, { algorithm: 'HS256', expiresIn: '15m' });
             // Unmasked user email for forensic anti-piracy dynamic watermark (Feature C)
             const watermarkEmail = user.email || user.phone || 'student@dkacademyjee.com';
             res.status(200).json({
@@ -354,34 +355,37 @@ export const lmsVideoController = {
             res.status(500).json({ success: false, message: error.message || 'Failed to generate playback token' });
         }
     },
-    // 4. Secure Stream Playlist (.m3u8) with Token Verification
+    // 4. Secure Stream Playlist (.m3u8) with Scoped Playback Token Verification
     streamMasterPlaylist: async (req, res) => {
         try {
-            const { videoId } = req.params;
+            const vId = path.basename(String(req.params.videoId));
             const token = req.query.token || (req.headers.authorization?.split(' ')[1]);
             if (!token) {
                 res.status(403).json({ success: false, message: 'Forbidden: Missing playback authorization token' });
                 return;
             }
-            // Verify token
             let decoded;
             try {
                 decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
             }
-            catch (err) {
+            catch {
                 res.status(403).json({ success: false, message: 'Forbidden: Playback token expired or invalid' });
                 return;
             }
-            // Feature D check: verify session has not been revoked
-            if (decoded.sessionId) {
-                const session = await PlaybackSession.findOne({ sessionId: decoded.sessionId });
-                if (session && session.revoked) {
-                    res.status(403).json({ success: false, message: 'Session terminated: Another device is currently playing' });
-                    return;
-                }
+            // Security (C-03): Enforce scoped HLS playback token bound to requested videoId and active PlaybackSession
+            if (decoded?.purpose !== 'hls_playback' ||
+                !decoded?.sessionId ||
+                !decoded?.videoId ||
+                String(decoded.videoId) !== vId) {
+                res.status(403).json({ success: false, message: 'Forbidden: Token is not authorized for this video stream' });
+                return;
+            }
+            const session = await PlaybackSession.findOne({ sessionId: String(decoded.sessionId) });
+            if (!session || session.revoked || !session.isActive) {
+                res.status(403).json({ success: false, message: 'Session terminated: Please restart playback' });
+                return;
             }
             const baseHlsDir = path.resolve(process.cwd(), 'storage', 'private', 'hls');
-            const vId = path.basename(String(req.params.videoId));
             const playlistPath = path.join(baseHlsDir, vId, 'master.m3u8');
             if (!path.resolve(playlistPath).startsWith(baseHlsDir + path.sep) || !fs.existsSync(playlistPath)) {
                 res.status(404).json({ success: false, message: 'HLS master playlist not found or still processing' });
@@ -401,7 +405,6 @@ export const lmsVideoController = {
                 .join('\n');
             res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Access-Control-Allow-Origin', '*');
             res.send(rewritten);
         }
         catch (error) {
@@ -424,16 +427,21 @@ export const lmsVideoController = {
             try {
                 decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
             }
-            catch (err) {
+            catch {
                 res.status(403).json({ success: false, message: 'Forbidden: Playback token expired or invalid' });
                 return;
             }
-            if (decoded?.sessionId) {
-                const session = await PlaybackSession.findOne({ sessionId: decoded.sessionId });
-                if (session && session.revoked) {
-                    res.status(403).json({ success: false, message: 'Session terminated: Another device is currently playing' });
-                    return;
-                }
+            if (decoded?.purpose !== 'hls_playback' ||
+                !decoded?.sessionId ||
+                !decoded?.videoId ||
+                String(decoded.videoId) !== vId) {
+                res.status(403).json({ success: false, message: 'Forbidden: Token is not authorized for this video stream' });
+                return;
+            }
+            const session = await PlaybackSession.findOne({ sessionId: String(decoded.sessionId) });
+            if (!session || session.revoked || !session.isActive) {
+                res.status(403).json({ success: false, message: 'Session terminated: Please restart playback' });
+                return;
             }
             const filePath = path.join(baseHlsDir, vId, pName);
             if (!path.resolve(filePath).startsWith(baseHlsDir + path.sep) || !fs.existsSync(filePath)) {
@@ -454,7 +462,6 @@ export const lmsVideoController = {
                 .join('\n');
             res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Access-Control-Allow-Origin', '*');
             res.send(rewritten);
         }
         catch (error) {
@@ -477,16 +484,21 @@ export const lmsVideoController = {
             try {
                 decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
             }
-            catch (err) {
+            catch {
                 res.status(403).json({ success: false, message: 'Forbidden: Segment authorization expired' });
                 return;
             }
-            if (decoded?.sessionId) {
-                const session = await PlaybackSession.findOne({ sessionId: decoded.sessionId });
-                if (session && session.revoked) {
-                    res.status(403).json({ success: false, message: 'Session terminated: Another device is currently playing' });
-                    return;
-                }
+            if (decoded?.purpose !== 'hls_playback' ||
+                !decoded?.sessionId ||
+                !decoded?.videoId ||
+                String(decoded.videoId) !== vId) {
+                res.status(403).json({ success: false, message: 'Forbidden: Token is not authorized for this video segment' });
+                return;
+            }
+            const session = await PlaybackSession.findOne({ sessionId: String(decoded.sessionId) });
+            if (!session || session.revoked || !session.isActive) {
+                res.status(403).json({ success: false, message: 'Session terminated: Please restart playback' });
+                return;
             }
             const segmentPath = path.join(baseHlsDir, vId, sName);
             if (!path.resolve(segmentPath).startsWith(baseHlsDir + path.sep) || !fs.existsSync(segmentPath)) {
@@ -495,7 +507,6 @@ export const lmsVideoController = {
             }
             res.setHeader('Content-Type', 'video/mp2t');
             res.setHeader('Cache-Control', 'private, max-age=3600');
-            res.setHeader('Access-Control-Allow-Origin', '*');
             const fileStream = fs.createReadStream(segmentPath);
             fileStream.pipe(res);
         }
@@ -512,13 +523,19 @@ export const lmsVideoController = {
                 res.status(400).json({ success: false, message: 'Session ID required' });
                 return;
             }
-            const session = await PlaybackSession.findOne({ sessionId });
+            const session = await PlaybackSession.findOne({ sessionId: String(sessionId) });
             if (!session) {
                 res.status(404).json({ success: false, active: false, message: 'Playback session not found' });
                 return;
             }
             if (req.user && session.studentId && session.studentId.toString() !== req.user._id.toString()) {
                 res.status(403).json({ success: false, message: 'Unauthorized session access' });
+                return;
+            }
+            if (deviceFingerprint &&
+                session.deviceFingerprint &&
+                String(deviceFingerprint) !== String(session.deviceFingerprint)) {
+                res.status(403).json({ success: false, active: false, message: 'Device fingerprint mismatch' });
                 return;
             }
             if (session.revoked || !session.isActive) {

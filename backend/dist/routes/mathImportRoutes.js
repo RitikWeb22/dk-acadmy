@@ -116,9 +116,13 @@ router.post('/ai-repair', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGE
 /**
  * 5. KaTeX Mathematical Content Validator (Step 6)
  */
-router.post('/validate', async (req, res) => {
+router.post('/validate', protect, async (req, res) => {
     try {
         const { statement = '', options = [], isOcrOrAi = false } = req.body;
+        if (typeof statement !== 'string' || statement.length > 100000) {
+            res.status(413).json({ error: 'Statement payload exceeds 100KB limit' });
+            return;
+        }
         const validation = validateQuestion(statement, options, Boolean(isOcrOrAi));
         res.status(200).json({
             success: true,
@@ -133,9 +137,13 @@ router.post('/validate', async (req, res) => {
 /**
  * 6. Mathematical Normalizer (Step 4 & Storage Rule)
  */
-router.post('/normalize', async (req, res) => {
+router.post('/normalize', protect, async (req, res) => {
     try {
         const { text = '' } = req.body;
+        if (typeof text !== 'string' || text.length > 100000) {
+            res.status(413).json({ error: 'Text payload exceeds 100KB limit' });
+            return;
+        }
         const normalized = normalizeCanonicalMath(text);
         const validation = validateTextField(normalized);
         res.status(200).json({

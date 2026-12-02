@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getAllDppPyq, getDppPyqByIdOrSlug, createDppPyq, updateDppPyq, reorderDppPyq, normalizeOrdersPerClass, deleteDppPyq, importPdfQuestions, bulkUploadDppPyqDocuments, getPdfImportHistory, getPdfImportById, updateExtractedQuestionInStaging, getQuestionBank, createOrUpdateQuestionBankItem, batchAddToQuestionBank, deleteQuestionBankItem } from '../controllers/dppPyqController.js';
 import { formatMathWithAi } from '../controllers/aiFormatController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import { uploadPdfMiddleware } from '../middlewares/uploadMiddleware.js';
 const router = Router();
@@ -44,9 +44,9 @@ router.get('/question-bank', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MAN
 router.post('/question-bank', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), createOrUpdateQuestionBankItem);
 router.post('/question-bank/batch', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), batchAddToQuestionBank);
 router.delete('/question-bank/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER'), deleteQuestionBankItem);
-// 3. Public catalog & practice view
-router.get('/', getAllDppPyq);
-router.get('/:id', getDppPyqByIdOrSlug);
+// 3. Public catalog & practice view (optionalProtect enables enrollment & role checks)
+router.get('/', optionalProtect, getAllDppPyq);
+router.get('/:id', optionalProtect, getDppPyqByIdOrSlug);
 // 4. Admin & Faculty creation/management routes
 router.post('/', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), validate({ body: createDppPyqSchema }), createDppPyq);
 router.put('/reorder', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), reorderDppPyq);

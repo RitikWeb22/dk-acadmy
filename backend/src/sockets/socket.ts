@@ -16,26 +16,22 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
         // Allow requests with no origin (like mobile apps, curl, or same-origin)
         if (!origin) return callback(null, true);
 
-        // Always allow localhost and loopback IP origins on any port for local development
-        if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+        // Allow localhost and loopback IP origins ONLY outside production
+        if (env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
           return callback(null, true);
         }
 
-        // Always allow production domain dkacademyjee.com and its subdomains
-        if (/^https?:\/\/([a-zA-Z0-9-]+\.)*dkacademyjee\.com(:\d+)?$/.test(origin)) {
-          return callback(null, true);
-        }
-
-        // Check configured allowedOrigins from environment
+        // Allow production domain dkacademyjee.com and its subdomains (HTTPS in production)
         if (
-          allowedOrigins.includes('*') ||
-          allowedOrigins.some((allowed) => allowed === origin || (allowed && allowed.includes(origin)))
+          env.NODE_ENV === 'production'
+            ? /^https:\/\/([a-zA-Z0-9-]+\.)*dkacademyjee\.com(:\d+)?$/.test(origin)
+            : /^https?:\/\/([a-zA-Z0-9-]+\.)*dkacademyjee\.com(:\d+)?$/.test(origin)
         ) {
           return callback(null, true);
         }
 
-        // Allow Vercel preview deployments matching strict pattern
-        if (/^https:\/\/[a-zA-Z0-9-]+\.vercel\.app$/.test(origin)) {
+        // Check configured allowedOrigins from environment using strict exact match
+        if (allowedOrigins.some((allowed) => allowed && allowed !== '*' && allowed === origin)) {
           return callback(null, true);
         }
 
@@ -118,11 +114,23 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       return eventCount > 30;
     };
 
-    // Client-side authentication event
+    // Client-side authentication event (rate-limited, leaves previous user/admin rooms on re-auth)
     socket.on('authenticate', (data: { token?: string }) => {
+      if (isRateLimited()) {
+        socket.emit('error', { message: 'Rate limit exceeded' });
+        return;
+      }
       try {
         if (!data?.token || typeof data.token !== 'string') return;
         const decoded = jwt.verify(data.token, env.JWT_SECRET, { algorithms: ['HS256'] }) as any;
+
+        // Leave any prior user/admin rooms before switching identity
+        for (const r of socket.rooms) {
+          if (r.startsWith('user:') || r === 'admin_room' || r === 'counselor_room' || r === 'staff_room') {
+            socket.leave(r);
+          }
+        }
+
         socket.data.user = decoded;
 
         if (decoded?.id) {
@@ -134,7 +142,7 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           socket.join('admin_room');
         }
         socket.emit('authenticated', { userId: decoded.id, role: decoded.role });
-      } catch (err) {
+      } catch {
         socket.emit('auth_error', { message: 'Invalid token' });
       }
     });
@@ -212,25 +220,52 @@ export const broadcastCMSUpdated = (type: string, id?: string, data?: any): void
   }
 };
 
+const isPubliclyPublished = (item: any): boolean => {
+  if (!item || typeof item !== 'object') return false;
+  if (item.isPublished === false) return false;
+  const status = String(item.status || '').toLowerCase();
+  if (status === 'draft' || status === 'scheduled' || status === 'archived' || status === 'unpublished') {
+    return false;
+  }
+  return true;
+};
+
+const toPublicContentMeta = (item: any) => ({
+  id: item?.id || item?._id?.toString?.() || undefined,
+  _id: item?._id?.toString?.() || undefined,
+  slug: item?.slug,
+  title: item?.title,
+  subject: item?.subject,
+  examType: item?.examType,
+  moduleType: item?.moduleType || item?.type,
+  status: item?.status,
+  updatedAt: item?.updatedAt || new Date().toISOString()
+});
+
 export const broadcastCourseCreated = (course: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting course:created for: ${course.title || course.slug}`);
-    io.emit('course:created', course);
-    io.emit('cms_updated', { type: 'courses', action: 'create', data: course, timestamp: Date.now() });
+    io.to('admin_room').emit('course:created', course);
+    if (isPubliclyPublished(course)) {
+      const safeMeta = toPublicContentMeta(course);
+      io.emit('course:created', safeMeta);
+      io.emit('cms_updated', { type: 'courses', action: 'create', id: safeMeta.id, timestamp: Date.now() });
+    }
   }
 };
 
 export const broadcastCourseUpdated = (course: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting course:updated for: ${course.title || course.slug}`);
-    io.emit('course:updated', course);
-    io.emit('cms_updated', { type: 'courses', action: 'update', data: course, timestamp: Date.now() });
+    io.to('admin_room').emit('course:updated', course);
+    if (isPubliclyPublished(course)) {
+      const safeMeta = toPublicContentMeta(course);
+      io.emit('course:updated', safeMeta);
+      io.emit('cms_updated', { type: 'courses', action: 'update', id: safeMeta.id, timestamp: Date.now() });
+    }
   }
 };
 
 export const broadcastCourseDeleted = (courseId: string): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting course:deleted for: ${courseId}`);
     io.emit('course:deleted', { id: courseId });
     io.emit('cms_updated', { type: 'courses', action: 'delete', id: courseId, timestamp: Date.now() });
   }
@@ -238,7 +273,6 @@ export const broadcastCourseDeleted = (courseId: string): void => {
 
 export const broadcastPaymentSuccess = (paymentData: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting payment:success for order: ${paymentData.orderId || paymentData.paymentId}`);
     io.to('admin_room').emit('payment:success', paymentData);
     io.to('admin_room').emit('order:created', paymentData);
     io.emit('cms_updated', { type: 'enrollment', courseId: paymentData.courseId, timestamp: Date.now() });
@@ -259,23 +293,29 @@ export const broadcastStudentRegistered = (student: any): void => {
 
 export const broadcastTestSeriesCreated = (testSeries: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting test_series:created for: ${testSeries.title || testSeries.slug}`);
-    io.emit('test_series:created', testSeries);
-    io.emit('cms_updated', { type: 'test_series', action: 'create', data: testSeries, timestamp: Date.now() });
+    // Full document only to admin_room; public sockets receive safe metadata ONLY if Published
+    io.to('admin_room').emit('test_series:created', testSeries);
+    if (isPubliclyPublished(testSeries)) {
+      const safeMeta = toPublicContentMeta(testSeries);
+      io.emit('test_series:created', safeMeta);
+      io.emit('cms_updated', { type: 'test_series', action: 'create', id: safeMeta.id, timestamp: Date.now() });
+    }
   }
 };
 
 export const broadcastTestSeriesUpdated = (testSeries: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting test_series:updated for: ${testSeries.title || testSeries.slug}`);
-    io.emit('test_series:updated', testSeries);
-    io.emit('cms_updated', { type: 'test_series', action: 'update', data: testSeries, timestamp: Date.now() });
+    io.to('admin_room').emit('test_series:updated', testSeries);
+    if (isPubliclyPublished(testSeries)) {
+      const safeMeta = toPublicContentMeta(testSeries);
+      io.emit('test_series:updated', safeMeta);
+      io.emit('cms_updated', { type: 'test_series', action: 'update', id: safeMeta.id, timestamp: Date.now() });
+    }
   }
 };
 
 export const broadcastTestSeriesDeleted = (testSeriesId: string): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting test_series:deleted for: ${testSeriesId}`);
     io.emit('test_series:deleted', { id: testSeriesId });
     io.emit('cms_updated', { type: 'test_series', action: 'delete', id: testSeriesId, timestamp: Date.now() });
   }
@@ -283,28 +323,31 @@ export const broadcastTestSeriesDeleted = (testSeriesId: string): void => {
 
 export const broadcastDppPyqCreated = (item: any): void => {
   if (io) {
+    io.to('admin_room').emit('dpp_pyq:created', item);
+    if (!isPubliclyPublished(item)) return;
+
     const rawType = (item.moduleType || item.type || 'DPP').toString().toUpperCase();
     const isBitsat = rawType === 'BITSAT' || (item.badgeCode && item.badgeCode.includes('BITSAT')) || (item.title && item.title.includes('BITSAT'));
     const isPyq = !isBitsat && (rawType === 'PYQ' || (item.badgeCode && item.badgeCode.includes('PYQ')) || (item.title && item.title.includes('PYQ')));
 
-    let notifTitle = `📝 New DPP Sheet: ${item.title || item.chapter || 'Practice Problem'}`;
+    let notifTitle = `New DPP Sheet: ${item.title || item.chapter || 'Practice Problem'}`;
     let notifRoute = '/dpp';
     if (isBitsat) {
-      notifTitle = `⚡ New BITSAT Speed Drill: ${item.title || 'BITSAT Speed Test'}`;
+      notifTitle = `New BITSAT Speed Drill: ${item.title || 'BITSAT Speed Test'}`;
       notifRoute = '/bitsat';
     } else if (isPyq) {
-      notifTitle = `📚 New PYQ Archive: ${item.title || 'Solved Past Year Archive'}`;
+      notifTitle = `New PYQ Archive: ${item.title || 'Solved Past Year Archive'}`;
       notifRoute = '/pyq';
     }
 
-    console.log(`[Socket.IO] Emitting dpp_pyq:created for: ${item.title || item.slug}`);
-    io.emit('dpp_pyq:created', item);
-    io.emit('cms_updated', { type: 'dpp_pyq', action: 'create', data: item, timestamp: Date.now() });
+    const safeMeta = toPublicContentMeta(item);
+    io.emit('dpp_pyq:created', safeMeta);
+    io.emit('cms_updated', { type: 'dpp_pyq', action: 'create', id: safeMeta.id, timestamp: Date.now() });
     io.emit('notification:new', {
       title: notifTitle,
       description: `${item.subject || 'All Subjects'} • ${item.questionsCount || item.questions?.length || 20} Questions`,
       route: notifRoute,
-      meta: item,
+      meta: safeMeta,
       timestamp: Date.now()
     });
   }
@@ -312,15 +355,17 @@ export const broadcastDppPyqCreated = (item: any): void => {
 
 export const broadcastDppPyqUpdated = (item: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting dpp_pyq:updated for: ${item.title || item.slug}`);
-    io.emit('dpp_pyq:updated', item);
-    io.emit('cms_updated', { type: 'dpp_pyq', action: 'update', data: item, timestamp: Date.now() });
+    io.to('admin_room').emit('dpp_pyq:updated', item);
+    if (isPubliclyPublished(item)) {
+      const safeMeta = toPublicContentMeta(item);
+      io.emit('dpp_pyq:updated', safeMeta);
+      io.emit('cms_updated', { type: 'dpp_pyq', action: 'update', id: safeMeta.id, timestamp: Date.now() });
+    }
   }
 };
 
 export const broadcastDppPyqDeleted = (itemId: string): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting dpp_pyq:deleted for: ${itemId}`);
     io.emit('dpp_pyq:deleted', { id: itemId });
     io.emit('cms_updated', { type: 'dpp_pyq', action: 'delete', id: itemId, timestamp: Date.now() });
   }
@@ -328,17 +373,23 @@ export const broadcastDppPyqDeleted = (itemId: string): void => {
 
 export const broadcastFreeLectureCreated = (item: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting free_lecture:created for: ${item.title || item.id}`);
-    io.emit('free_lecture:created', item);
-    io.emit('cms_updated', { type: 'free_lecture', action: 'create', data: item, timestamp: Date.now() });
+    io.to('admin_room').emit('free_lecture:created', item);
+    if (isPubliclyPublished(item)) {
+      const safeMeta = toPublicContentMeta(item);
+      io.emit('free_lecture:created', safeMeta);
+      io.emit('cms_updated', { type: 'free_lecture', action: 'create', id: safeMeta.id, timestamp: Date.now() });
+    }
   }
 };
 
 export const broadcastFreeLectureUpdated = (item: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting free_lecture:updated for: ${item.title || item.id}`);
-    io.emit('free_lecture:updated', item);
-    io.emit('cms_updated', { type: 'free_lecture', action: 'update', data: item, timestamp: Date.now() });
+    io.to('admin_room').emit('free_lecture:updated', item);
+    if (isPubliclyPublished(item)) {
+      const safeMeta = toPublicContentMeta(item);
+      io.emit('free_lecture:updated', safeMeta);
+      io.emit('cms_updated', { type: 'free_lecture', action: 'update', id: safeMeta.id, timestamp: Date.now() });
+    }
   }
 };
 
@@ -395,17 +446,25 @@ export const broadcastNewDoubt = (doubt: any): void => {
 
 export const broadcastReviewCreated = (review: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting review:created from: ${review.studentName}`);
-    io.emit('review:created', review);
-    io.emit('cms_updated', { type: 'reviews', action: 'create', data: review, timestamp: Date.now() });
+    io.to('admin_room').emit('review:created', review);
+    if (String(review?.status || '').toUpperCase() === 'APPROVED') {
+      const safeReview = { ...(review?.toObject ? review.toObject() : review) };
+      delete safeReview.studentEmail;
+      io.emit('review:created', safeReview);
+      io.emit('cms_updated', { type: 'reviews', action: 'create', id: safeReview._id || safeReview.id, timestamp: Date.now() });
+    }
   }
 };
 
 export const broadcastReviewUpdated = (review: any): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting review:updated: ${review._id || review.id}`);
-    io.emit('review:updated', review);
-    io.emit('cms_updated', { type: 'reviews', action: 'update', data: review, timestamp: Date.now() });
+    io.to('admin_room').emit('review:updated', review);
+    if (String(review?.status || '').toUpperCase() === 'APPROVED') {
+      const safeReview = { ...(review?.toObject ? review.toObject() : review) };
+      delete safeReview.studentEmail;
+      io.emit('review:updated', safeReview);
+      io.emit('cms_updated', { type: 'reviews', action: 'update', id: safeReview._id || safeReview.id, timestamp: Date.now() });
+    }
   }
 };
 

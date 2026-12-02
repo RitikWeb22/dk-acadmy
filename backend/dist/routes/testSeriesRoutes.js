@@ -46,13 +46,13 @@ const createTestSeriesSchema = z
 })
     .passthrough();
 // Public routes for catalog & CBT simulator
-router.get('/', getAllTestSeries);
+router.get('/', optionalProtect, getAllTestSeries);
 router.get('/:id', optionalProtect, getTestSeriesByIdOrSlug);
 // Submission, Autosave & Student-Specific Solution Scheduling
 router.post('/:id/submit', optionalProtect, submitTestSeries);
 router.post('/:id/autosave', optionalProtect, autosaveTestProgress);
 router.get('/:id/progress', optionalProtect, getTestProgress);
-router.get('/submissions/:submissionId/status', getTestSeriesSubmissionStatus);
+router.get('/submissions/:submissionId/status', optionalProtect, getTestSeriesSubmissionStatus);
 router.get('/submissions/:submissionId/solution', optionalProtect, getTestSeriesSubmissionSolution);
 // Admin Solution Management & Overview
 router.get('/:id/solution-admin-overview', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), getTestSeriesSolutionAdminOverview);

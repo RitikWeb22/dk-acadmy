@@ -1,11 +1,14 @@
 const dns = require('node:dns');
 dns.setServers(['8.8.8.8', '8.8.4.4', '1.1.1.1']);
 
+require('dotenv').config();
 const mongoose = require('mongoose');
 
-const MONGO_URI =
-  process.env.MONGO_URI ||
-  'mongodb+srv://ritikweb30_db_user:LcIQJeKuxVDp0Q8g@cluster0.bpriw9o.mongodb.net/dk_academy_jee?appName=Cluster0';
+const MONGO_URI = process.env.MONGO_URI;
+if (!MONGO_URI) {
+  console.error('[Maintenance Error]: MONGO_URI environment variable is required. Refusing to run with hardcoded credentials.');
+  process.exit(1);
+}
 
 async function cleanCourses() {
   console.log('[Maintenance] Connecting to MongoDB...');

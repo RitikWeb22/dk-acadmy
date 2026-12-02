@@ -2,7 +2,7 @@ import mongoose, { Schema } from 'mongoose';
 const orderSchema = new Schema({
     orderId: { type: String, required: true, unique: true, index: true },
     paymentId: { type: String, index: true },
-    signature: { type: String },
+    signature: { type: String, select: false },
     userId: { type: Schema.Types.ObjectId, ref: 'User' },
     studentName: { type: String, required: true, trim: true },
     studentEmail: { type: String, required: true, trim: true, lowercase: true },
@@ -32,7 +32,7 @@ const orderSchema = new Schema({
         index: true
     },
     refundAmount: { type: Number, default: 0 },
-    paymentGateway: { type: String, default: 'Razorpay' },
+    paymentGateway: { type: String, enum: ['Razorpay', 'Direct', 'Manual'], default: 'Razorpay' },
     notes: { type: Schema.Types.Mixed }
 }, {
     timestamps: true

@@ -82,7 +82,7 @@ async function runBackup() {
 
     const manifest = {
       timestamp: new Date().toISOString(),
-      collections: {} as Record<string, number>,
+      collections: {},
       totalDocuments: 0,
       durationMs: 0
     };

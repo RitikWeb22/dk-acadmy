@@ -8,7 +8,8 @@ const phoneOtpSchema = new Schema({
     },
     otpHash: {
         type: String,
-        required: true
+        required: true,
+        select: false
     },
     purpose: {
         type: String,
@@ -17,7 +18,9 @@ const phoneOtpSchema = new Schema({
     },
     attempts: {
         type: Number,
-        default: 0
+        default: 0,
+        min: 0,
+        max: 10
     },
     verified: {
         type: Boolean,

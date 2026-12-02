@@ -21,7 +21,8 @@ const phoneOtpSchema = new Schema<IPhoneOtp>(
     },
     otpHash: {
       type: String,
-      required: true
+      required: true,
+      select: false
     },
     purpose: {
       type: String,
@@ -30,7 +31,9 @@ const phoneOtpSchema = new Schema<IPhoneOtp>(
     },
     attempts: {
       type: Number,
-      default: 0
+      default: 0,
+      min: 0,
+      max: 10
     },
     verified: {
       type: Boolean,

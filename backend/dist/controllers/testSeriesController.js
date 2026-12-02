@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { TestSeries } from '../models/TestSeries.js';
 import { TestSubmission } from '../models/TestSubmission.js';
@@ -1137,6 +1138,13 @@ export const getAllTestSeries = async (req, res) => {
                 ]
             });
         }
+        const requester = req.user;
+        const requesterRole = String(requester?.role || '').toUpperCase();
+        const isAdmin = ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY'].includes(requesterRole);
+        // Security (C-04): Non-admins must never see Draft or Scheduled test series
+        if (!isAdmin) {
+            andClauses.push({ status: { $nin: ['Draft', 'Scheduled'] } });
+        }
         if (andClauses.length > 0) {
             filter.$and = andClauses;
         }
@@ -1195,9 +1203,8 @@ export const getAllTestSeries = async (req, res) => {
                 totalCount = seedFiltered.length;
             }
         }
-        const requester = req.user;
-        const requesterRole = String(requester?.role || '').toUpperCase();
-        const isAdmin = ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY'].includes(requesterRole);
+        const studentIdForList = requester?._id?.toString() || requester?.id;
+        const enrolledCoursesForList = requester?.enrolledCourses || [];
         const sanitizedItems = items.map((it) => {
             const obj = { ...it };
             if (!obj.examType || obj.examType === 'JEE Main') {
@@ -1223,30 +1230,38 @@ export const getAllTestSeries = async (req, res) => {
                     obj.targetClass = 'Class 12';
                 }
             }
-            const isReviewOrResults = Boolean(req.query.includeSolutions === 'true' ||
-                req.query.view === 'review' ||
-                req.query.view === 'solutions' ||
-                req.query.view === 'results');
-            const isScheduledWindow = obj.schedule?.scheduleMode === 'SCHEDULED_WINDOW';
-            const allowSolutions = Boolean(isAdmin ||
-                isReviewOrResults ||
-                !isScheduledWindow ||
-                obj.solutionRelease?.enabled === false ||
-                !obj.solutionRelease ||
-                Number(obj.solutionRelease?.releaseDelayHours) === 0);
-            if (!allowSolutions && Array.isArray(obj.questions)) {
-                obj.questions = sanitizeQuestionsForStudent(obj.questions);
-            }
             if (!obj.markingScheme || typeof obj.markingScheme.correct !== 'number') {
                 obj.markingScheme = { correct: 4, incorrect: 1, unattempted: 0 };
             }
-            if (obj.solutionRelease && !allowSolutions) {
-                obj.solutionRelease = {
-                    enabled: Boolean(obj.solutionRelease.enabled),
-                    releaseDelayHours: obj.solutionRelease.releaseDelayHours || 24,
-                    hasPdf: Boolean(obj.solutionRelease.pdfUrl),
-                    hasVideo: Boolean(obj.solutionRelease.videoUrl)
-                };
+            if (!isAdmin) {
+                // Security (C-04): Never leak unlockedStudents list publicly
+                const unlockedList = Array.isArray(obj.unlockedStudents) ? obj.unlockedStudents : [];
+                const isPaidTest = obj.accessMode === 'paid' || obj.isFree === false;
+                const hasPurchased = Boolean(studentIdForList &&
+                    (unlockedList.includes(studentIdForList) ||
+                        enrolledCoursesForList.some((c) => {
+                            const cId = typeof c === 'string' ? c : c?.courseId || c?.id;
+                            return cId === obj.id || cId === obj.slug || cId === String(obj._id);
+                        })));
+                delete obj.unlockedStudents;
+                // Enforce paywall on paid test series in list endpoint
+                if (isPaidTest && !hasPurchased) {
+                    obj.isLocked = true;
+                    obj.questions = [];
+                }
+                else if (Array.isArray(obj.questions)) {
+                    // Never expose answer keys/explanations in catalog listing for non-admins
+                    obj.questions = sanitizeQuestionsForStudent(obj.questions);
+                }
+                // Never expose raw solution PDF/video URLs in catalog listing for non-admins
+                if (obj.solutionRelease) {
+                    obj.solutionRelease = {
+                        enabled: Boolean(obj.solutionRelease.enabled),
+                        releaseDelayHours: obj.solutionRelease.releaseDelayHours || 24,
+                        hasPdf: Boolean(obj.solutionRelease.pdfUrl),
+                        hasVideo: Boolean(obj.solutionRelease.videoUrl)
+                    };
+                }
             }
             return obj;
         });
@@ -1337,6 +1352,11 @@ export const getTestSeriesByIdOrSlug = async (req, res) => {
             return;
         }
         const raw = item.toObject ? item.toObject() : { ...item };
+        // Security (C-05): Block non-admin access to Draft or Scheduled tests
+        if (!isAdmin && (raw.status === 'Draft' || raw.status === 'Scheduled')) {
+            res.status(404).json({ success: false, message: 'Test Series not found' });
+            return;
+        }
         // Check payment access if test is paid
         const isPaidTest = raw.accessMode === 'paid' || raw.isFree === false;
         if (isPaidTest && !isAdmin) {
@@ -1348,8 +1368,17 @@ export const getTestSeriesByIdOrSlug = async (req, res) => {
                     return cId === raw.id || cId === raw.slug || cId === String(raw._id);
                 }));
             if (!hasPurchased) {
+                delete raw.unlockedStudents;
                 raw.isLocked = true;
                 raw.questions = [];
+                if (raw.solutionRelease) {
+                    raw.solutionRelease = {
+                        enabled: Boolean(raw.solutionRelease.enabled),
+                        releaseDelayHours: raw.solutionRelease.releaseDelayHours || 24,
+                        hasPdf: Boolean(raw.solutionRelease.pdfUrl),
+                        hasVideo: Boolean(raw.solutionRelease.videoUrl)
+                    };
+                }
                 res.status(200).json({
                     success: true,
                     data: raw,
@@ -1359,14 +1388,17 @@ export const getTestSeriesByIdOrSlug = async (req, res) => {
                 return;
             }
         }
+        if (!isAdmin) {
+            delete raw.unlockedStudents;
+        }
         const isReviewOrResults = Boolean(req.query.includeSolutions === 'true' ||
             req.query.view === 'review' ||
             req.query.view === 'solutions' ||
             req.query.view === 'results');
-        const isScheduledWindow = raw.schedule?.scheduleMode === 'SCHEDULED_WINDOW';
         const isSolutionDelayed = Boolean(raw.solutionRelease?.enabled && Number(raw.solutionRelease?.releaseDelayHours ?? 24) > 0);
+        // Security (C-05): Require a verified SUBMITTED attempt before revealing solutions to non-admins
         let studentHasUnlockedSubmission = false;
-        if (!isAdmin && isReviewOrResults && isSolutionDelayed && requester) {
+        if (!isAdmin && isReviewOrResults && requester) {
             const studentIdentifier = String(requester._id || requester.id || '');
             if (studentIdentifier) {
                 const latestSub = await TestSubmission.findOne({
@@ -1378,16 +1410,20 @@ export const getTestSeriesByIdOrSlug = async (req, res) => {
                     .lean()
                     .catch(() => null);
                 if (latestSub) {
-                    const unlockAt = latestSub.solutionSchedule?.solutionUnlockAt
-                        ? new Date(latestSub.solutionSchedule.solutionUnlockAt).getTime()
-                        : 0;
-                    studentHasUnlockedSubmission =
-                        latestSub.solutionSchedule?.enabled === false || Date.now() >= unlockAt;
+                    if (!isSolutionDelayed) {
+                        studentHasUnlockedSubmission = true;
+                    }
+                    else {
+                        const unlockAt = latestSub.solutionSchedule?.solutionUnlockAt
+                            ? new Date(latestSub.solutionSchedule.solutionUnlockAt).getTime()
+                            : 0;
+                        studentHasUnlockedSubmission =
+                            latestSub.solutionSchedule?.enabled === false || Date.now() >= unlockAt;
+                    }
                 }
             }
         }
-        const allowSolutions = Boolean(isAdmin ||
-            (isReviewOrResults && (!isSolutionDelayed || studentHasUnlockedSubmission)));
+        const allowSolutions = Boolean(isAdmin || studentHasUnlockedSubmission);
         if (!allowSolutions && Array.isArray(raw.questions)) {
             raw.questions = sanitizeQuestionsForStudent(raw.questions);
             if (raw.solutionRelease) {
@@ -2079,13 +2115,24 @@ export const submitTestSeries = async (req, res) => {
                 return;
             }
         }
-        const studentId = req.user?.id || req.user?._id || req.body.studentId || `guest-${Date.now()}`;
+        const authedStudentId = req.user?._id?.toString() || req.user?.id;
+        const studentId = authedStudentId || `guest-${crypto.randomBytes(8).toString('hex')}`;
         const studentEmail = req.user?.email || req.body.studentEmail || '';
         const studentName = req.user?.name || req.body.studentName || 'Student';
-        // Prevent duplicate schedules for the same submission
+        // Prevent duplicate schedules for the same submission (H-07: verify ownership before returning existing submission)
         if (clientSubmissionId) {
-            const existingSub = await TestSubmission.findOne({ submissionId: clientSubmissionId });
+            const existingSub = await TestSubmission.findOne({ submissionId: String(clientSubmissionId) });
             if (existingSub) {
+                const submitterRole = String(req.user?.role || '').toUpperCase();
+                const isSubmitterAdmin = ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY', 'DIRECTOR'].includes(submitterRole);
+                const isExistingOwner = Boolean(authedStudentId && String(existingSub.studentId) === String(authedStudentId));
+                if (!isSubmitterAdmin && !isExistingOwner) {
+                    res.status(403).json({
+                        success: false,
+                        message: 'Access denied: You are not authorized to access this submission.'
+                    });
+                    return;
+                }
                 const existingUnlocked = !existingSub.solutionSchedule?.enabled ||
                     new Date().getTime() >= new Date(existingSub.solutionSchedule.solutionUnlockAt).getTime();
                 res.status(200).json({
@@ -2182,7 +2229,7 @@ export const submitTestSeries = async (req, res) => {
             : submittedAt;
         const isUnlockedNow = !isReleaseScheduleEnabled || delayHours === 0 || submittedAt.getTime() >= solutionUnlockAt.getTime();
         const releaseStatus = isUnlockedNow ? 'UNLOCKED' : 'SCHEDULED';
-        const submissionId = clientSubmissionId || `sub-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
+        const submissionId = clientSubmissionId || `sub-${Date.now()}-${crypto.randomBytes(10).toString('hex')}`;
         let newSubmission;
         try {
             newSubmission = await TestSubmission.create({
@@ -2210,9 +2257,11 @@ export const submitTestSeries = async (req, res) => {
                     releaseStatus
                 }
             });
-            // Clear student's in-progress autosaved draft upon finalized submission
-            const progressKey = `progress_${test.id}_${studentId}`;
-            await TestSubmission.deleteOne({ submissionId: progressKey }).catch(() => { });
+            // Clear authenticated student's in-progress autosaved draft upon finalized submission (H-07)
+            if (authedStudentId) {
+                const progressKey = `progress_${test.id}_${authedStudentId}`;
+                await TestSubmission.deleteOne({ submissionId: progressKey }).catch(() => { });
+            }
         }
         catch (createErr) {
             // Graceful concurrency catch: if another request created this submissionId milliseconds ago, return it idempotently
@@ -2576,9 +2625,19 @@ export const getTestSeriesSubmissionSolution = async (req, res) => {
 export const getTestSeriesSubmissionStatus = async (req, res) => {
     try {
         const { submissionId } = req.params;
-        const submission = await TestSubmission.findOne({ submissionId });
+        const submission = await TestSubmission.findOne({ submissionId: String(submissionId) });
         if (!submission) {
             res.status(404).json({ success: false, message: 'Submission not found' });
+            return;
+        }
+        // Security (H-08): Enforce ownership on non-guest submission status lookups
+        const requesterId = req.user?.id || req.user?._id;
+        const isOwner = Boolean(requesterId && String(submission.studentId) === String(requesterId));
+        const requesterRoleUpper = String(req.user?.role || '').toUpperCase();
+        const isAdmin = Boolean(req.user && ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY'].includes(requesterRoleUpper));
+        const isGuestSubmission = String(submission.studentId).startsWith('guest-');
+        if (!isGuestSubmission && !isOwner && !isAdmin) {
+            res.status(403).json({ success: false, message: 'Access denied: You are not authorized to view this submission status.' });
             return;
         }
         const now = new Date();

@@ -178,20 +178,48 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
-    // Restrict string uploads to valid data URIs or public https URLs (prevent local file / SSRF injection)
+    // Security (H-10): Strictly validate data URI MIME types (block text/html, image/svg+xml, etc.) and public HTTPS URLs
+    const ALLOWED_DATA_URI_MIMES = new Set([
+      'image/png',
+      'image/jpeg',
+      'image/jpg',
+      'image/webp',
+      'image/gif',
+      'application/pdf',
+      'video/mp4',
+      'video/webm'
+    ]);
     const isDataUri = file.startsWith('data:');
-    if (!isDataUri) {
+    if (isDataUri) {
+      const mimeMatch = /^data:([a-zA-Z0-9.+\/-]+);base64,/i.exec(file);
+      const declaredMime = mimeMatch?.[1]?.toLowerCase() || '';
+      if (!ALLOWED_DATA_URI_MIMES.has(declaredMime)) {
+        res.status(400).json({
+          success: false,
+          message: `Disallowed data URI media type (${declaredMime || 'unknown'}). Only PNG, JPEG, WEBP, GIF, PDF, MP4, and WEBM are permitted.`
+        });
+        return;
+      }
+    } else {
       let isSafeHttps = false;
       try {
         const u = new URL(file);
         const h = u.hostname.toLowerCase();
+        const isPrivate172 = /^172\.(1[6-9]|2\d|3[0-1])\./.test(h);
         isSafeHttps =
           u.protocol === 'https:' &&
           h !== 'localhost' &&
+          h !== '0.0.0.0' &&
+          h !== '::1' &&
+          !h.startsWith('[::1]') &&
+          !h.startsWith('fc') &&
+          !h.startsWith('fd') &&
+          !h.startsWith('fe80') &&
           !h.startsWith('127.') &&
           !h.startsWith('10.') &&
           !h.startsWith('192.168.') &&
-          !h.startsWith('169.254.');
+          !h.startsWith('169.254.') &&
+          !isPrivate172;
       } catch {
         isSafeHttps = false;
       }
@@ -204,9 +232,19 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
       }
     }
 
+    const safeFolder =
+      typeof folder === 'string' && /^[a-zA-Z0-9_\-\/]{1,64}$/.test(folder.trim()) && !folder.includes('..')
+        ? folder.trim()
+        : 'dk-academy';
+    const allowedResourceTypes = new Set(['image', 'raw', 'video', 'auto']);
+    const safeResourceType =
+      typeof resource_type === 'string' && allowedResourceTypes.has(resource_type)
+        ? resource_type
+        : 'auto';
+
     const uploadOptions: any = {
-      folder: folder || 'dk-academy',
-      resource_type: resource_type || 'auto'
+      folder: safeFolder,
+      resource_type: safeResourceType
     };
 
     try {
@@ -335,7 +373,9 @@ export const deleteMedia = async (req: Request, res: Response): Promise<void> =>
       const sanitizedFileName = path.basename(publicId);
       const candidateDirs = [
         path.resolve(process.cwd(), 'backend', 'public', 'uploads'),
-        path.resolve(process.cwd(), 'public', 'uploads')
+        path.resolve(process.cwd(), 'public', 'uploads'),
+        path.resolve(process.cwd(), 'frontend', 'public', 'uploads'),
+        path.resolve(process.cwd(), 'frontend', 'dist', 'uploads')
       ];
       for (const baseUploadDir of candidateDirs) {
         const localPath = path.join(baseUploadDir, sanitizedFileName);

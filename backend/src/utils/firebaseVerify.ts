@@ -33,11 +33,13 @@ export interface VerifiedFirebaseToken {
   sub: string;
   aud: string;
   iss: string;
+  auth_time?: number;
   phone_number?: string;
 }
 
 export const verifyFirebaseIdToken = async (
-  idToken: string
+  idToken: string,
+  options?: { maxAuthAgeSeconds?: number }
 ): Promise<VerifiedFirebaseToken> => {
   const decodedComplete = jwt.decode(idToken, { complete: true }) as
     | { header?: { kid?: string; alg?: string }; payload?: any }
@@ -77,6 +79,16 @@ export const verifyFirebaseIdToken = async (
 
   if (!verified?.sub) {
     throw new Error('Firebase token missing subject.');
+  }
+
+  // Enforce recent authentication for sensitive flows (e.g., password reset)
+  const maxAge = options?.maxAuthAgeSeconds;
+  if (typeof maxAge === 'number' && maxAge > 0) {
+    const authTimeSec = Number(verified.auth_time || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!authTimeSec || nowSec - authTimeSec > maxAge) {
+      throw new Error('Firebase OTP verification is too old. Please verify a fresh OTP.');
+    }
   }
 
   return verified;

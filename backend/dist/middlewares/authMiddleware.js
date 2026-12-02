@@ -2,23 +2,45 @@ import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { User } from '../models/User.js';
+const extractToken = (req) => {
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+        return req.headers.authorization.slice(7).trim();
+    }
+    if (typeof req.headers['x-access-token'] === 'string' && req.headers['x-access-token'].trim()) {
+        return req.headers['x-access-token'].trim();
+    }
+    const cookies = req.cookies;
+    if (cookies && typeof cookies === 'object') {
+        if (typeof cookies.token === 'string' && cookies.token.trim()) {
+            return cookies.token.trim();
+        }
+        if (typeof cookies.adminToken === 'string' && cookies.adminToken.trim()) {
+            return cookies.adminToken.trim();
+        }
+    }
+    // Security: Never accept authentication tokens in URL query parameters (prevents log/Referer leakage)
+    return undefined;
+};
+const isTokenRevokedForUser = (decoded, user) => {
+    const currentVersion = user.tokenVersion || 0;
+    if (typeof decoded.tv === 'number') {
+        if (decoded.tv !== currentVersion)
+            return true;
+    }
+    else if (currentVersion > 0) {
+        // Legacy token without tv claim is invalidated once user logs out or rotates password
+        return true;
+    }
+    if (user.passwordChangedAt && decoded.iat) {
+        const changedAtMs = new Date(user.passwordChangedAt).getTime();
+        if (decoded.iat * 1000 < changedAtMs) {
+            return true;
+        }
+    }
+    return false;
+};
 export const protect = async (req, res, next) => {
-    let token;
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-        token = req.headers.authorization.split(' ')[1];
-    }
-    else if (req.headers['x-access-token']) {
-        token = req.headers['x-access-token'];
-    }
-    else if (req.cookies?.token) {
-        token = req.cookies.token;
-    }
-    else if (req.cookies?.adminToken) {
-        token = req.cookies.adminToken;
-    }
-    else if (req.query?.token && typeof req.query.token === 'string') {
-        token = req.query.token;
-    }
+    const token = extractToken(req);
     if (!token) {
         if (env.NODE_ENV === 'development' &&
             process.env.ALLOW_DEV_ADMIN_BYPASS === 'true' &&
@@ -44,28 +66,53 @@ export const protect = async (req, res, next) => {
             res.status(401).json({ success: false, message: 'Malformed authentication token payload.' });
             return;
         }
-        if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(decoded.id)) {
-            const user = await User.findById(decoded.id).select('-password');
-            if (user) {
-                if (user.isSuspended) {
-                    res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
-                    return;
-                }
-                req.user = user;
+        if (mongoose.connection.readyState !== 1) {
+            // Only permit stateless mock verification in automated unit tests without DB
+            if (env.NODE_ENV === 'test') {
+                req.user = {
+                    _id: decoded.id,
+                    id: decoded.id,
+                    role: (decoded.role || 'STUDENT')
+                };
                 next();
                 return;
             }
-            else {
-                res.status(401).json({ success: false, message: 'The user belonging to this token no longer exists.' });
+            res.status(503).json({
+                success: false,
+                message: 'Authentication service temporarily unavailable. Please retry shortly.'
+            });
+            return;
+        }
+        if (!mongoose.Types.ObjectId.isValid(decoded.id)) {
+            if (env.NODE_ENV === 'test') {
+                req.user = {
+                    _id: decoded.id,
+                    id: decoded.id,
+                    role: (decoded.role || 'STUDENT')
+                };
+                next();
                 return;
             }
+            res.status(401).json({ success: false, message: 'Invalid authentication token subject.' });
+            return;
         }
-        // Cryptographically verified stateless fallback user (e.g. test runner mock IDs)
-        req.user = {
-            _id: decoded.id,
-            id: decoded.id,
-            role: (decoded.role || 'STUDENT')
-        };
+        const user = await User.findById(decoded.id).select('-password +tokenVersion +passwordChangedAt');
+        if (!user) {
+            res.status(401).json({ success: false, message: 'The user belonging to this token no longer exists.' });
+            return;
+        }
+        if (user.isSuspended) {
+            res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
+            return;
+        }
+        if (isTokenRevokedForUser(decoded, user)) {
+            res.status(401).json({
+                success: false,
+                message: 'Session has been invalidated. Please sign in again.'
+            });
+            return;
+        }
+        req.user = user;
         next();
     }
     catch (error) {
@@ -76,14 +123,11 @@ export const protect = async (req, res, next) => {
     }
 };
 /**
- * Optional Authentication: Populates req.user if valid token is provided,
- * but does not reject unauthenticated visitors (e.g., checkout flows).
+ * Optional Authentication: Populates req.user if a valid, non-revoked token is provided,
+ * but does not reject unauthenticated visitors (e.g., public catalog / checkout flows).
  */
 export const optionalProtect = async (req, _res, next) => {
-    let token;
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-        token = req.headers.authorization.split(' ')[1];
-    }
+    const token = extractToken(req);
     if (!token) {
         return next();
     }
@@ -91,19 +135,22 @@ export const optionalProtect = async (req, _res, next) => {
         const secret = env.JWT_SECRET;
         const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
         if (decoded?.id) {
-            if (mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(decoded.id)) {
-                const user = await User.findById(decoded.id).select('-password');
-                if (user && !user.isSuspended) {
-                    req.user = user;
-                    return next();
+            if (mongoose.connection.readyState !== 1) {
+                if (env.NODE_ENV === 'test') {
+                    req.user = {
+                        _id: decoded.id,
+                        id: decoded.id,
+                        role: (decoded.role || 'STUDENT')
+                    };
                 }
                 return next();
             }
-            req.user = {
-                _id: decoded.id,
-                id: decoded.id,
-                role: (decoded.role || 'STUDENT')
-            };
+            if (mongoose.Types.ObjectId.isValid(decoded.id)) {
+                const user = await User.findById(decoded.id).select('-password +tokenVersion +passwordChangedAt');
+                if (user && !user.isSuspended && !isTokenRevokedForUser(decoded, user)) {
+                    req.user = user;
+                }
+            }
         }
     }
     catch {

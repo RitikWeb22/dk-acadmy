@@ -19,7 +19,7 @@ import {
   deleteQuestionBankItem
 } from '../controllers/dppPyqController.js';
 import { formatMathWithAi } from '../controllers/aiFormatController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import { uploadPdfMiddleware } from '../middlewares/uploadMiddleware.js';
 
@@ -126,9 +126,9 @@ router.delete(
   deleteQuestionBankItem
 );
 
-// 3. Public catalog & practice view
-router.get('/', getAllDppPyq);
-router.get('/:id', getDppPyqByIdOrSlug);
+// 3. Public catalog & practice view (optionalProtect enables enrollment & role checks)
+router.get('/', optionalProtect, getAllDppPyq);
+router.get('/:id', optionalProtect, getDppPyqByIdOrSlug);
 
 // 4. Admin & Faculty creation/management routes
 router.post(

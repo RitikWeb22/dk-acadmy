@@ -27,12 +27,21 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
       return;
     }
 
-    // 1. Date Range Filter calculation
+    // 1. Date Range Filter calculation (M-06: bounded to max 366 days to prevent event-loop DoS)
     const now = new Date();
+    const maxLookbackMs = 366 * 24 * 60 * 60 * 1000;
+    const minAllowedDate = new Date(now.getTime() - maxLookbackMs);
     let fromDate: Date;
+    let toDate: Date = now;
 
     if (startDate && endDate) {
-      fromDate = new Date(String(startDate));
+      const parsedStart = new Date(String(startDate));
+      const parsedEnd = new Date(String(endDate));
+      fromDate = isNaN(parsedStart.getTime()) || parsedStart < minAllowedDate ? minAllowedDate : parsedStart;
+      toDate = isNaN(parsedEnd.getTime()) || parsedEnd > now ? now : parsedEnd;
+      if (fromDate > toDate) {
+        fromDate = new Date(toDate.getTime() - 30 * 24 * 60 * 60 * 1000);
+      }
     } else {
       switch (timeRange) {
         case '7d':
@@ -96,9 +105,10 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
     const totalRefunds = filteredOrders.reduce((sum, o) => sum + (o.refundAmount || 0), 0);
     const netRevenue = grossRevenue - totalRefunds;
 
-    // 5. Time Series (Daily revenue and enrolments over selected range)
+    // 5. Time Series (Daily revenue and enrolments over selected range, capped at 366 days)
     const dailyMap: Record<string, { date: string; revenue: number; enrolments: number }> = {};
-    for (let d = new Date(fromDate); d <= now; d.setDate(d.getDate() + 1)) {
+    let loopGuard = 0;
+    for (let d = new Date(fromDate); d <= toDate && loopGuard < 367; d.setDate(d.getDate() + 1), loopGuard++) {
       const key = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
       dailyMap[key] = { date: key, revenue: 0, enrolments: 0 };
     }

@@ -23,10 +23,26 @@ import {
 import { verifyFirebaseIdToken } from '../utils/firebaseVerify.js';
 import { logger } from '../config/logger.js';
 
-const generateToken = (id: string, role: string): string => {
-  return jwt.sign({ id, role, jti: uuidv4() }, env.JWT_SECRET, {
+const generateToken = (id: string, role: string, tokenVersion = 0): string => {
+  return jwt.sign({ id, role, tv: tokenVersion, jti: uuidv4() }, env.JWT_SECRET, {
+    algorithm: 'HS256',
     expiresIn: '7d'
   });
+};
+
+const getAuthCookieOptions = () => {
+  const isProd = env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: 'lax' as const,
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  };
+};
+
+const setSessionCookie = (res: Response, token: string, isAdmin = false): void => {
+  res.cookie(isAdmin ? 'adminToken' : 'token', token, getAuthCookieOptions());
 };
 
 export const register = async (req: Request, res: Response): Promise<void> => {
@@ -59,11 +75,16 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       }
     }
 
+    if (!password || typeof password !== 'string' || password.trim().length < 6) {
+      res.status(400).json({ success: false, message: 'Password must be at least 6 characters long.' });
+      return;
+    }
+
     const studentId = generateStudentId();
 
     const userPayload: any = {
       name: name?.trim(),
-      password: password || 'password123',
+      password: password.trim(),
       phone: rawPhone || undefined,
       role: 'STUDENT',
       studentId,
@@ -79,7 +100,8 @@ export const register = async (req: Request, res: Response): Promise<void> => {
 
     const user = await User.create(userPayload);
 
-    const token = generateToken(user._id.toString(), user.role);
+    const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
+    setSessionCookie(res, token, false);
 
     // Real-time broadcast to Admin, Teachers, and active consoles via WebSockets
     try {
@@ -141,6 +163,14 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
       email_verified?: boolean | string;
     } | null = null;
 
+    const expectedGoogleClientId =
+      process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim();
+
+    if (!expectedGoogleClientId && env.NODE_ENV === 'production') {
+      res.status(503).json({ success: false, message: 'Google Sign-In is not configured on the server.' });
+      return;
+    }
+
     if (credential) {
       // 1. Verify Google ID token via official Google TokenInfo endpoint
       const googleRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
@@ -150,13 +180,29 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
         return;
       }
       googleUser = (await googleRes.json()) as any;
-      const expectedGoogleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim();
-      if (expectedGoogleClientId && (googleUser as any)?.aud && (googleUser as any).aud !== expectedGoogleClientId) {
+      if (expectedGoogleClientId && (googleUser as any)?.aud !== expectedGoogleClientId) {
         res.status(401).json({ success: false, message: 'Google token audience mismatch.' });
         return;
       }
     } else if (accessToken) {
-      // 2. Or verify Access Token via Google UserInfo endpoint
+      // 2. Verify Access Token audience via Google TokenInfo before calling UserInfo
+      const tokenInfoRes = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
+      );
+      if (!tokenInfoRes.ok) {
+        res.status(401).json({ success: false, message: 'Invalid Google access token.' });
+        return;
+      }
+      const tokenInfo = (await tokenInfoRes.json()) as any;
+      if (
+        expectedGoogleClientId &&
+        tokenInfo?.aud !== expectedGoogleClientId &&
+        tokenInfo?.azp !== expectedGoogleClientId
+      ) {
+        res.status(401).json({ success: false, message: 'Google access token audience mismatch.' });
+        return;
+      }
+
       const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
         headers: { Authorization: `Bearer ${accessToken}` }
       });
@@ -178,11 +224,19 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
     }
 
     const cleanEmail = googleUser.email.trim().toLowerCase();
-    let user = await User.findOne({ email: cleanEmail });
+    let user = await User.findOne({ email: cleanEmail }).select('+googleId +tokenVersion');
 
     if (user) {
       if (user.isSuspended) {
         res.status(403).json({ success: false, message: 'Your account has been suspended. Please contact support.' });
+        return;
+      }
+      // Security: Never allow silent Google OAuth takeover of privileged staff accounts
+      if (user.role !== 'STUDENT' && (!user.googleId || user.googleId !== googleUser.sub)) {
+        res.status(403).json({
+          success: false,
+          message: 'Administrative accounts must sign in through the admin portal with email and password.'
+        });
         return;
       }
       // Existing user: Link googleId and avatar if not present
@@ -233,7 +287,8 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
       }
     }
 
-    const token = generateToken(user._id.toString(), user.role);
+    const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
+    setSessionCookie(res, token, false);
 
     res.status(200).json({
       success: true,
@@ -297,7 +352,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const user = await User.findOne({ $or: queryConditions }).select('+password');
+    const user = await User.findOne({ $or: queryConditions }).select('+password +failedLoginAttempts +lockUntil +tokenVersion');
 
     if (!user) {
       res.status(401).json({ success: false, message: genericErrorMessage });
@@ -335,7 +390,8 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       });
     }
 
-    const token = generateToken(user._id.toString(), user.role);
+    const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
+    setSessionCookie(res, token, false);
 
     res.status(200).json({
       success: true,
@@ -380,7 +436,7 @@ export const adminLogin = async (req: Request, res: Response): Promise<void> => 
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const user = await User.findOne({ email: cleanEmail }).select('+password');
+    const user = await User.findOne({ email: cleanEmail }).select('+password +failedLoginAttempts +lockUntil +tokenVersion');
 
     if (!user) {
       res.status(401).json({ success: false, message: genericErrorMessage });
@@ -402,13 +458,11 @@ export const adminLogin = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    // Check account lockout
+    // Check account lockout (generic response prevents admin email enumeration)
     if (user.lockUntil && user.lockUntil.getTime() > Date.now()) {
-      const remainingMinutes = Math.ceil((user.lockUntil.getTime() - Date.now()) / (60 * 1000));
       res.status(401).json({
         success: false,
-        isLocked: true,
-        message: `Account is temporarily locked due to failed attempts. Please contact a Super Administrator to unlock your account immediately, or wait ${remainingMinutes} minute(s).`
+        message: genericErrorMessage
       });
       return;
     }
@@ -434,7 +488,8 @@ export const adminLogin = async (req: Request, res: Response): Promise<void> => 
       });
     }
 
-    const token = generateToken(user._id.toString(), user.role);
+    const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
+    setSessionCookie(res, token, true);
 
     res.status(200).json({
       success: true,
@@ -458,18 +513,18 @@ export const adminLogin = async (req: Request, res: Response): Promise<void> => 
   }
 };
 
-export const logout = async (_req: Request, res: Response): Promise<void> => {
+export const logout = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const isProd = process.env.NODE_ENV === 'production';
-    const cookieOptions: {
-      httpOnly: boolean;
-      secure: boolean;
-      sameSite: 'strict' | 'lax';
-      path: string;
-    } = {
+    // Cryptographically revoke active JWTs for this user by incrementing tokenVersion
+    if (req.user?._id && mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(req.user._id.toString())) {
+      await User.findByIdAndUpdate(req.user._id, { $inc: { tokenVersion: 1 } }).catch(() => {});
+    }
+
+    const isProd = env.NODE_ENV === 'production';
+    const cookieOptions = {
       httpOnly: true,
       secure: isProd,
-      sameSite: isProd ? 'strict' : 'lax',
+      sameSite: 'lax' as const,
       path: '/'
     };
 
@@ -572,16 +627,40 @@ export const updateProfile = async (req: AuthRequest, res: Response): Promise<vo
       }
     });
 
+    let freshToken: string | undefined;
     if (req.body.password && typeof req.body.password === 'string' && req.body.password.trim().length >= 6) {
+      const currentPassword = typeof req.body.currentPassword === 'string' ? req.body.currentPassword : '';
+      const userWithPwd = await User.findById(req.user._id).select('+password +tokenVersion');
+      if (userWithPwd?.password) {
+        if (!currentPassword) {
+          res.status(400).json({
+            success: false,
+            message: 'Current password is required to set a new password.'
+          });
+          return;
+        }
+        const isCurrentValid = await userWithPwd.comparePassword(currentPassword);
+        if (!isCurrentValid) {
+          res.status(401).json({
+            success: false,
+            message: 'Current password is incorrect.'
+          });
+          return;
+        }
+      }
       req.user.password = req.body.password.trim();
+      await req.user.save();
+      freshToken = generateToken(req.user._id.toString(), req.user.role, req.user.tokenVersion || 0);
+      setSessionCookie(res, freshToken, req.user.role !== 'STUDENT');
+    } else {
+      await req.user.save();
     }
 
-    await req.user.save();
-
+    const safeUser = req.user.toJSON();
     res.status(200).json({
       success: true,
       message: 'Profile updated successfully in database',
-      data: req.user
+      data: freshToken ? { ...safeUser, token: freshToken } : safeUser
     });
   } catch (error: any) {
     console.error('[UpdateProfile Error]:', error);
@@ -686,7 +765,9 @@ export const getStudentsList = async (req: Request, res: Response): Promise<void
 
 export const getStaffList = async (req: Request, res: Response): Promise<void> => {
   try {
-    const staff = await User.find({ role: { $ne: 'STUDENT' } }).select('-password').sort({ createdAt: -1 });
+    const staff = await User.find({ role: { $ne: 'STUDENT' } })
+      .select('-password +lockUntil +failedLoginAttempts')
+      .sort({ createdAt: -1 });
     const formattedStaff = staff.map((u) => {
       const isLocked = Boolean(u.lockUntil && u.lockUntil.getTime() > Date.now());
       const obj = u.toObject();
@@ -733,7 +814,7 @@ export const createStudentByAdmin = async (req: Request, res: Response): Promise
     res.status(201).json({
       success: true,
       message: 'Student created successfully',
-      data: student
+      data: student.toJSON()
     });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
@@ -774,6 +855,15 @@ export const updateStudentByAdmin = async (req: AuthRequest, res: Response): Pro
 
     if (!student) {
       res.status(404).json({ success: false, message: 'Student account not found' });
+      return;
+    }
+
+    // Security: Prevent COUNSELOR/ADMIN from modifying or suspending staff/SUPER_ADMIN via student endpoint
+    if (student.role !== 'STUDENT') {
+      res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only student accounts can be updated through this endpoint.'
+      });
       return;
     }
 
@@ -891,13 +981,13 @@ export const updateStaffPasswordByAdmin = async (req: AuthRequest, res: Response
     // Support lookup by MongoDB _id or custom teacherId
     let staff = null;
     if (id.match(/^[0-9a-fA-F]{24}$/)) {
-      staff = await User.findById(id).select('+password');
+      staff = await User.findById(id).select('+password +tokenVersion');
     }
     if (!staff) {
-      staff = await User.findOne({ teacherId: id }).select('+password');
+      staff = await User.findOne({ teacherId: id }).select('+password +tokenVersion');
     }
     if (!staff) {
-      staff = await User.findOne({ email: id.toLowerCase() }).select('+password');
+      staff = await User.findOne({ email: id.toLowerCase() }).select('+password +tokenVersion');
     }
 
     if (!staff) {
@@ -995,13 +1085,13 @@ export const updateStaffByAdmin = async (req: AuthRequest, res: Response): Promi
 
     let staff = null;
     if (id.match(/^[0-9a-fA-F]{24}$/)) {
-      staff = await User.findById(id).select('+password');
+      staff = await User.findById(id).select('+password +tokenVersion');
     }
     if (!staff) {
-      staff = await User.findOne({ teacherId: id }).select('+password');
+      staff = await User.findOne({ teacherId: id }).select('+password +tokenVersion');
     }
     if (!staff) {
-      staff = await User.findOne({ email: id.toLowerCase() }).select('+password');
+      staff = await User.findOne({ email: id.toLowerCase() }).select('+password +tokenVersion');
     }
 
     if (!staff) {
@@ -1163,12 +1253,20 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
     );
 
     if (!user) {
-      res.status(404).json({
-        success: false,
-        message:
-          channel === 'sms'
-            ? 'No account is registered with this mobile number. Please check your number or sign up.'
-            : 'No account is registered with this email address. Please check your spelling or sign up.'
+      // Security: Return generic 200 response to prevent email/phone account enumeration
+      const maskedFallback =
+        channel === 'sms'
+          ? maskIndianPhone(value)
+          : value.replace(/^(.)(.*)(@.*)$/, (_m: string, a: string, b: string, c: string) => `${a}${'*'.repeat(Math.min(b.length, 5))}${c}`);
+      res.status(200).json({
+        success: true,
+        message: `If an account exists for ${maskedFallback}, a 6-digit recovery OTP has been sent. Valid for 10 minutes.`,
+        data: {
+          channel,
+          maskedTarget: maskedFallback,
+          ...(channel === 'sms' ? { maskedPhone: maskedFallback } : { maskedEmail: maskedFallback }),
+          expiresInSeconds: 600
+        }
       });
       return;
     }
@@ -1434,7 +1532,7 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
     const user = await findUserForRecovery(
       channel,
       value,
-      '+password +resetPasswordOtp +resetPasswordExpires +resetPasswordAttempts'
+      '+password +tokenVersion +resetPasswordOtp +resetPasswordExpires +resetPasswordAttempts'
     );
 
     if (!user || !user.resetPasswordOtp || !user.resetPasswordExpires) {
@@ -1473,7 +1571,7 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
 
     // Verify OTP again
     if (channel === 'sms' && user.resetPasswordOtp === '__FAST2SMS_MANAGED__') {
-      const phoneOtpDoc = await PhoneOtp.findOne({ phone: value, purpose: 'FORGOT_PASSWORD' });
+      const phoneOtpDoc = await PhoneOtp.findOne({ phone: value, purpose: 'FORGOT_PASSWORD' }).select('+otpHash');
       const alreadyVerified =
         phoneOtpDoc?.verified &&
         phoneOtpDoc.otpHash !== '__FAST2SMS_MANAGED__' &&
@@ -1519,7 +1617,8 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
     await user.save();
 
     // Generate fresh JWT token so student can immediately log in
-    const token = generateToken(user._id.toString(), user.role);
+    const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
+    setSessionCookie(res, token, false);
 
     res.status(200).json({
       success: true,
@@ -1598,7 +1697,7 @@ export const resetPasswordWithFirebase = async (req: Request, res: Response): Pr
 
     let verifiedFirebase;
     try {
-      verifiedFirebase = await verifyFirebaseIdToken(firebaseToken);
+      verifiedFirebase = await verifyFirebaseIdToken(firebaseToken, { maxAuthAgeSeconds: 900 });
     } catch (verifyErr: any) {
       logger.warn({ err: verifyErr?.message }, '[Auth] Firebase token verification failed');
       res.status(401).json({
@@ -1625,11 +1724,19 @@ export const resetPasswordWithFirebase = async (req: Request, res: Response): Pr
       return;
     }
 
-    const user = await findUserForRecovery('sms', tenDigits, '+password');
+    const user = await findUserForRecovery('sms', tenDigits, '+password +tokenVersion');
     if (!user) {
       res.status(404).json({
         success: false,
         message: 'No account is registered with this mobile number.'
+      });
+      return;
+    }
+
+    if (user.isSuspended) {
+      res.status(403).json({
+        success: false,
+        message: 'Your account has been suspended. Please contact support.'
       });
       return;
     }
@@ -1642,7 +1749,8 @@ export const resetPasswordWithFirebase = async (req: Request, res: Response): Pr
     user.lockUntil = undefined;
     await user.save();
 
-    const token = generateToken(user._id.toString(), user.role);
+    const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
+    setSessionCookie(res, token, false);
 
     res.status(200).json({
       success: true,

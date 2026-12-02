@@ -7,7 +7,7 @@ import {
   replyToReview,
   deleteReview
 } from '../controllers/reviewController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 
 const router = Router();
@@ -42,9 +42,9 @@ const replyToReviewSchema = z
   })
   .passthrough();
 
-// Public review retrieval (for courses page) & review submission
-router.get('/', getAllReviews);
-router.post('/', validate({ body: createReviewSchema }), createReview);
+// Public approved review retrieval & authenticated review submission (H-13)
+router.get('/', optionalProtect, getAllReviews);
+router.post('/', protect, validate({ body: createReviewSchema }), createReview);
 
 // Review moderation & reply (Admin & Faculty Protected)
 router.put(

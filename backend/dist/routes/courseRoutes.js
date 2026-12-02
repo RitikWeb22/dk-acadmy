@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getAllCourses, getCourseBySlug, createCourse, updateCourse, deleteCourse, duplicateCourse, updateCourseStatus } from '../controllers/courseController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 const router = Router();
 const createCourseSchema = z
@@ -62,9 +62,9 @@ const createCourseSchema = z
     status: z.enum(['draft', 'published', 'archived', 'Published', 'Draft', 'Archived']).optional()
 })
     .passthrough();
-// Public routes
-router.get('/', getAllCourses);
-router.get('/:slug', getCourseBySlug);
+// Public routes (optionalProtect enables enrollment & draft authorization checks)
+router.get('/', optionalProtect, getAllCourses);
+router.get('/:slug', optionalProtect, getCourseBySlug);
 // Admin & Faculty management
 router.post('/', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), validate({ body: createCourseSchema }), createCourse);
 router.put('/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), validate({ params: idOrSlugParamSchema }), updateCourse);

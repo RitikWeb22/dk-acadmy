@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getFreeLectures, getFreeLectureById, createFreeLecture, updateFreeLecture, updateCourseTrack, deleteFreeLecture, deleteCourseTrack, enforce5FreeRule } from '../controllers/freeLectureController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate } from '../middlewares/validateMiddleware.js';
 const router = Router();
 const createFreeLectureSchema = z
@@ -29,8 +29,8 @@ const createFreeLectureSchema = z
     status: z.string().optional()
 })
     .passthrough();
-router.get('/', getFreeLectures);
-router.get('/:id', getFreeLectureById);
+router.get('/', optionalProtect, getFreeLectures);
+router.get('/:id', optionalProtect, getFreeLectureById);
 router.post('/', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), validate({ body: createFreeLectureSchema }), createFreeLecture);
 router.put('/track/:trackId', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), updateCourseTrack);
 router.put('/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), updateFreeLecture);

@@ -71,6 +71,6 @@ router.get('/progress/:courseId', protect, lmsVideoController.getCourseProgress)
 
 // 7. Video Management (Super Admin & Teacher Dashboard)
 router.get('/videos', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.getVideos);
-router.get('/videos/:id/status', lmsVideoController.getVideoStatus);
+router.get('/videos/:id/status', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.getVideoStatus);
 
 export default router;

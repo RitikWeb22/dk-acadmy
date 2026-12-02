@@ -219,10 +219,14 @@ export const deleteDoubt = async (req: Request, res: Response): Promise<void> =>
 /**
  * Toggle like on a doubt
  */
-export const toggleLikeDoubt = async (req: Request, res: Response): Promise<void> => {
+export const toggleLikeDoubt = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { userId = 'guest_student' } = req.body;
+    const userId = req.user?._id?.toString() || (req.user as any)?.id;
+    if (!userId) {
+      res.status(401).json({ success: false, message: 'Authentication required to like a doubt.' });
+      return;
+    }
 
     const doubt = await Doubt.findById(id);
     if (!doubt) {

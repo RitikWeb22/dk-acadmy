@@ -7,14 +7,17 @@ export const uploadPdfMiddleware = multer({
     },
     fileFilter: (_req, file, cb) => {
         const name = (file.originalname || '').toLowerCase();
-        const isPdf = file.mimetype === 'application/pdf' || name.endsWith('.pdf');
-        const isDocx = name.endsWith('.docx') || name.endsWith('.doc') || file.mimetype.includes('word') || file.mimetype.includes('officedocument');
-        const isText = name.endsWith('.txt') || name.endsWith('.csv') || name.endsWith('.tsv') || file.mimetype.startsWith('text/');
+        const mime = String(file.mimetype || '').toLowerCase();
+        const isPdf = name.endsWith('.pdf') && (mime === 'application/pdf' || mime === 'application/octet-stream');
+        const isDocx = (name.endsWith('.docx') || name.endsWith('.doc')) &&
+            (mime.includes('word') || mime.includes('officedocument') || mime === 'application/octet-stream');
+        const isText = (name.endsWith('.txt') || name.endsWith('.csv') || name.endsWith('.tsv')) &&
+            (mime.startsWith('text/') || mime === 'application/csv' || mime === 'application/octet-stream');
         if (isPdf || isDocx || isText) {
             cb(null, true);
         }
         else {
-            cb(new Error('Only PDF (.pdf), Word (.docx, .doc), or text documents are allowed.'));
+            cb(new Error('Only PDF (.pdf), Word (.docx, .doc), or plain text (.txt, .csv, .tsv) documents are allowed.'));
         }
     }
 });

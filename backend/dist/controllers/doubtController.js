@@ -179,7 +179,11 @@ export const deleteDoubt = async (req, res) => {
 export const toggleLikeDoubt = async (req, res) => {
     try {
         const { id } = req.params;
-        const { userId = 'guest_student' } = req.body;
+        const userId = req.user?._id?.toString() || req.user?.id;
+        if (!userId) {
+            res.status(401).json({ success: false, message: 'Authentication required to like a doubt.' });
+            return;
+        }
         const doubt = await Doubt.findById(id);
         if (!doubt) {
             res.status(404).json({ success: false, message: 'Doubt not found' });

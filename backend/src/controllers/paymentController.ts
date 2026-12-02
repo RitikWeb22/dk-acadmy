@@ -78,8 +78,17 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
             const isNotExpired = !coupon.expiryDate || new Date(coupon.expiryDate) > new Date();
             const withinUsageLimit = !coupon.usageLimit || coupon.usedCount < coupon.usageLimit;
             const meetsMinPrice = !coupon.minCoursePrice || targetItem.price >= coupon.minCoursePrice;
+            const applicableList: string[] = Array.isArray((coupon as any).applicableCourses)
+              ? (coupon as any).applicableCourses.map((c: any) => String(c).trim()).filter(Boolean)
+              : [];
+            const isApplicableToCourse =
+              applicableList.length === 0 ||
+              applicableList.includes('ALL') ||
+              applicableList.includes(String(courseId || '')) ||
+              applicableList.includes(String((targetItem as any).slug || '')) ||
+              applicableList.includes(String((targetItem as any)._id || ''));
 
-            if (isNotExpired && withinUsageLimit && meetsMinPrice) {
+            if (isNotExpired && withinUsageLimit && meetsMinPrice && isApplicableToCourse) {
               let discount = 0;
               if (coupon.discountType === 'percent') {
                 discount = (targetItem.price * coupon.discountValue) / 100;
@@ -201,16 +210,10 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
       if (sanitizedAddress.state) userUpdates.state = sanitizedAddress.state;
     }
 
-    if (Object.keys(userUpdates).length > 0) {
-      if (req.user) {
-        if (userUpdates.phone) req.user.phone = userUpdates.phone;
-        User.findByIdAndUpdate(req.user._id, { $set: userUpdates }).catch(() => {});
-      } else if (studentEmail) {
-        User.findOneAndUpdate(
-          { email: studentEmail.trim().toLowerCase() },
-          { $set: userUpdates }
-        ).catch(() => {});
-      }
+    // Security (C-08): Only update the authenticated caller's own User profile (never overwrite arbitrary users by unauthenticated studentEmail)
+    if (Object.keys(userUpdates).length > 0 && req.user?._id) {
+      if (userUpdates.phone) req.user.phone = userUpdates.phone;
+      User.findByIdAndUpdate(req.user._id, { $set: userUpdates }).catch(() => {});
     }
 
     res.status(200).json({

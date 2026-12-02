@@ -108,7 +108,13 @@ export const formatMathWithAi = async (req, res) => {
             process.env.GEMINI_API_KEY ||
             process.env.GOOGLE_API_KEY ||
             '';
-        const preferredModel = model || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+        // Security (H-11): Strictly validate model name before interpolating into Gemini API URL
+        const rawModel = String(model || process.env.GEMINI_MODEL || 'gemini-3.8-flash').trim();
+        if (!/^[a-zA-Z0-9_\-\.]{1,64}$/.test(rawModel)) {
+            res.status(400).json({ error: 'Invalid AI model identifier format.' });
+            return;
+        }
+        const preferredModel = rawModel;
         if (apiKey && apiKey.trim().length > 5) {
             try {
                 const { result: aiResult, modelUsed, error: geminiError } = await callGeminiMathFormatter({

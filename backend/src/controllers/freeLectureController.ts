@@ -510,24 +510,53 @@ const ensureSeedData = async (): Promise<void> => {
  * GET /api/v1/free-lectures
  * Query params: subject, trackId, isFree, search, status
  */
+const isFreeLectureAdmin = (req: Request): boolean => {
+  const role = String((req as any).user?.role || '').toUpperCase();
+  return ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY', 'DIRECTOR'].includes(role);
+};
+
+const sanitizeFreeLectureForRequester = (lec: any, req: Request) => {
+  if (!lec) return lec;
+  if (isFreeLectureAdmin(req) || lec.isFree === true) return lec;
+  const user = (req as any).user;
+  const enrolled: any[] = Array.isArray(user?.enrolledCourses) ? user.enrolledCourses : [];
+  const hasAccess = enrolled.some((c: any) => {
+    const cId = typeof c === 'string' ? c : c?.courseId || c?.id || String(c);
+    return cId === lec.trackId || cId === lec.id || cId === String(lec._id) || cId === 'all-access';
+  });
+  if (hasAccess) return lec;
+  const locked = { ...lec, isLocked: true };
+  delete locked.videoUrl;
+  delete locked.notesPdfUrl;
+  delete locked.dppUrl;
+  delete locked.dppPdfUrl;
+  delete locked.mcqs;
+  return locked;
+};
+
 export const getFreeLectures = async (req: Request, res: Response): Promise<void> => {
   try {
     await ensureSeedData();
 
     const { subject, trackId, isFree, search, status, page, limit } = req.query;
+    const admin = isFreeLectureAdmin(req);
     const filter: any = {};
 
     if (subject && subject !== 'All') {
-      filter.subject = subject;
+      filter.subject = String(subject);
     }
     if (trackId && trackId !== 'All') {
-      filter.trackId = trackId;
+      filter.trackId = String(trackId);
     }
     if (isFree !== undefined && isFree !== '') {
       filter.isFree = isFree === 'true';
     }
-    if (status && status !== 'All') {
-      filter.status = status;
+    if (admin) {
+      if (status && status !== 'All') {
+        filter.status = String(status);
+      }
+    } else {
+      filter.status = { $nin: ['Draft', 'draft', 'Archived', 'archived'] };
     }
     if (search && typeof search === 'string' && search.trim() !== '') {
       const q = escapeRegex(search.trim());
@@ -552,15 +581,16 @@ export const getFreeLectures = async (req: Request, res: Response): Promise<void
       ]);
 
       const paidCount = Math.max(0, total - freeCount);
+      const safeLectures = lectures.map((l: any) => sanitizeFreeLectureForRequester(l, req));
 
       res.status(200).json({
         success: true,
-        count: lectures.length,
+        count: safeLectures.length,
         total,
         page: pagination.page,
         totalPages: Math.ceil(total / pagination.limit),
         hasMore: pagination.page * pagination.limit < total,
-        data: lectures,
+        data: safeLectures,
         summary: {
           total,
           freeCount,
@@ -577,10 +607,11 @@ export const getFreeLectures = async (req: Request, res: Response): Promise<void
     ]);
 
     const paidCount = Math.max(0, totalLectures - freeCount);
+    const safeLectures = lectures.map((l: any) => sanitizeFreeLectureForRequester(l, req));
 
     res.status(200).json({
       success: true,
-      data: lectures,
+      data: safeLectures,
       summary: {
         total: totalLectures,
         freeCount,
@@ -601,14 +632,19 @@ export const getFreeLectureById = async (req: Request, res: Response): Promise<v
     const { id } = req.params;
     const idStr = String(id);
     const isObjectId = mongoose.Types.ObjectId.isValid(idStr);
-    const lecture = await FreeLecture.findOne(isObjectId ? { $or: [{ id: idStr }, { _id: idStr }] } : { id: idStr });
+    const lecture = await FreeLecture.findOne(isObjectId ? { $or: [{ id: idStr }, { _id: idStr }] } : { id: idStr }).lean();
 
     if (!lecture) {
       res.status(404).json({ success: false, error: 'Lecture not found' });
       return;
     }
 
-    res.status(200).json({ success: true, data: lecture });
+    if (!isFreeLectureAdmin(req) && ['draft', 'archived'].includes(String((lecture as any).status || '').toLowerCase())) {
+      res.status(404).json({ success: false, error: 'Lecture not found' });
+      return;
+    }
+
+    res.status(200).json({ success: true, data: sanitizeFreeLectureForRequester(lecture, req) });
   } catch (error: any) {
     console.error('Error fetching lecture by id:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch lecture', details: error.message });

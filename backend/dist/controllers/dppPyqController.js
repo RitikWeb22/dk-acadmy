@@ -225,10 +225,55 @@ export const invalidateDppPyqCache = () => {
     cachedDppPyqList = null;
     lastDppPyqCacheTime = 0;
 };
+const isDppAdmin = (req) => {
+    const role = String(req.user?.role || '').toUpperCase();
+    return ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY', 'DIRECTOR'].includes(role);
+};
+const hasDppAccess = (doc, req) => {
+    if (isDppAdmin(req))
+        return true;
+    const isPaid = doc?.isFree === false || String(doc?.accessMode || '').toLowerCase() === 'paid';
+    if (!isPaid)
+        return true;
+    const user = req.user;
+    if (!user)
+        return false;
+    const uid = user._id?.toString?.() || user.id;
+    const enrolled = Array.isArray(user.enrolledCourses) ? user.enrolledCourses : [];
+    if (Array.isArray(doc.unlockedStudents) && uid && doc.unlockedStudents.includes(uid))
+        return true;
+    return enrolled.some((c) => {
+        const cId = typeof c === 'string' ? c : c?.courseId || c?.id;
+        return cId === doc.id || cId === doc.slug || cId === String(doc._id) || cId === doc.courseId;
+    });
+};
+const sanitizeDppDocForRequester = (raw, req) => {
+    const doc = { ...raw };
+    if (Array.isArray(doc.questions) &&
+        doc.questions.length === 4 &&
+        doc.questions.every((q) => q.id && (String(q.id).startsWith('q-sample-') || String(q.id).startsWith('q-math-')))) {
+        doc.questions = [];
+        doc.questionsCount = 0;
+    }
+    const admin = isDppAdmin(req);
+    if (!admin) {
+        delete doc.unlockedStudents;
+        const access = hasDppAccess(doc, req);
+        if (!access) {
+            doc.isLocked = true;
+            doc.questions = [];
+            delete doc.pdfUrl;
+            delete doc.solutionPdfUrl;
+            delete doc.videoUrl;
+        }
+    }
+    return doc;
+};
 export const getAllDppPyq = async (req, res) => {
     try {
         const { moduleType, subject, status, search, targetClass, class: classQuery, force, page, limit } = req.query;
         const isForce = force === 'true' || force === '1';
+        const admin = isDppAdmin(req);
         const filter = {};
         if (moduleType && moduleType !== 'ALL') {
             filter.moduleType = { $regex: new RegExp(`^${escapeRegex(String(moduleType).trim())}$`, 'i') };
@@ -237,7 +282,11 @@ export const getAllDppPyq = async (req, res) => {
             filter.subject = { $regex: new RegExp(`^${escapeRegex(String(subject).trim())}$`, 'i') };
         }
         if (status && status !== 'ALL') {
-            filter.status = status;
+            filter.status = String(status);
+        }
+        // Security (C-06): Non-admins must never see Draft or Scheduled DPP/PYQ sets
+        if (!admin) {
+            filter.status = { $nin: ['Draft', 'Scheduled'] };
         }
         const reqClass = targetClass || classQuery;
         if (reqClass && reqClass !== 'ALL') {
@@ -255,8 +304,9 @@ export const getAllDppPyq = async (req, res) => {
             ];
         }
         const hasFilters = Object.keys(filter).length > 0;
-        // Fast memory cache path
-        if (!hasFilters && !isForce && !page && !limit && cachedDppPyqList && (Date.now() - lastDppPyqCacheTime < DPP_CACHE_TTL)) {
+        const isAnonPublic = !admin && !req.user;
+        // Fast memory cache path (only for unauthenticated public listing)
+        if (isAnonPublic && !hasFilters && !isForce && !page && !limit && cachedDppPyqList && (Date.now() - lastDppPyqCacheTime < DPP_CACHE_TTL)) {
             res.status(200).json(cachedDppPyqList);
             return;
         }
@@ -272,7 +322,8 @@ export const getAllDppPyq = async (req, res) => {
                     .maxTimeMS(4000),
                 DppPyq.countDocuments(filter)
             ]);
-            const sortedPageItems = items.sort((a, b) => {
+            const sanitizedPageItems = items.map((item) => sanitizeDppDocForRequester(item, req));
+            const sortedPageItems = sanitizedPageItems.sort((a, b) => {
                 const ordA = typeof a.order === 'number' && a.order > 0 ? a.order : 999999;
                 const ordB = typeof b.order === 'number' && b.order > 0 ? b.order : 999999;
                 if (ordA !== ordB)
@@ -293,16 +344,7 @@ export const getAllDppPyq = async (req, res) => {
             return;
         }
         const items = await DppPyq.find(filter).sort({ order: 1, createdAt: -1 }).lean().maxTimeMS(4000);
-        const sanitizedItems = items.map((item) => {
-            const doc = { ...item };
-            if (Array.isArray(doc.questions) &&
-                doc.questions.length === 4 &&
-                doc.questions.every((q) => q.id && (String(q.id).startsWith('q-sample-') || String(q.id).startsWith('q-math-')))) {
-                doc.questions = [];
-                doc.questionsCount = 0;
-            }
-            return doc;
-        });
+        const sanitizedItems = items.map((item) => sanitizeDppDocForRequester(item, req));
         sanitizedItems.sort((a, b) => {
             const ordA = typeof a.order === 'number' && a.order > 0 ? a.order : 999999;
             const ordB = typeof b.order === 'number' && b.order > 0 ? b.order : 999999;
@@ -312,7 +354,7 @@ export const getAllDppPyq = async (req, res) => {
             const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
             return timeB - timeA;
         });
-        if (!hasFilters && !page && !limit) {
+        if (isAnonPublic && !hasFilters && !page && !limit) {
             cachedDppPyqList = sanitizedItems;
             lastDppPyqCacheTime = Date.now();
         }
@@ -336,13 +378,12 @@ export const getDppPyqByIdOrSlug = async (req, res) => {
             res.status(404).json({ error: 'DPP/PYQ item not found' });
             return;
         }
-        const doc = item.toObject ? item.toObject() : item;
-        if (Array.isArray(doc.questions) &&
-            doc.questions.length === 4 &&
-            doc.questions.every((q) => q.id && (String(q.id).startsWith('q-sample-') || String(q.id).startsWith('q-math-')))) {
-            doc.questions = [];
-            doc.questionsCount = 0;
+        const rawDoc = item.toObject ? item.toObject() : item;
+        if (!isDppAdmin(req) && (rawDoc.status === 'Draft' || rawDoc.status === 'Scheduled')) {
+            res.status(404).json({ error: 'DPP/PYQ item not found' });
+            return;
         }
+        const doc = sanitizeDppDocForRequester(rawDoc, req);
         res.status(200).json(doc);
     }
     catch (error) {

@@ -201,8 +201,8 @@ app.use(
       });
     }
 
-    // Always allow localhost and loopback IP origins on any port for local development/testing
-    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    // Allow localhost and loopback IP origins ONLY outside production
+    if (env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
       return callback(null, {
         origin: true,
         credentials: true,
@@ -211,8 +211,12 @@ app.use(
       });
     }
 
-    // Always allow production domain dkacademyjee.com, its subdomains (including www) & protocol variants
-    if (/^https?:\/\/([a-zA-Z0-9-]+\.)*dkacademyjee\.com(:\d+)?$/.test(origin)) {
+    // Allow production domain dkacademyjee.com & subdomains (HTTPS-only in production)
+    if (
+      env.NODE_ENV === 'production'
+        ? /^https:\/\/([a-zA-Z0-9-]+\.)*dkacademyjee\.com(:\d+)?$/.test(origin)
+        : /^https?:\/\/([a-zA-Z0-9-]+\.)*dkacademyjee\.com(:\d+)?$/.test(origin)
+    ) {
       return callback(null, {
         origin: true,
         credentials: true,
@@ -221,18 +225,8 @@ app.use(
       });
     }
 
-    // Check strict allowlist exact match
-    if (allowedOrigins.includes(origin)) {
-      return callback(null, {
-        origin: true,
-        credentials: true,
-        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
-      });
-    }
-
-    // Vercel deployment preview domains with strict regex pattern
-    if (/^https:\/\/[a-zA-Z0-9-]+\.vercel\.app$/.test(origin)) {
+    // Check strict allowlist exact match (never treat '*' as credentialed origin)
+    if (allowedOrigins.some((o) => o && o !== '*' && o === origin)) {
       return callback(null, {
         origin: true,
         credentials: true,
@@ -256,6 +250,28 @@ app.post(
 // Request body parsers with generous limits for rich media & base64 attachments
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ limit: '15mb', extended: true }));
+
+// Lightweight prototype-safe Cookie parser (populates req.cookies for HttpOnly auth sessions)
+app.use((req, _res, next) => {
+  const cookies: Record<string, string> = Object.create(null);
+  const header = req.headers.cookie;
+  if (header && typeof header === 'string') {
+    for (const part of header.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const key = part.slice(0, idx).trim();
+      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const rawVal = part.slice(idx + 1).trim();
+      try {
+        cookies[key] = decodeURIComponent(rawVal);
+      } catch {
+        cookies[key] = rawVal;
+      }
+    }
+  }
+  (req as any).cookies = cookies;
+  next();
+});
 
 // NoSQL Injection & Input Sanitizer (recursively cleans req.body, req.query, req.params)
 app.use(sanitizeInputs);

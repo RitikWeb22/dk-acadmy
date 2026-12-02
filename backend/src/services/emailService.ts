@@ -28,7 +28,9 @@ export const getEmailTransporter = (): Transporter | null => {
         pass
       },
       tls: {
-        rejectUnauthorized: false
+        // Security (H-16): Always validate SMTP TLS certificates in production
+        rejectUnauthorized: true,
+        minVersion: 'TLSv1.2'
       }
     });
 
@@ -42,6 +44,14 @@ export const getEmailTransporter = (): Transporter | null => {
 /**
  * Dispatches 6-digit OTP email to student for account password reset
  */
+const escapeEmailHtml = (str: string): string =>
+  str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 export const sendPasswordResetOtpEmail = async (
   toEmail: string,
   studentName: string,
@@ -50,8 +60,14 @@ export const sendPasswordResetOtpEmail = async (
   const mailer = getEmailTransporter();
   const cleanEmail = toEmail.trim().toLowerCase();
   const displayName = studentName?.trim() || 'Aspirant';
+  const safeHtmlDisplayName = escapeEmailHtml(displayName);
 
   if (!mailer) {
+    // Security (H-16): Never log plaintext OTPs to stdout in production
+    if (env.NODE_ENV === 'production') {
+      logger.error('[EmailService] Refusing console OTP fallback in production (SMTP_PASS not configured)');
+      return { success: false, deliveredVia: 'console', error: 'Email delivery service is not configured.' };
+    }
     console.log('\n======================================================');
     console.log(`[DEV OTP DISPATCH] DK Academy JEE Account Recovery`);
     console.log(`Recipient : ${cleanEmail} (${displayName})`);
@@ -102,7 +118,7 @@ export const sendPasswordResetOtpEmail = async (
                   <tr>
                     <td style="padding: 28px 32px 24px;">
                       <p style="margin: 0 0 14px; font-size: 14px; line-height: 1.6; color: #334155;">
-                        Hello <strong>${displayName}</strong>,
+                        Hello <strong>${safeHtmlDisplayName}</strong>,
                       </p>
 
                       <p style="margin: 0 0 20px; font-size: 14px; line-height: 1.6; color: #334155;">

@@ -9,8 +9,13 @@ export function verifyMagicBytes(filePath: string, ext: string): boolean {
 
   const fd = fs.openSync(filePath, 'r');
   const buffer = Buffer.alloc(16);
-  fs.readSync(fd, buffer, 0, 16, 0);
-  fs.closeSync(fd);
+  let bytesRead = 0;
+  try {
+    bytesRead = fs.readSync(fd, buffer, 0, 16, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (bytesRead < 4) return false;
 
   const cleanExt = ext.toLowerCase().replace('.', '');
 
@@ -33,7 +38,8 @@ export function verifyMagicBytes(filePath: string, ext: string): boolean {
 
     case 'gif':
       // GIF starts with GIF87a or GIF89a
-      return buffer.subarray(0, 3).toString('ascii') === 'GIF';
+      const gifSig = buffer.subarray(0, 6).toString('ascii');
+      return gifSig === 'GIF87a' || gifSig === 'GIF89a';
 
     case 'pdf':
       // PDF starts with %PDF (25 50 44 46)

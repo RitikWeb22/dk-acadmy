@@ -10,7 +10,7 @@ import {
   deleteCourseTrack,
   enforce5FreeRule
 } from '../controllers/freeLectureController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate } from '../middlewares/validateMiddleware.js';
 
 const router = Router();
@@ -41,8 +41,8 @@ const createFreeLectureSchema = z
   })
   .passthrough();
 
-router.get('/', getFreeLectures);
-router.get('/:id', getFreeLectureById);
+router.get('/', optionalProtect, getFreeLectures);
+router.get('/:id', optionalProtect, getFreeLectureById);
 router.post(
   '/',
   protect,
