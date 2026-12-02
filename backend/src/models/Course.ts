@@ -35,6 +35,14 @@ export interface ILecture {
   isLocked?: boolean;
   price?: number;
   lessonType?: 'recorded_video' | 'live_class' | 'text' | 'pdf' | 'quiz';
+  isLiveClass?: boolean;
+  liveRoomId?: string;
+  liveStatus?: 'scheduled' | 'live' | 'ended';
+  liveScheduledAt?: string;
+  liveMode?: 'livekit' | 'stream_url';
+  liveStreamUrl?: string;
+  liveStartedAt?: string;
+  liveEndedAt?: string;
   videoStatus?: 'uploading' | 'processing' | 'ready' | 'failed';
   notesPdfUrl?: string;
   dppPdfUrl?: string;
@@ -236,6 +244,33 @@ export interface ICourse extends Document {
   lastBatchDate?: string;
   feeBreakdownMode?: 'auto' | 'manual';
   feeBreakdown?: { label: string; amount: number }[];
+  offlineFeeStructure?: {
+    heading?: string;
+    tiers: {
+      validityLabel: string;
+      payInFullLastDate: string;
+      payInFullAmount: number;
+      parts: { partLabel: string; lastDate: string; amount: number }[];
+    }[];
+    refundDetails: {
+      refundLabel: string;
+      lastDateOfRefund: string;
+      amountDeductible: number;
+    }[];
+  };
+  courseOfferings?: {
+    heading?: string;
+    subheading?: string;
+    highlightPills?: string[];
+    items?: { title: string; subtitle?: string }[];
+  };
+  courseScheduleDetails?: {
+    scheduleTitle?: string;
+    timings?: { label: string; timeRange: string }[];
+    dailyClassesText?: string;
+    weeklyBreakdown?: { weekLabel: string; items: string[] }[];
+    extraHighlights?: string[];
+  };
   weeklyPlan?: { title: string; subtitle: string }[];
   highlights?: ICourseHighlights;
   faqs?: { q: string; a: string; displayOrder?: number; isActive?: boolean }[];
@@ -268,6 +303,22 @@ const lectureSchema = new Schema<ILecture>(
       enum: ['recorded_video', 'live_class', 'text', 'pdf', 'quiz'],
       default: 'recorded_video'
     },
+    isLiveClass: { type: Boolean, default: false },
+    liveRoomId: { type: String },
+    liveStatus: {
+      type: String,
+      enum: ['scheduled', 'live', 'ended'],
+      default: 'scheduled'
+    },
+    liveScheduledAt: { type: String },
+    liveMode: {
+      type: String,
+      enum: ['livekit', 'stream_url'],
+      default: 'livekit'
+    },
+    liveStreamUrl: { type: String },
+    liveStartedAt: { type: String },
+    liveEndedAt: { type: String },
     videoStatus: {
       type: String,
       enum: ['uploading', 'processing', 'ready', 'failed'],
@@ -525,6 +576,58 @@ const courseSchema = new Schema<ICourse>(
         amount: { type: Number }
       }
     ],
+    offlineFeeStructure: {
+      heading: { type: String, default: '1st year fee structure' },
+      tiers: [
+        {
+          validityLabel: { type: String },
+          payInFullLastDate: { type: String },
+          payInFullAmount: { type: Number },
+          parts: [
+            {
+              partLabel: { type: String },
+              lastDate: { type: String },
+              amount: { type: Number }
+            }
+          ]
+        }
+      ],
+      refundDetails: [
+        {
+          refundLabel: { type: String },
+          lastDateOfRefund: { type: String },
+          amountDeductible: { type: Number }
+        }
+      ]
+    },
+    courseOfferings: {
+      heading: { type: String },
+      subheading: { type: String },
+      highlightPills: [{ type: String }],
+      items: [
+        {
+          title: { type: String },
+          subtitle: { type: String }
+        }
+      ]
+    },
+    courseScheduleDetails: {
+      scheduleTitle: { type: String },
+      timings: [
+        {
+          label: { type: String },
+          timeRange: { type: String }
+        }
+      ],
+      dailyClassesText: { type: String },
+      weeklyBreakdown: [
+        {
+          weekLabel: { type: String },
+          items: [{ type: String }]
+        }
+      ],
+      extraHighlights: [{ type: String }]
+    },
     weeklyPlan: [
       {
         title: { type: String },

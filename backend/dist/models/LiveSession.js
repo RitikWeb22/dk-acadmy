@@ -45,6 +45,48 @@ const liveSessionSchema = new Schema({
         default: 'Dharmendra Kumar (DK Sir)',
         trim: true
     },
+    courseId: {
+        type: String,
+        trim: true,
+        index: true
+    },
+    courseSlug: {
+        type: String,
+        trim: true,
+        index: true
+    },
+    lectureId: {
+        type: String,
+        trim: true,
+        index: true
+    },
+    liveMode: {
+        type: String,
+        enum: ['livekit', 'stream_url'],
+        default: 'livekit'
+    },
+    streamUrl: {
+        type: String,
+        default: ''
+    },
+    allowChat: {
+        type: Boolean,
+        default: true
+    },
+    allowDoubts: {
+        type: Boolean,
+        default: true
+    },
+    chatDelaySeconds: {
+        type: Number,
+        default: 0,
+        min: 0,
+        max: 300
+    },
+    bannedChatUserIds: {
+        type: [String],
+        default: []
+    },
     status: {
         type: String,
         enum: ['SCHEDULED', 'LIVE', 'ENDED'],

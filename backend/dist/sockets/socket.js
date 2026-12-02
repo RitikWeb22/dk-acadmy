@@ -3,7 +3,101 @@ import jwt from 'jsonwebtoken';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { env } from '../config/env.js';
 import { createRedisClient } from '../config/redis.js';
+import { LiveSession } from '../models/LiveSession.js';
 let io = null;
+const liveRoomsState = new Map();
+const serializeLivePoll = (poll) => {
+    if (!poll)
+        return null;
+    return {
+        id: poll.id,
+        roomId: poll.roomId,
+        question: poll.question,
+        options: poll.options.map((o) => ({ id: o.id, label: o.label, votes: o.votes })),
+        totalVotes: poll.voters.size,
+        status: poll.status,
+        createdAt: poll.createdAt,
+        closedAt: poll.closedAt
+    };
+};
+const getOrCreateLiveRoomState = (roomId) => {
+    let st = liveRoomsState.get(roomId);
+    if (!st) {
+        st = {
+            allowChat: true,
+            chatDelaySeconds: 0,
+            bannedUsers: new Set(),
+            lastSentAtByUser: new Map(),
+            participants: new Map(),
+            activePoll: null,
+            hydrated: false
+        };
+        liveRoomsState.set(roomId, st);
+    }
+    return st;
+};
+const hydrateLiveRoomState = async (roomId) => {
+    const st = getOrCreateLiveRoomState(roomId);
+    if (st.hydrated)
+        return st;
+    try {
+        const sess = await LiveSession.findOne({ roomId })
+            .select('allowChat chatDelaySeconds bannedChatUserIds')
+            .lean();
+        if (sess) {
+            st.allowChat = sess.allowChat !== false;
+            st.chatDelaySeconds = Math.max(0, Math.min(300, Number(sess.chatDelaySeconds) || 0));
+            st.bannedUsers = new Set(Array.isArray(sess.bannedChatUserIds) ? sess.bannedChatUserIds.map(String) : []);
+        }
+        st.hydrated = true;
+    }
+    catch {
+        st.hydrated = true;
+    }
+    return st;
+};
+const serializeRoomParticipants = (roomId, st) => {
+    const students = Array.from(st.participants.values())
+        .filter((p) => p.role === 'student' && p.socketIds.size > 0)
+        .sort((a, b) => a.joinedAt - b.joinedAt)
+        .map((p) => ({
+        userId: p.participantKey,
+        name: p.name,
+        joinedAt: p.joinedAt,
+        isBanned: st.bannedUsers.has(p.participantKey)
+    }));
+    const count = io?.sockets.adapter.rooms.get(`live_room:${roomId}`)?.size || students.length;
+    return {
+        roomId,
+        participants: students,
+        viewerCount: students.length,
+        count
+    };
+};
+export const syncLiveRoomModeration = (roomId, updates) => {
+    if (!roomId)
+        return;
+    const st = getOrCreateLiveRoomState(roomId);
+    if (typeof updates.allowChat === 'boolean') {
+        st.allowChat = updates.allowChat;
+    }
+    if (typeof updates.chatDelaySeconds === 'number' && Number.isFinite(updates.chatDelaySeconds)) {
+        st.chatDelaySeconds = Math.max(0, Math.min(300, Math.round(updates.chatDelaySeconds)));
+    }
+    if (Array.isArray(updates.bannedChatUserIds)) {
+        st.bannedUsers = new Set(updates.bannedChatUserIds.map(String));
+    }
+    st.hydrated = true;
+    if (io) {
+        io.to(`live_room:${roomId}`).emit('live_chat:settings_updated', {
+            roomId,
+            allowChat: st.allowChat,
+            chatDelaySeconds: st.chatDelaySeconds,
+            bannedUserIds: Array.from(st.bannedUsers)
+        });
+        io.to(`live_room:${roomId}`).emit('live_room:participants', serializeRoomParticipants(roomId, st));
+    }
+};
 const allowedOrigins = env.ALLOWED_ORIGINS_ARRAY;
 export const initSocket = (server) => {
     io = new SocketIOServer(server, {
@@ -155,6 +249,347 @@ export const initSocket = (server) => {
             }
             socket.join(room);
         });
+        // Live Classroom Room Chat, Roster & Moderation
+        socket.on('live_chat:join', async (payload) => {
+            const rawRoomId = typeof payload === 'string' ? payload : payload?.roomId;
+            const roomId = String(rawRoomId || '').trim();
+            if (!roomId || roomId.length > 80 || !/^[a-zA-Z0-9_\-:]+$/.test(roomId)) {
+                return;
+            }
+            const roomKey = `live_room:${roomId}`;
+            socket.join(roomKey);
+            const st = await hydrateLiveRoomState(roomId);
+            const authUser = socket.data?.user;
+            const userRoleUpper = String(authUser?.role || '').toUpperCase();
+            const isStaffToken = ADMIN_SOCKET_ROLES.has(userRoleUpper);
+            const requestedRole = typeof payload === 'object' ? String(payload?.role || '').toLowerCase() : '';
+            const sessionRole = isStaffToken && requestedRole === 'teacher' ? 'teacher' : 'student';
+            const participantKey = (typeof payload === 'object' && payload?.userId ? String(payload.userId).trim() : '') ||
+                (authUser?.id ? String(authUser.id) : '') ||
+                socket.id;
+            const participantName = (typeof payload === 'object' && payload?.name ? String(payload.name).trim() : '') ||
+                String(authUser?.name || (sessionRole === 'teacher' ? 'Instructor' : 'Student')).trim();
+            const liveMetaMap = (socket.data.liveRoomMeta ||= {});
+            liveMetaMap[roomId] = {
+                participantKey,
+                role: sessionRole,
+                name: participantName.slice(0, 60)
+            };
+            const mapKey = `${sessionRole}:${participantKey}`;
+            const existing = st.participants.get(mapKey);
+            if (existing) {
+                existing.socketIds.add(socket.id);
+                existing.name = participantName.slice(0, 60);
+            }
+            else {
+                st.participants.set(mapKey, {
+                    participantKey,
+                    userId: participantKey,
+                    name: participantName.slice(0, 60),
+                    role: sessionRole,
+                    socketIds: new Set([socket.id]),
+                    joinedAt: Date.now()
+                });
+            }
+            // Send authoritative moderation state directly to joining client
+            socket.emit('live_chat:state', {
+                roomId,
+                allowChat: st.allowChat,
+                chatDelaySeconds: st.chatDelaySeconds,
+                isBanned: sessionRole === 'student' && st.bannedUsers.has(participantKey),
+                bannedUserIds: sessionRole === 'teacher' ? Array.from(st.bannedUsers) : undefined,
+                activePoll: serializeLivePoll(st.activePoll),
+                myVoteOptionId: st.activePoll?.voters.get(participantKey) || null
+            });
+            const rosterPayload = serializeRoomParticipants(roomId, st);
+            io?.to(roomKey).emit('live_room:viewers', {
+                roomId,
+                count: rosterPayload.count,
+                viewerCount: rosterPayload.viewerCount
+            });
+            io?.to(roomKey).emit('live_room:participants', rosterPayload);
+        });
+        const removeSocketFromLiveRoom = (roomId) => {
+            const st = liveRoomsState.get(roomId);
+            const roomKey = `live_room:${roomId}`;
+            const liveMetaMap = socket.data?.liveRoomMeta;
+            const meta = liveMetaMap?.[roomId];
+            if (st && meta) {
+                const mapKey = `${meta.role}:${meta.participantKey}`;
+                const entry = st.participants.get(mapKey);
+                if (entry) {
+                    entry.socketIds.delete(socket.id);
+                    if (entry.socketIds.size === 0) {
+                        st.participants.delete(mapKey);
+                    }
+                }
+                delete liveMetaMap[roomId];
+            }
+            if (st) {
+                const rosterPayload = serializeRoomParticipants(roomId, st);
+                io?.to(roomKey).emit('live_room:viewers', {
+                    roomId,
+                    count: rosterPayload.count,
+                    viewerCount: rosterPayload.viewerCount
+                });
+                io?.to(roomKey).emit('live_room:participants', rosterPayload);
+            }
+            else {
+                const count = Math.max(0, (io?.sockets.adapter.rooms.get(roomKey)?.size || 1) - 1);
+                io?.to(roomKey).emit('live_room:viewers', { roomId, count, viewerCount: count });
+            }
+        };
+        socket.on('live_chat:leave', (roomId) => {
+            if (!roomId || typeof roomId !== 'string')
+                return;
+            const roomKey = `live_room:${roomId}`;
+            socket.leave(roomKey);
+            removeSocketFromLiveRoom(roomId);
+        });
+        socket.on('live_chat:update_settings', async (payload) => {
+            const authUser = socket.data?.user;
+            const userRole = String(authUser?.role || '').toUpperCase();
+            if (!ADMIN_SOCKET_ROLES.has(userRole)) {
+                socket.emit('live_chat:error', { message: 'Only instructors can update chat settings.' });
+                return;
+            }
+            const roomId = String(payload?.roomId || '').trim();
+            if (!roomId || !/^[a-zA-Z0-9_\-:]+$/.test(roomId))
+                return;
+            const st = await hydrateLiveRoomState(roomId);
+            const dbPatch = {};
+            if (typeof payload.allowChat === 'boolean') {
+                st.allowChat = payload.allowChat;
+                dbPatch.allowChat = payload.allowChat;
+            }
+            if (typeof payload.chatDelaySeconds === 'number' && Number.isFinite(payload.chatDelaySeconds)) {
+                const cleanDelay = Math.max(0, Math.min(300, Math.round(payload.chatDelaySeconds)));
+                st.chatDelaySeconds = cleanDelay;
+                dbPatch.chatDelaySeconds = cleanDelay;
+            }
+            if (Object.keys(dbPatch).length > 0) {
+                LiveSession.findOneAndUpdate({ roomId }, dbPatch).catch(() => { });
+            }
+            io?.to(`live_room:${roomId}`).emit('live_chat:settings_updated', {
+                roomId,
+                allowChat: st.allowChat,
+                chatDelaySeconds: st.chatDelaySeconds
+            });
+        });
+        socket.on('live_chat:ban_user', async (payload) => {
+            const authUser = socket.data?.user;
+            const userRole = String(authUser?.role || '').toUpperCase();
+            if (!ADMIN_SOCKET_ROLES.has(userRole)) {
+                socket.emit('live_chat:error', { message: 'Only instructors can moderate students.' });
+                return;
+            }
+            const roomId = String(payload?.roomId || '').trim();
+            const targetUserId = String(payload?.targetUserId || '').trim();
+            if (!roomId || !targetUserId)
+                return;
+            const st = await hydrateLiveRoomState(roomId);
+            const shouldBan = payload.ban !== false;
+            if (shouldBan) {
+                st.bannedUsers.add(targetUserId);
+            }
+            else {
+                st.bannedUsers.delete(targetUserId);
+            }
+            const bannedList = Array.from(st.bannedUsers);
+            LiveSession.findOneAndUpdate({ roomId }, { bannedChatUserIds: bannedList }).catch(() => { });
+            io?.to(`live_room:${roomId}`).emit('live_chat:ban_status', {
+                roomId,
+                targetUserId,
+                isBanned: shouldBan
+            });
+            io?.to(`live_room:${roomId}`).emit('live_room:participants', serializeRoomParticipants(roomId, st));
+        });
+        socket.on('live_chat:send', async (payload) => {
+            if (isRateLimited()) {
+                socket.emit('live_chat:error', { message: 'Rate limit exceeded. Slow down slightly.' });
+                return;
+            }
+            const roomId = String(payload?.roomId || '').trim();
+            const message = String(payload?.message || '').trim().slice(0, 600);
+            if (!roomId || !message || !/^[a-zA-Z0-9_\-:]+$/.test(roomId))
+                return;
+            const st = await hydrateLiveRoomState(roomId);
+            const user = socket.data?.user;
+            const userRole = String(user?.role || '').toUpperCase();
+            const liveMeta = socket.data?.liveRoomMeta?.[roomId];
+            // Security: Never allow non-staff to claim teacher role; staff acting in student LMS tab uses 'student' rules
+            const isActingTeacher = ADMIN_SOCKET_ROLES.has(userRole) &&
+                payload?.role !== 'student' &&
+                liveMeta?.role !== 'student';
+            const senderKey = liveMeta?.participantKey ||
+                String(payload?.userId || '').trim() ||
+                (user?.id ? String(user.id) : '') ||
+                socket.id;
+            if (!isActingTeacher) {
+                if (!st.allowChat) {
+                    socket.emit('live_chat:error', {
+                        roomId,
+                        code: 'CHAT_DISABLED',
+                        message: 'Live chat is disabled by the instructor.'
+                    });
+                    return;
+                }
+                if (st.bannedUsers.has(senderKey)) {
+                    socket.emit('live_chat:error', {
+                        roomId,
+                        code: 'CHAT_BANNED',
+                        message: 'You are restricted from sending messages in this live chat.'
+                    });
+                    return;
+                }
+                if (st.chatDelaySeconds > 0) {
+                    const now = Date.now();
+                    const lastSent = st.lastSentAtByUser.get(senderKey) || 0;
+                    const elapsedMs = now - lastSent;
+                    const waitMs = st.chatDelaySeconds * 1000 - elapsedMs;
+                    if (waitMs > 0) {
+                        const retryAfterSeconds = Math.ceil(waitMs / 1000);
+                        socket.emit('live_chat:error', {
+                            roomId,
+                            code: 'CHAT_SLOW_MODE',
+                            retryAfterSeconds,
+                            message: `Slow mode active. Wait ${retryAfterSeconds}s before sending another message.`
+                        });
+                        return;
+                    }
+                    st.lastSentAtByUser.set(senderKey, now);
+                }
+            }
+            const senderName = String((isActingTeacher ? payload?.senderName || user?.name : liveMeta?.name || user?.name || payload?.senderName) ||
+                (isActingTeacher ? 'Instructor' : 'Student'))
+                .trim()
+                .slice(0, 60);
+            io?.to(`live_room:${roomId}`).emit('live_chat:message', {
+                id: `lmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                roomId,
+                senderId: senderKey,
+                senderName,
+                role: isActingTeacher ? 'teacher' : 'student',
+                message,
+                timestamp: Date.now()
+            });
+        });
+        socket.on('live_poll:create', async (payload) => {
+            const authUser = socket.data?.user;
+            const userRole = String(authUser?.role || '').toUpperCase();
+            if (!ADMIN_SOCKET_ROLES.has(userRole)) {
+                socket.emit('live_poll:error', { message: 'Only instructors can create polls.' });
+                return;
+            }
+            const roomId = String(payload?.roomId || '').trim();
+            const question = String(payload?.question || '').trim().slice(0, 240);
+            const rawOptions = Array.isArray(payload?.options)
+                ? payload.options.map((o) => String(o || '').trim().slice(0, 120)).filter(Boolean)
+                : [];
+            if (!roomId || !question || rawOptions.length < 2) {
+                socket.emit('live_poll:error', { message: 'Provide a poll question and at least 2 options.' });
+                return;
+            }
+            const st = await hydrateLiveRoomState(roomId);
+            st.activePoll = {
+                id: `lpoll_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                roomId,
+                question,
+                options: rawOptions.slice(0, 6).map((label, idx) => ({
+                    id: `opt_${idx + 1}`,
+                    label,
+                    votes: 0
+                })),
+                status: 'open',
+                createdAt: Date.now(),
+                voters: new Map()
+            };
+            io?.to(`live_room:${roomId}`).emit('live_poll:updated', {
+                roomId,
+                poll: serializeLivePoll(st.activePoll)
+            });
+        });
+        socket.on('live_poll:vote', async (payload) => {
+            const roomId = String(payload?.roomId || '').trim();
+            const pollId = String(payload?.pollId || '').trim();
+            const optionId = String(payload?.optionId || '').trim();
+            if (!roomId || !pollId || !optionId)
+                return;
+            const st = await hydrateLiveRoomState(roomId);
+            const poll = st.activePoll;
+            if (!poll || poll.id !== pollId) {
+                socket.emit('live_poll:error', { roomId, message: 'Poll is no longer active.' });
+                return;
+            }
+            if (poll.status !== 'open') {
+                socket.emit('live_poll:error', { roomId, message: 'This poll has been closed.' });
+                return;
+            }
+            const liveMeta = socket.data?.liveRoomMeta?.[roomId];
+            const voterKey = liveMeta?.participantKey ||
+                String(payload?.userId || '').trim() ||
+                (socket.data?.user?.id ? String(socket.data.user.id) : '') ||
+                socket.id;
+            if (poll.voters.has(voterKey)) {
+                socket.emit('live_poll:error', { roomId, message: 'You have already voted in this poll.' });
+                return;
+            }
+            const targetOpt = poll.options.find((o) => o.id === optionId);
+            if (!targetOpt)
+                return;
+            targetOpt.votes += 1;
+            poll.voters.set(voterKey, optionId);
+            socket.emit('live_poll:vote_ack', { roomId, pollId, optionId });
+            io?.to(`live_room:${roomId}`).emit('live_poll:updated', {
+                roomId,
+                poll: serializeLivePoll(poll)
+            });
+        });
+        socket.on('live_poll:close', async (payload) => {
+            const authUser = socket.data?.user;
+            const userRole = String(authUser?.role || '').toUpperCase();
+            if (!ADMIN_SOCKET_ROLES.has(userRole)) {
+                socket.emit('live_poll:error', { message: 'Only instructors can close polls.' });
+                return;
+            }
+            const roomId = String(payload?.roomId || '').trim();
+            if (!roomId)
+                return;
+            const st = await hydrateLiveRoomState(roomId);
+            if (!st.activePoll)
+                return;
+            if (payload?.pollId && st.activePoll.id !== payload.pollId)
+                return;
+            st.activePoll.status = 'closed';
+            st.activePoll.closedAt = Date.now();
+            io?.to(`live_room:${roomId}`).emit('live_poll:updated', {
+                roomId,
+                poll: serializeLivePoll(st.activePoll)
+            });
+        });
+        socket.on('live_poll:clear', async (payload) => {
+            const authUser = socket.data?.user;
+            const userRole = String(authUser?.role || '').toUpperCase();
+            if (!ADMIN_SOCKET_ROLES.has(userRole))
+                return;
+            const roomId = String(payload?.roomId || '').trim();
+            if (!roomId)
+                return;
+            const st = await hydrateLiveRoomState(roomId);
+            st.activePoll = null;
+            io?.to(`live_room:${roomId}`).emit('live_poll:updated', {
+                roomId,
+                poll: null
+            });
+        });
+        socket.on('disconnecting', () => {
+            for (const r of socket.rooms) {
+                if (r.startsWith('live_room:')) {
+                    const roomId = r.slice(10);
+                    removeSocketFromLiveRoom(roomId);
+                }
+            }
+        });
         socket.on('disconnect', () => {
             clearInterval(rateLimitTimer);
         });
@@ -200,11 +635,40 @@ const isPubliclyPublished = (item) => {
     return true;
 };
 const toPublicContentMeta = (item) => ({
-    id: item?.id || item?._id?.toString?.() || undefined,
+    id: item?.id || item?.slug || item?._id?.toString?.() || undefined,
     _id: item?._id?.toString?.() || undefined,
     slug: item?.slug,
     title: item?.title,
+    subtitle: item?.subtitle,
+    shortDescription: item?.shortDescription,
+    description: item?.description,
     subject: item?.subject,
+    subjects: item?.subjects,
+    category: item?.category,
+    goal: item?.goal,
+    targetClass: item?.targetClass,
+    targetYear: item?.targetYear,
+    targetExam: item?.targetExam,
+    academicSession: item?.academicSession,
+    price: item?.price,
+    originalPrice: item?.originalPrice,
+    pricingConfig: item?.pricingConfig,
+    tier: item?.tier,
+    deliveryMode: item?.deliveryMode,
+    mode: item?.mode,
+    courseType: item?.courseType,
+    deliveryFormats: item?.deliveryFormats,
+    coverImage: item?.coverImage,
+    badge: item?.badge,
+    tags: item?.tags,
+    features: item?.features,
+    instructor: item?.instructor,
+    leadFaculty: item?.leadFaculty,
+    isPopular: item?.isPopular,
+    isFeatured: item?.isFeatured,
+    isPublished: item?.isPublished,
+    rating: item?.rating,
+    enrolmentCount: item?.enrolmentCount,
     examType: item?.examType,
     moduleType: item?.moduleType || item?.type,
     status: item?.status,
@@ -227,6 +691,13 @@ export const broadcastCourseUpdated = (course) => {
             const safeMeta = toPublicContentMeta(course);
             io.emit('course:updated', safeMeta);
             io.emit('cms_updated', { type: 'courses', action: 'update', id: safeMeta.id, timestamp: Date.now() });
+        }
+        else {
+            const unpubId = course?.slug || course?.id || course?._id?.toString?.();
+            if (unpubId) {
+                io.emit('course:deleted', { id: unpubId });
+                io.emit('cms_updated', { type: 'courses', action: 'unpublish', id: unpubId, timestamp: Date.now() });
+            }
         }
     }
 };
@@ -421,5 +892,19 @@ export const broadcastReviewDeleted = (reviewId) => {
         console.log(`[Socket.IO] Emitting review:deleted: ${reviewId}`);
         io.emit('review:deleted', { id: reviewId });
         io.emit('cms_updated', { type: 'reviews', action: 'delete', id: reviewId, timestamp: Date.now() });
+    }
+};
+export const broadcastLiveLectureStatus = (payload) => {
+    if (io) {
+        io.emit('live_lecture:status', {
+            ...payload,
+            timestamp: Date.now()
+        });
+        if (payload.roomId) {
+            io.to(`live_room:${payload.roomId}`).emit('live_lecture:status', {
+                ...payload,
+                timestamp: Date.now()
+            });
+        }
     }
 };

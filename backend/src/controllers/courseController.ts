@@ -192,7 +192,7 @@ export const getAllCourses = async (req: Request, res: Response): Promise<void> 
       }
     }
 
-    if (deletedIds.length > 0) {
+    if (deletedIds.length > 0 && !requesterIsAdmin) {
       const objectIds = deletedIds.filter(id => /^[0-9a-fA-F]{24}$/.test(id));
       filter._id = { $nin: objectIds };
       filter.slug = { $nin: deletedIds };
@@ -574,6 +574,19 @@ export const createCourse = async (req: Request, res: Response): Promise<void> =
         runValidators: true
       });
       if (updated) {
+        try {
+          const toRestore = new Set(
+            [courseData.slug, courseData.title, String(updated._id)].filter(Boolean).map(String)
+          );
+          const existingDeleted = await CMSConfig.findOne({ key: 'deleted_course_ids' });
+          if (existingDeleted && Array.isArray(existingDeleted.data)) {
+            const cleaned = existingDeleted.data.filter((item: any) => !toRestore.has(String(item)));
+            if (cleaned.length !== existingDeleted.data.length) {
+              existingDeleted.data = cleaned;
+              await existingDeleted.save();
+            }
+          }
+        } catch {}
         await cacheDel('courses:all', `course:${existing.slug}`, `course:${existing._id}`);
         broadcastCourseUpdated(updated);
         res.status(200).json({
@@ -586,6 +599,24 @@ export const createCourse = async (req: Request, res: Response): Promise<void> =
     }
 
     const newCourse = await Course.create(courseData);
+
+    // Ensure newly created course's slug/title are removed from deleted_course_ids blacklist
+    try {
+      const toRestore = new Set(
+        [courseData.slug, courseData.title, String(newCourse._id)].filter(Boolean).map(String)
+      );
+      const existingDeleted = await CMSConfig.findOne({ key: 'deleted_course_ids' });
+      if (existingDeleted && Array.isArray(existingDeleted.data)) {
+        const cleaned = existingDeleted.data.filter((item: any) => !toRestore.has(String(item)));
+        if (cleaned.length !== existingDeleted.data.length) {
+          existingDeleted.data = cleaned;
+          await existingDeleted.save();
+        }
+      }
+    } catch {
+      // non-blocking
+    }
+
     await cacheDel('courses:all');
     broadcastCourseCreated(newCourse);
 

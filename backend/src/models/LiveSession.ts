@@ -9,6 +9,15 @@ export interface ILiveSession extends Document {
   batchName: string;
   teacherId: string;
   teacherName: string;
+  courseId?: string;
+  courseSlug?: string;
+  lectureId?: string;
+  liveMode?: 'livekit' | 'stream_url';
+  streamUrl?: string;
+  allowChat?: boolean;
+  allowDoubts?: boolean;
+  chatDelaySeconds?: number;
+  bannedChatUserIds?: string[];
   status: 'SCHEDULED' | 'LIVE' | 'ENDED';
   startedAt?: Date;
   endedAt?: Date;
@@ -65,6 +74,48 @@ const liveSessionSchema = new Schema<ILiveSession>(
       required: [true, 'Please provide teacher name'],
       default: 'Dharmendra Kumar (DK Sir)',
       trim: true
+    },
+    courseId: {
+      type: String,
+      trim: true,
+      index: true
+    },
+    courseSlug: {
+      type: String,
+      trim: true,
+      index: true
+    },
+    lectureId: {
+      type: String,
+      trim: true,
+      index: true
+    },
+    liveMode: {
+      type: String,
+      enum: ['livekit', 'stream_url'],
+      default: 'livekit'
+    },
+    streamUrl: {
+      type: String,
+      default: ''
+    },
+    allowChat: {
+      type: Boolean,
+      default: true
+    },
+    allowDoubts: {
+      type: Boolean,
+      default: true
+    },
+    chatDelaySeconds: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 300
+    },
+    bannedChatUserIds: {
+      type: [String],
+      default: []
     },
     status: {
       type: String,

@@ -5,7 +5,12 @@ import {
   getLiveSessions,
   startLiveSession,
   endLiveSession,
-  getLiveSessionById
+  getLiveSessionById,
+  connectLectureLive,
+  disconnectLectureLive,
+  getCourseLiveStatuses,
+  updateLiveModeration,
+  publishLiveRecording
 } from '../controllers/liveController.js';
 import { protect, authorize, optionalProtect } from '../middlewares/authMiddleware.js';
 import { validate } from '../middlewares/validateMiddleware.js';
@@ -48,6 +53,83 @@ router.post(
 router.get('/sessions/:roomId', getLiveSessionById);
 router.post('/sessions/:roomId/end', protect, authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER'), endLiveSession);
 router.put('/sessions/:roomId/end', protect, authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER'), endLiveSession);
+
+// 3. Course Lecture Live Class Controls
+const connectLectureSchema = z
+  .object({
+    courseId: z.string().trim().min(1, 'courseId is required'),
+    lectureId: z.string().trim().min(1, 'lectureId is required'),
+    roomId: z.string().trim().optional(),
+    title: z.string().trim().optional(),
+    subject: z.string().trim().optional(),
+    topic: z.string().trim().optional(),
+    teacherName: z.string().trim().optional(),
+    liveMode: z.enum(['livekit', 'stream_url']).optional(),
+    streamUrl: z.string().trim().optional(),
+    description: z.string().optional(),
+    allowChat: z.boolean().optional(),
+    allowDoubts: z.boolean().optional()
+  })
+  .passthrough();
+
+const disconnectLectureSchema = z
+  .object({
+    courseId: z.string().trim().min(1, 'courseId is required'),
+    lectureId: z.string().trim().min(1, 'lectureId is required'),
+    roomId: z.string().trim().optional(),
+    nextStatus: z.enum(['scheduled', 'ended']).optional(),
+    recordingUrl: z.string().trim().optional()
+  })
+  .passthrough();
+
+router.get('/course/:courseId/status', optionalProtect, getCourseLiveStatuses);
+router.post(
+  '/lecture/connect',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER'),
+  validate({ body: connectLectureSchema }),
+  connectLectureLive
+);
+const moderationSchema = z
+  .object({
+    roomId: z.string().trim().min(1, 'roomId is required'),
+    allowChat: z.boolean().optional(),
+    chatDelaySeconds: z.number().min(0).max(300).optional(),
+    targetUserId: z.string().trim().optional(),
+    ban: z.boolean().optional()
+  })
+  .passthrough();
+
+router.post(
+  '/lecture/disconnect',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER'),
+  validate({ body: disconnectLectureSchema }),
+  disconnectLectureLive
+);
+const publishRecordingSchema = z
+  .object({
+    courseId: z.string().trim().min(1, 'courseId is required'),
+    lectureId: z.string().trim().min(1, 'lectureId is required'),
+    roomId: z.string().trim().optional(),
+    recordingUrl: z.string().trim().min(1, 'recordingUrl is required')
+  })
+  .passthrough();
+
+router.post(
+  '/lecture/moderation',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER'),
+  validate({ body: moderationSchema }),
+  updateLiveModeration
+);
+router.post(
+  '/lecture/publish-recording',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER'),
+  validate({ body: publishRecordingSchema }),
+  publishLiveRecording
+);
 
 export default router;
 
