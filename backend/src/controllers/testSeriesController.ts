@@ -2253,7 +2253,14 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
       const isAnswered = Boolean(numValStr || selOptStr);
       const qMarks = typeof q.marks === 'number' ? q.marks : markingCorrect;
       const isNum = q.type === 'NUMERICAL' || q.section === 'B' || (!q.options || q.options.length === 0);
-      const qPenalty = typeof q.negativeMarks === 'number' ? q.negativeMarks : (isNum ? 0 : markingIncorrect);
+      const qPenalty =
+        markingIncorrect === 0
+          ? 0
+          : typeof q.negativeMarks === 'number'
+          ? q.negativeMarks
+          : isNum
+          ? 0
+          : markingIncorrect;
 
       if (q.isBonus) {
         correctCount += 1;
