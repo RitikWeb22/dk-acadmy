@@ -96,6 +96,7 @@ app.use(helmet({
                 'data:',
                 'blob:',
                 'https://res.cloudinary.com',
+                'https://*.cloudinary.com',
                 'https://images.unsplash.com',
                 'https://*.unsplash.com',
                 'https://unsplash.com',
@@ -125,10 +126,18 @@ app.use(helmet({
                 'https://lvh.me:*',
                 'ws:',
                 'wss:',
+                'https://*.livekit.cloud',
+                'wss://*.livekit.cloud',
                 'https://res.cloudinary.com',
+                'https://*.cloudinary.com',
                 'https://accounts.google.com',
                 'https://*.google.com',
-                'https://apis.google.com'
+                'https://apis.google.com',
+                'https://generativelanguage.googleapis.com',
+                'https://*.sentry.io',
+                'https://*.ingest.sentry.io',
+                'https://*.ingest.us.sentry.io',
+                'https://*.ingest.de.sentry.io'
             ],
             frameSrc: [
                 'https://api.razorpay.com',
@@ -140,6 +149,7 @@ app.use(helmet({
                 'https://*.youtube.com',
                 'https://www.youtube-nocookie.com',
                 'https://*.youtube-nocookie.com',
+                'https://player.vimeo.com',
                 'https://drive.google.com',
                 'https://docs.google.com'
             ],
@@ -161,6 +171,14 @@ app.use(helmet({
 }));
 // Explicit CORS Allowlist from validated environment configuration
 const allowedOrigins = env.ALLOWED_ORIGINS_ARRAY;
+const CORS_ALLOWED_HEADERS = [
+    'Content-Type',
+    'Authorization',
+    'X-Requested-With',
+    'Accept',
+    'x-admin-request',
+    'x-gemini-api-key'
+];
 app.use(cors((req, callback) => {
     const origin = req.headers.origin;
     const host = req.headers.host;
@@ -170,7 +188,7 @@ app.use(cors((req, callback) => {
             origin: true,
             credentials: true,
             methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+            allowedHeaders: CORS_ALLOWED_HEADERS
         });
     }
     // Always allow SAME-ORIGIN requests (e.g. frontend loaded on same host:port)
@@ -179,7 +197,7 @@ app.use(cors((req, callback) => {
             origin: true,
             credentials: true,
             methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+            allowedHeaders: CORS_ALLOWED_HEADERS
         });
     }
     // Allow localhost and loopback IP origins ONLY outside production
@@ -188,7 +206,7 @@ app.use(cors((req, callback) => {
             origin: true,
             credentials: true,
             methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+            allowedHeaders: CORS_ALLOWED_HEADERS
         });
     }
     // Allow production domain dkacademyjee.com & subdomains (HTTPS-only in production)
@@ -199,7 +217,7 @@ app.use(cors((req, callback) => {
             origin: true,
             credentials: true,
             methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+            allowedHeaders: CORS_ALLOWED_HEADERS
         });
     }
     // Check strict allowlist exact match (never treat '*' as credentialed origin)
@@ -208,7 +226,7 @@ app.use(cors((req, callback) => {
             origin: true,
             credentials: true,
             methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+            allowedHeaders: CORS_ALLOWED_HEADERS
         });
     }
     // Reject unapproved origins cleanly without triggering 500 error logs

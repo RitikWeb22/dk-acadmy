@@ -108,6 +108,7 @@ app.use(
           'data:',
           'blob:',
           'https://res.cloudinary.com',
+          'https://*.cloudinary.com',
           'https://images.unsplash.com',
           'https://*.unsplash.com',
           'https://unsplash.com',
@@ -137,10 +138,18 @@ app.use(
           'https://lvh.me:*',
           'ws:',
           'wss:',
+          'https://*.livekit.cloud',
+          'wss://*.livekit.cloud',
           'https://res.cloudinary.com',
+          'https://*.cloudinary.com',
           'https://accounts.google.com',
           'https://*.google.com',
-          'https://apis.google.com'
+          'https://apis.google.com',
+          'https://generativelanguage.googleapis.com',
+          'https://*.sentry.io',
+          'https://*.ingest.sentry.io',
+          'https://*.ingest.us.sentry.io',
+          'https://*.ingest.de.sentry.io'
         ],
         frameSrc: [
           'https://api.razorpay.com',
@@ -152,6 +161,7 @@ app.use(
           'https://*.youtube.com',
           'https://www.youtube-nocookie.com',
           'https://*.youtube-nocookie.com',
+          'https://player.vimeo.com',
           'https://drive.google.com',
           'https://docs.google.com'
         ],
@@ -175,6 +185,14 @@ app.use(
 
 // Explicit CORS Allowlist from validated environment configuration
 const allowedOrigins = env.ALLOWED_ORIGINS_ARRAY;
+const CORS_ALLOWED_HEADERS = [
+  'Content-Type',
+  'Authorization',
+  'X-Requested-With',
+  'Accept',
+  'x-admin-request',
+  'x-gemini-api-key'
+];
 
 app.use(
   cors((req, callback) => {
@@ -187,7 +205,7 @@ app.use(
         origin: true,
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+        allowedHeaders: CORS_ALLOWED_HEADERS
       });
     }
 
@@ -197,7 +215,7 @@ app.use(
         origin: true,
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+        allowedHeaders: CORS_ALLOWED_HEADERS
       });
     }
 
@@ -207,7 +225,7 @@ app.use(
         origin: true,
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+        allowedHeaders: CORS_ALLOWED_HEADERS
       });
     }
 
@@ -221,7 +239,7 @@ app.use(
         origin: true,
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+        allowedHeaders: CORS_ALLOWED_HEADERS
       });
     }
 
@@ -231,7 +249,7 @@ app.use(
         origin: true,
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept']
+        allowedHeaders: CORS_ALLOWED_HEADERS
       });
     }
 
