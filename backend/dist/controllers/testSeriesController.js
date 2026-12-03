@@ -2177,13 +2177,7 @@ export const submitTestSeries = async (req, res) => {
             const isAnswered = Boolean(numValStr || selOptStr);
             const qMarks = typeof q.marks === 'number' ? q.marks : markingCorrect;
             const isNum = q.type === 'NUMERICAL' || q.section === 'B' || (!q.options || q.options.length === 0);
-            const qPenalty = markingIncorrect === 0
-                ? 0
-                : typeof q.negativeMarks === 'number'
-                    ? q.negativeMarks
-                    : isNum
-                        ? 0
-                        : markingIncorrect;
+            const qPenalty = typeof q.negativeMarks === 'number' ? q.negativeMarks : (isNum ? 0 : markingIncorrect);
             if (q.isBonus) {
                 correctCount += 1;
                 totalScore += qMarks;
@@ -2222,6 +2216,7 @@ export const submitTestSeries = async (req, res) => {
                 }
             }
         });
+        totalScore = Math.max(0, totalScore);
         const attemptedCount = correctCount + incorrectCount;
         const accuracy = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 100) : 0;
         const totalMarks = test.totalMarks || (test.questions?.length ? test.questions.length * markingCorrect : 300);
