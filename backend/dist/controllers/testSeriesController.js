@@ -1655,8 +1655,10 @@ export const createTestSeries = async (req, res) => {
                             imageUrl: opt.imageUrl
                         }))
                         : [],
-                    correctAnswer: q.correctAnswer ?? q.correctOption ?? q.correctKey ?? (cleanSection === 'B' ? '' : 'A'),
-                    numericalAnswer: q.numericalAnswer ?? (cleanSection === 'B' ? q.correctKey ?? q.correctAnswer : undefined),
+                    correctAnswer: String(q.correctAnswer || q.correctOption || q.correctKey || (cleanSection === 'B' ? '' : 'A')).trim(),
+                    numericalAnswer: q.numericalAnswer !== undefined && String(q.numericalAnswer).trim() !== ''
+                        ? q.numericalAnswer
+                        : (cleanSection === 'B' ? (q.correctKey || q.correctAnswer || undefined) : undefined),
                     marks: q.marks ?? 4,
                     negativeMarks: q.negativeMarks ?? (cleanSection === 'B' ? 0 : 1),
                     formulaKey: q.formulaKey || q.topicTag || '',
@@ -1921,8 +1923,10 @@ export const updateTestSeries = async (req, res) => {
                             imageUrl: opt.imageUrl
                         }))
                         : [],
-                    correctAnswer: q.correctAnswer ?? q.correctOption ?? q.correctKey ?? (cleanSection === 'B' ? '' : 'A'),
-                    numericalAnswer: q.numericalAnswer ?? (cleanSection === 'B' ? q.correctKey ?? q.correctAnswer : undefined),
+                    correctAnswer: String(q.correctAnswer || q.correctOption || q.correctKey || (cleanSection === 'B' ? '' : 'A')).trim(),
+                    numericalAnswer: q.numericalAnswer !== undefined && String(q.numericalAnswer).trim() !== ''
+                        ? q.numericalAnswer
+                        : (cleanSection === 'B' ? (q.correctKey || q.correctAnswer || undefined) : undefined),
                     marks: q.marks ?? 4,
                     negativeMarks: q.negativeMarks ?? (cleanSection === 'B' ? 0 : 1),
                     formulaKey: q.formulaKey || q.topicTag || '',
@@ -2203,7 +2207,7 @@ export const submitTestSeries = async (req, res) => {
                 }
                 else {
                     const studentChoice = normalizeStr(selOptStr || numValStr);
-                    const officialCorrect = normalizeStr(q.correctAnswer ?? q.correctKey ?? q.correctOption);
+                    const officialCorrect = normalizeStr(q.correctAnswer || q.correctKey || q.correctOption);
                     isCorrect = Boolean(studentChoice &&
                         officialCorrect &&
                         (studentChoice === officialCorrect ||
