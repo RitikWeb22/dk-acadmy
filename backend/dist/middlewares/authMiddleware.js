@@ -2,21 +2,43 @@ import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { User } from '../models/User.js';
+const cleanTokenValue = (raw) => {
+    if (typeof raw !== 'string')
+        return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === 'null' || trimmed === 'undefined')
+        return undefined;
+    return trimmed;
+};
 const extractToken = (req) => {
     if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-        return req.headers.authorization.slice(7).trim();
+        const bearer = cleanTokenValue(req.headers.authorization.slice(7));
+        if (bearer)
+            return bearer;
     }
-    if (typeof req.headers['x-access-token'] === 'string' && req.headers['x-access-token'].trim()) {
-        return req.headers['x-access-token'].trim();
+    const headerToken = cleanTokenValue(req.headers['x-access-token']);
+    if (headerToken) {
+        return headerToken;
     }
     const cookies = req.cookies;
     if (cookies && typeof cookies === 'object') {
-        if (typeof cookies.token === 'string' && cookies.token.trim()) {
-            return cookies.token.trim();
+        const adminHeader = String(req.headers['x-admin-request'] || '').toLowerCase();
+        const isAdminContext = adminHeader === 'true';
+        const isExplicitStudentContext = adminHeader === 'false';
+        if (isAdminContext) {
+            // Admin requests must prioritize adminToken cookie and never silently downgrade to a student cookie
+            return cleanTokenValue(cookies.adminToken);
         }
-        if (typeof cookies.adminToken === 'string' && cookies.adminToken.trim()) {
-            return cookies.adminToken.trim();
+        if (isExplicitStudentContext) {
+            // Explicit student requests (e.g., student logout) must never accidentally pick up adminToken
+            return cleanTokenValue(cookies.token);
         }
+        const studentCookie = cleanTokenValue(cookies.token);
+        if (studentCookie)
+            return studentCookie;
+        const adminCookie = cleanTokenValue(cookies.adminToken);
+        if (adminCookie)
+            return adminCookie;
     }
     // Security: Never accept authentication tokens in URL query parameters (prevents log/Referer leakage)
     return undefined;

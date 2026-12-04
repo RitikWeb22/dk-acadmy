@@ -447,9 +447,19 @@ export const adminLogin = async (req, res) => {
 };
 export const logout = async (req, res) => {
     try {
-        // Cryptographically revoke active JWTs for this user by incrementing tokenVersion
+        const rawScope = typeof req.body?.scope === 'string' ? req.body.scope.trim().toLowerCase() : '';
+        const adminHeader = String(req.headers['x-admin-request'] || '').toLowerCase();
+        const isAdminScope = rawScope === 'admin' || (!rawScope && adminHeader === 'true');
+        const isStudentScope = rawScope === 'student' || (!rawScope && adminHeader === 'false');
+        // Cryptographically revoke active JWTs ONLY for the matching account scope so student logout never revokes an admin session
         if (req.user?._id && mongoose.connection.readyState === 1 && mongoose.Types.ObjectId.isValid(req.user._id.toString())) {
-            await User.findByIdAndUpdate(req.user._id, { $inc: { tokenVersion: 1 } }).catch(() => { });
+            const userRole = String(req.user.role || '').toUpperCase();
+            const shouldRevoke = (!isAdminScope && !isStudentScope) ||
+                (isAdminScope && userRole !== 'STUDENT') ||
+                (isStudentScope && userRole === 'STUDENT');
+            if (shouldRevoke) {
+                await User.findByIdAndUpdate(req.user._id, { $inc: { tokenVersion: 1 } }).catch(() => { });
+            }
         }
         const isProd = env.NODE_ENV === 'production';
         const cookieOptions = {
@@ -458,12 +468,51 @@ export const logout = async (req, res) => {
             sameSite: 'lax',
             path: '/'
         };
-        res.clearCookie('token', cookieOptions);
-        res.clearCookie('adminToken', cookieOptions);
+        if (isAdminScope) {
+            res.clearCookie('adminToken', cookieOptions);
+        }
+        else if (isStudentScope) {
+            res.clearCookie('token', cookieOptions);
+        }
+        else {
+            res.clearCookie('token', cookieOptions);
+            res.clearCookie('adminToken', cookieOptions);
+        }
         res.clearCookie('refreshToken', cookieOptions);
         res.status(200).json({
             success: true,
             message: 'Logged out successfully'
+        });
+    }
+    catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+export const refreshSession = async (req, res) => {
+    try {
+        if (!req.user) {
+            res.status(401).json({ success: false, message: 'Not authorized to refresh session.' });
+            return;
+        }
+        const isAdminUser = String(req.user.role || '').toUpperCase() !== 'STUDENT';
+        const token = generateToken(req.user._id.toString(), req.user.role, req.user.tokenVersion || 0);
+        setSessionCookie(res, token, isAdminUser);
+        res.status(200).json({
+            success: true,
+            message: 'Session refreshed successfully',
+            data: {
+                token,
+                user: {
+                    id: req.user._id.toString(),
+                    name: req.user.name,
+                    email: req.user.email,
+                    role: req.user.role,
+                    phone: req.user.phone,
+                    avatarUrl: req.user.avatarUrl,
+                    designation: req.user.designation,
+                    department: req.user.department
+                }
+            }
         });
     }
     catch (error) {

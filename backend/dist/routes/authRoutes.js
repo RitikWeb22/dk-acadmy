@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { register, login, googleAuth, adminLogin, logout, getMe, updateProfile, enrollCourse, getStudentsList, getStaffList, createStudentByAdmin, updateStudentByAdmin, createStaffByAdmin, updateStaffByAdmin, updateStaffPasswordByAdmin, unlockStaffByAdmin, deleteUserByAdmin, forgotPassword, verifyResetOtp, resetPassword, checkRecoveryPhone, resetPasswordWithFirebase } from '../controllers/authController.js';
+import { register, login, googleAuth, adminLogin, logout, refreshSession, getMe, updateProfile, enrollCourse, getStudentsList, getStaffList, createStudentByAdmin, updateStudentByAdmin, createStaffByAdmin, updateStaffByAdmin, updateStaffPasswordByAdmin, unlockStaffByAdmin, deleteUserByAdmin, forgotPassword, verifyResetOtp, resetPassword, checkRecoveryPhone, resetPasswordWithFirebase } from '../controllers/authController.js';
 import { protect, optionalProtect, authorize, directoryProtect } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
@@ -181,6 +181,7 @@ router.post('/check-recovery-phone', otpLimiter, otpIdentifierLimiter, validate(
 router.post('/reset-password-firebase', authLimiter, otpIdentifierLimiter, validate({ body: resetPasswordFirebaseSchema }), resetPasswordWithFirebase);
 // Protected Student / User Endpoints
 router.get('/me', protect, getMe);
+router.post('/refresh', protect, refreshSession);
 router.put('/profile', protect, validate({ body: updateProfileSchema }), updateProfile);
 router.post('/enroll-course', protect, validate({ body: enrollCourseSchema }), enrollCourse);
 router.post('/enroll', protect, validate({ body: enrollCourseSchema }), enrollCourse);

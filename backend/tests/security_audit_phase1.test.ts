@@ -124,4 +124,70 @@ describe('Phase 1 Security Hardening — Secrets, Auth, Session Revocation & RBA
     assert.match(authRoutes, /otpIdentifierLimiter/);
     assert.match(authRoutes, /router\.post\('\/logout',\s*optionalProtect,\s*logout\)/);
   });
+
+  it('Admin Auth Isolation: x-admin-request prioritizes adminToken cookie over student token cookie', async () => {
+    const { server, baseUrl } = await startEphemeralServer();
+    try {
+      const studentToken = jwt.sign(
+        { id: '507f1f77bcf86cd799439011', role: 'STUDENT', tv: 0 },
+        process.env.JWT_SECRET!,
+        { algorithm: 'HS256', expiresIn: '1h' }
+      );
+      const adminToken = jwt.sign(
+        { id: '507f1f77bcf86cd799439022', role: 'SUPER_ADMIN', tv: 0 },
+        process.env.JWT_SECRET!,
+        { algorithm: 'HS256', expiresIn: '1h' }
+      );
+      const res = await fetch(`${baseUrl}/api/v1/auth/me`, {
+        headers: {
+          'x-admin-request': 'true',
+          Cookie: `token=${studentToken}; adminToken=${adminToken}`
+        }
+      });
+      assert.equal(res.status, 200);
+      const json: any = await res.json();
+      assert.equal(json?.data?.role, 'SUPER_ADMIN');
+    } finally {
+      server.close();
+    }
+  });
+
+  it('Admin Auth Isolation: student logout does not clear adminToken cookie and /auth/refresh renews token', async () => {
+    const { server, baseUrl } = await startEphemeralServer();
+    try {
+      const adminToken = jwt.sign(
+        { id: '507f1f77bcf86cd799439022', role: 'SUPER_ADMIN', tv: 0 },
+        process.env.JWT_SECRET!,
+        { algorithm: 'HS256', expiresIn: '1h' }
+      );
+
+      const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-request': 'false',
+          Cookie: `adminToken=${adminToken}`
+        },
+        body: JSON.stringify({ scope: 'student' })
+      });
+      assert.equal(logoutRes.status, 200);
+      const setCookies = logoutRes.headers.getSetCookie ? logoutRes.headers.getSetCookie().join(';') : (logoutRes.headers.get('set-cookie') || '');
+      assert.equal(setCookies.includes('adminToken='), false);
+
+      const refreshRes = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          'x-admin-request': 'true',
+          Cookie: `adminToken=${adminToken}`
+        }
+      });
+      assert.equal(refreshRes.status, 200);
+      const refreshJson: any = await refreshRes.json();
+      assert.equal(refreshJson?.success, true);
+      assert.equal(typeof refreshJson?.data?.token, 'string');
+      assert.equal(refreshJson.data.token.split('.').length, 3);
+    } finally {
+      server.close();
+    }
+  });
 });

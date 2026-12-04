@@ -6,6 +6,7 @@ import {
   googleAuth,
   adminLogin,
   logout,
+  refreshSession,
   getMe,
   updateProfile,
   enrollCourse,
@@ -220,6 +221,7 @@ router.post('/reset-password-firebase', authLimiter, otpIdentifierLimiter, valid
 
 // Protected Student / User Endpoints
 router.get('/me', protect, getMe);
+router.post('/refresh', protect, refreshSession);
 router.put('/profile', protect, validate({ body: updateProfileSchema }), updateProfile);
 router.post('/enroll-course', protect, validate({ body: enrollCourseSchema }), enrollCourse);
 router.post('/enroll', protect, validate({ body: enrollCourseSchema }), enrollCourse);

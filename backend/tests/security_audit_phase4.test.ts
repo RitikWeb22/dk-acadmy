@@ -36,7 +36,7 @@ describe('Phase 4 Security Hardening — Frontend XSS, Storage, Auth & Export Sa
 
   it('H-15: AdminAuthContext verifies session with /auth/me and apiClient sends credentials: include', () => {
     const adminCtx = fs.readFileSync(path.join(FRONTEND_SRC, 'context', 'AdminAuthContext.tsx'), 'utf8');
-    assert.match(adminCtx, /apiClient[\s\S]*\.get\('\/auth\/me'\)/);
+    assert.match(adminCtx, /apiClient[\s\S]*\.get\('\/auth\/me'/);
 
     const apiClientSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'services', 'apiClient.ts'), 'utf8');
     assert.match(apiClientSrc, /credentials:\s*'include'/);
