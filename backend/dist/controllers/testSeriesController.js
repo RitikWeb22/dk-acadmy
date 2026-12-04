@@ -2216,10 +2216,13 @@ export const submitTestSeries = async (req, res) => {
                 }
             }
         });
-        totalScore = Math.max(0, totalScore);
+        totalScore = Math.round(totalScore * 100) / 100;
+        if (Object.is(totalScore, -0))
+            totalScore = 0;
         const attemptedCount = correctCount + incorrectCount;
         const accuracy = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 100) : 0;
-        const totalMarks = test.totalMarks || (test.questions?.length ? test.questions.length * markingCorrect : 300);
+        const computedMaxMarks = (test.questions || []).reduce((sum, q) => sum + (typeof q.marks === 'number' ? q.marks : markingCorrect), 0);
+        const totalMarks = test.totalMarks || (computedMaxMarks > 0 ? computedMaxMarks : 300);
         // Calculate strict server timestamps for student-specific unlock
         const submittedAt = new Date(); // SERVER TIMESTAMP (Never test start or test creation time)
         const isReleaseScheduleEnabled = Boolean(test.solutionRelease?.enabled);
