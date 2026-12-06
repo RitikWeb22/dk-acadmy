@@ -1352,6 +1352,26 @@ const sanitizeQuestionsForStudent = (questions: any[]): any[] => {
   });
 };
 
+// Strips detailed solutions/media during scheduled release delay, while preserving the official answer key
+// for students who have already submitted the test.
+const sanitizeSolutionsOnlyForStudent = (questions: any[]): any[] => {
+  if (!Array.isArray(questions)) return [];
+  return questions.map((q: any) => {
+    const rawQ = q.toObject ? q.toObject() : { ...q };
+    const {
+      formulaKey,
+      explanation,
+      explanationBlocks,
+      shortcutTrick,
+      videoSolutionUrl,
+      pdfSolutionUrl,
+      mathValidation,
+      ...safeQWithAnswerKey
+    } = rawQ;
+    return safeQWithAnswerKey;
+  });
+};
+
 export const getTestSeriesByIdOrSlug = async (req: Request, res: Response): Promise<void> => {
   try {
     const param = String(req.params.id);
@@ -1461,37 +1481,81 @@ export const getTestSeriesByIdOrSlug = async (req: Request, res: Response): Prom
       raw.solutionRelease?.enabled && Number(raw.solutionRelease?.releaseDelayHours ?? 24) > 0
     );
 
-    // Security (C-05): Require a verified SUBMITTED attempt before revealing solutions to non-admins
+    // Security (C-05): Require a verified SUBMITTED attempt before revealing answer keys / solutions to non-admins
+    let studentHasSubmittedAttempt = false;
     let studentHasUnlockedSubmission = false;
-    if (!isAdmin && isReviewOrResults && requester) {
-      const studentIdentifier = String(requester._id || requester.id || '');
-      if (studentIdentifier) {
-        const latestSub = await TestSubmission.findOne({
-          testId: raw.id,
-          studentId: studentIdentifier,
+    if (!isAdmin && isReviewOrResults) {
+      const candidateTestIds = Array.from(
+        new Set([raw.id, raw.slug, String(raw._id)].filter(Boolean))
+      );
+      const candidateStudentIds = requester
+        ? Array.from(new Set([String(requester._id || ''), String(requester.id || '')].filter(Boolean)))
+        : [];
+      const requesterEmail = requester?.email ? String(requester.email).trim().toLowerCase() : '';
+      const querySubmissionId = typeof req.query.submissionId === 'string' ? req.query.submissionId.trim() : '';
+
+      let latestSub: any = null;
+
+      // 1. Check authenticated student's latest submitted attempt for this test
+      if (candidateStudentIds.length > 0) {
+        latestSub = await TestSubmission.findOne({
+          testId: { $in: candidateTestIds },
+          studentId: { $in: candidateStudentIds },
           status: 'SUBMITTED'
         })
           .sort({ submittedAt: -1 })
           .lean()
           .catch(() => null);
-        if (latestSub) {
-          if (!isSolutionDelayed) {
-            studentHasUnlockedSubmission = true;
-          } else {
-            const unlockAt = latestSub.solutionSchedule?.solutionUnlockAt
-              ? new Date(latestSub.solutionSchedule.solutionUnlockAt).getTime()
-              : 0;
-            studentHasUnlockedSubmission =
-              latestSub.solutionSchedule?.enabled === false || Date.now() >= unlockAt;
-          }
+      }
+
+      // 2. Fallback: verify explicit submissionId (supports guest attempts, logged-out/expired sessions, and cross-format student IDs)
+      if (!latestSub && querySubmissionId) {
+        const subById = await TestSubmission.findOne({
+          submissionId: querySubmissionId,
+          testId: { $in: candidateTestIds },
+          status: 'SUBMITTED'
+        })
+          .lean()
+          .catch(() => null);
+
+        if (subById) {
+          latestSub = subById;
+        }
+      }
+
+      // 3. Fallback: match authenticated student by email if submission was created under a legacy/guest ID
+      if (!latestSub && requesterEmail) {
+        latestSub = await TestSubmission.findOne({
+          testId: { $in: candidateTestIds },
+          studentEmail: new RegExp(`^${escapeRegex(requesterEmail)}$`, 'i'),
+          status: 'SUBMITTED'
+        })
+          .sort({ submittedAt: -1 })
+          .lean()
+          .catch(() => null);
+      }
+
+      if (latestSub) {
+        studentHasSubmittedAttempt = true;
+        if (!isSolutionDelayed) {
+          studentHasUnlockedSubmission = true;
+        } else {
+          const unlockAt = latestSub.solutionSchedule?.solutionUnlockAt
+            ? new Date(latestSub.solutionSchedule.solutionUnlockAt).getTime()
+            : 0;
+          studentHasUnlockedSubmission =
+            latestSub.solutionSchedule?.enabled === false || Date.now() >= unlockAt;
         }
       }
     }
 
-    const allowSolutions = Boolean(isAdmin || studentHasUnlockedSubmission);
+    const allowFullSolutions = Boolean(isAdmin || studentHasUnlockedSubmission);
+    const allowAnswerKeyOnly = Boolean(!allowFullSolutions && studentHasSubmittedAttempt);
 
-    if (!allowSolutions && Array.isArray(raw.questions)) {
-      raw.questions = sanitizeQuestionsForStudent(raw.questions);
+    if (!allowFullSolutions && Array.isArray(raw.questions)) {
+      raw.questions = allowAnswerKeyOnly
+        ? sanitizeSolutionsOnlyForStudent(raw.questions)
+        : sanitizeQuestionsForStudent(raw.questions);
       if (raw.solutionRelease) {
         raw.solutionRelease = {
           enabled: Boolean(raw.solutionRelease.enabled),
@@ -2234,7 +2298,7 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
               hasPdf: Boolean(existingSub.solutionSchedule.pdfSolutionUrl),
               hasVideo: Boolean(existingSub.solutionSchedule.videoSolutionUrl)
             },
-            questions: existingUnlocked ? test.questions : sanitizeQuestionsForStudent(test.questions)
+            questions: existingUnlocked ? test.questions : sanitizeSolutionsOnlyForStudent(test.questions)
           }
         });
         return;
@@ -2374,6 +2438,9 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
       if (createErr?.code === 11000 || createErr?.name === 'MongoServerError') {
         const existingSub = await TestSubmission.findOne({ submissionId });
         if (existingSub) {
+          const existingUnlocked =
+            !existingSub.solutionSchedule?.enabled ||
+            new Date().getTime() >= new Date(existingSub.solutionSchedule.solutionUnlockAt).getTime();
           res.status(200).json({
             success: true,
             message: 'Existing submission retrieved',
@@ -2391,10 +2458,11 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
                 enabled: existingSub.solutionSchedule.enabled,
                 releaseDelayHours: existingSub.solutionSchedule.releaseDelayHours,
                 solutionUnlockAt: existingSub.solutionSchedule.solutionUnlockAt,
-                isUnlocked: new Date().getTime() >= new Date(existingSub.solutionSchedule.solutionUnlockAt).getTime(),
+                isUnlocked: existingUnlocked,
                 hasPdf: Boolean(existingSub.solutionSchedule.pdfSolutionUrl),
                 hasVideo: Boolean(existingSub.solutionSchedule.videoSolutionUrl)
-              }
+              },
+              questions: existingUnlocked ? test.questions : sanitizeSolutionsOnlyForStudent(test.questions)
             }
           });
           return;
@@ -2428,7 +2496,7 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
           hasPdf: Boolean(test.solutionRelease?.pdfUrl || newSubmission.solutionSchedule.pdfSolutionUrl),
           hasVideo: Boolean(test.solutionRelease?.videoUrl || newSubmission.solutionSchedule.videoSolutionUrl)
         },
-        questions: isUnlockedNow ? test.questions : sanitizeQuestionsForStudent(test.questions)
+        questions: isUnlockedNow ? test.questions : sanitizeSolutionsOnlyForStudent(test.questions)
       }
     });
   } catch (error: any) {
@@ -2666,8 +2734,14 @@ export const getTestSeriesSubmissionSolution = async (req: AuthRequest, res: Res
     }
 
     // Ownership & Role Verification
-    const requesterId = (req.user as any)?.id || (req.user as any)?._id;
-    const isOwner = Boolean(requesterId && String(submission.studentId) === String(requesterId));
+    const candidateRequesterIds = req.user
+      ? Array.from(new Set([String((req.user as any)?._id || ''), String((req.user as any)?.id || '')].filter(Boolean)))
+      : [];
+    const requesterEmail = req.user?.email ? String(req.user.email).trim().toLowerCase() : '';
+    const isOwner = Boolean(
+      candidateRequesterIds.includes(String(submission.studentId)) ||
+      (requesterEmail && submission.studentEmail && String(submission.studentEmail).trim().toLowerCase() === requesterEmail)
+    );
     const requesterRoleUpper = String(req.user?.role || '').toUpperCase();
     const isAdmin = Boolean(req.user && ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY'].includes(requesterRoleUpper));
     const isGuestSubmission = String(submission.studentId).startsWith('guest-');
