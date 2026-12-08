@@ -2,9 +2,11 @@ import { Course } from '../models/Course.js';
 import { User } from '../models/User.js';
 import { Order } from '../models/Order.js';
 import { CMSConfig } from '../models/CMS.js';
+import { withDistributedLock } from '../utils/distributedLock.js';
 
 export const seedInitialDatabase = async (): Promise<void> => {
-  try {
+  await withDistributedLock('startup:seed-initial-db', 30000, async () => {
+    try {
     const isProduction = process.env.NODE_ENV === 'production';
 
     const seedStaffAccount = async (opts: {
@@ -253,7 +255,8 @@ export const seedInitialDatabase = async (): Promise<void> => {
         { 'notes.invoiceNo': { $in: ['INV-2026-0842', 'INV-2026-0841', 'INV-2026-0840', 'INV-2026-0839', 'INV-2026-0838', 'INV-2026-0837'] } }
       ]
     });
-  } catch (error: any) {
-    console.error('[Seed Error]:', error.message);
-  }
+    } catch (error: any) {
+      console.error('[Seed Error]:', error.message);
+    }
+  });
 };

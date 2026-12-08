@@ -173,7 +173,9 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
 
     if (credential) {
       // 1. Verify Google ID token via official Google TokenInfo endpoint
-      const googleRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
+      const googleRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`, {
+        signal: AbortSignal.timeout(8000)
+      });
       if (!googleRes.ok) {
         const errorData: any = await googleRes.json().catch(() => ({}));
         res.status(401).json({ success: false, message: errorData.error_description || 'Invalid Google credential token.' });
@@ -187,7 +189,8 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
     } else if (accessToken) {
       // 2. Verify Access Token audience via Google TokenInfo before calling UserInfo
       const tokenInfoRes = await fetch(
-        `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
+        `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
+        { signal: AbortSignal.timeout(8000) }
       );
       if (!tokenInfoRes.ok) {
         res.status(401).json({ success: false, message: 'Invalid Google access token.' });
@@ -204,7 +207,8 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
       }
 
       const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-        headers: { Authorization: `Bearer ${accessToken}` }
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(8000)
       });
       if (!googleRes.ok) {
         res.status(401).json({ success: false, message: 'Invalid Google access token.' });
@@ -372,12 +376,14 @@ export const login = async (req: Request, res: Response): Promise<void> => {
 
     const isMatch = await user.comparePassword(password);
     if (!isMatch) {
-      const currentAttempts = (user.failedLoginAttempts || 0) + 1;
-      const updates: any = { failedLoginAttempts: currentAttempts };
-      if (currentAttempts >= MAX_FAILED_ATTEMPTS) {
-        updates.lockUntil = new Date(Date.now() + LOCK_TIME_MS);
+      const updatedUser = await User.findByIdAndUpdate(
+        user._id,
+        { $inc: { failedLoginAttempts: 1 } },
+        { returnDocument: 'after', select: '+failedLoginAttempts' }
+      );
+      if ((updatedUser?.failedLoginAttempts || 0) >= MAX_FAILED_ATTEMPTS) {
+        await User.findByIdAndUpdate(user._id, { $set: { lockUntil: new Date(Date.now() + LOCK_TIME_MS) } });
       }
-      await User.findByIdAndUpdate(user._id, updates);
       res.status(401).json({ success: false, message: genericErrorMessage });
       return;
     }
@@ -470,12 +476,14 @@ export const adminLogin = async (req: Request, res: Response): Promise<void> => 
     const isMatch = await user.comparePassword(password);
 
     if (!isMatch) {
-      const currentAttempts = (user.failedLoginAttempts || 0) + 1;
-      const updates: any = { failedLoginAttempts: currentAttempts };
-      if (currentAttempts >= MAX_FAILED_ATTEMPTS) {
-        updates.lockUntil = new Date(Date.now() + LOCK_TIME_MS);
+      const updatedUser = await User.findByIdAndUpdate(
+        user._id,
+        { $inc: { failedLoginAttempts: 1 } },
+        { returnDocument: 'after', select: '+failedLoginAttempts' }
+      );
+      if ((updatedUser?.failedLoginAttempts || 0) >= MAX_FAILED_ATTEMPTS) {
+        await User.findByIdAndUpdate(user._id, { $set: { lockUntil: new Date(Date.now() + LOCK_TIME_MS) } });
       }
-      await User.findByIdAndUpdate(user._id, updates);
       res.status(401).json({ success: false, message: genericErrorMessage });
       return;
     }
@@ -776,39 +784,88 @@ export const enrollCourse = async (req: AuthRequest, res: Response): Promise<voi
 
 export const getStudentsList = async (req: Request, res: Response): Promise<void> => {
   try {
-    const students = await User.find({ role: 'STUDENT' }).select('-password').sort({ createdAt: -1 });
-    const formattedStudents = await Promise.all(
-      students.map(async (s) => {
-        const obj = s.toObject();
-        if (!obj.studentId) {
-          obj.studentId = `STU-${s._id.toString().slice(-8).toUpperCase()}`;
-        }
+    const pageNum = Math.max(1, Number(req.query.page) || 1);
+    const limitNum = req.query.limit ? Math.min(200, Math.max(1, Number(req.query.limit))) : 0;
 
-        // If phone is missing or contains developer test phone, find real student phone from purchase Orders
-        if (!obj.phone || obj.phone.includes('8287384970')) {
-          const pastOrder = await Order.findOne({
-            $or: [{ userId: s._id }, { studentEmail: s.email }],
-            studentPhone: { $exists: true, $nin: ['', null, '8287384970', '+91 82873 84970'] }
-          }).sort({ createdAt: -1 });
+    let query = User.find({ role: 'STUDENT' }).select('-password').sort({ createdAt: -1 });
+    if (limitNum > 0) {
+      query = query.skip((pageNum - 1) * limitNum).limit(limitNum);
+    }
 
-          if (pastOrder && pastOrder.studentPhone) {
-            const clean = pastOrder.studentPhone.replace(/\D/g, '').slice(-10);
-            if (clean.length === 10 && clean !== '8287384970') {
-              obj.phone = clean;
-              User.findByIdAndUpdate(s._id, { phone: clean }).catch(() => {});
-            } else {
-              obj.phone = undefined;
-            }
-          } else {
-            obj.phone = undefined;
-            if (s.phone && s.phone.includes('8287384970')) {
-              User.findByIdAndUpdate(s._id, { $unset: { phone: 1 } }).catch(() => {});
-            }
+    const students = await query.lean().maxTimeMS(5000);
+
+    // Collect students missing a valid phone so we can resolve them in ONE batched query (eliminates N+1 storm)
+    const missingPhoneUserIds: any[] = [];
+    const missingPhoneEmails: string[] = [];
+    for (const s of students) {
+      if (!s.phone || s.phone.includes('8287384970')) {
+        missingPhoneUserIds.push(s._id);
+        if (s.email) missingPhoneEmails.push(s.email);
+      }
+    }
+
+    const phoneByUserId = new Map<string, string>();
+    const phoneByEmail = new Map<string, string>();
+
+    if (missingPhoneUserIds.length > 0) {
+      const orders = await Order.find({
+        $or: [
+          { userId: { $in: missingPhoneUserIds } },
+          ...(missingPhoneEmails.length > 0 ? [{ studentEmail: { $in: missingPhoneEmails } }] : [])
+        ],
+        studentPhone: { $exists: true, $nin: ['', null, '8287384970', '+91 82873 84970'] }
+      })
+        .select('userId studentEmail studentPhone createdAt')
+        .sort({ createdAt: -1 })
+        .lean()
+        .maxTimeMS(4000);
+
+      for (const o of orders) {
+        const clean = String(o.studentPhone || '').replace(/\D/g, '').slice(-10);
+        if (clean.length === 10 && clean !== '8287384970') {
+          if (o.userId && !phoneByUserId.has(String(o.userId))) {
+            phoneByUserId.set(String(o.userId), clean);
+          }
+          if (o.studentEmail && !phoneByEmail.has(String(o.studentEmail).toLowerCase())) {
+            phoneByEmail.set(String(o.studentEmail).toLowerCase(), clean);
           }
         }
-        return obj;
-      })
-    );
+      }
+    }
+
+    const bulkOps: any[] = [];
+    const formattedStudents = students.map((s: any) => {
+      const obj = { ...s };
+      if (!obj.studentId) {
+        obj.studentId = `STU-${String(s._id).slice(-8).toUpperCase()}`;
+      }
+
+      if (!obj.phone || obj.phone.includes('8287384970')) {
+        const resolvedPhone =
+          phoneByUserId.get(String(s._id)) ||
+          (s.email ? phoneByEmail.get(String(s.email).toLowerCase()) : undefined);
+
+        if (resolvedPhone) {
+          obj.phone = resolvedPhone;
+          bulkOps.push({
+            updateOne: { filter: { _id: s._id }, update: { $set: { phone: resolvedPhone } } }
+          });
+        } else {
+          obj.phone = undefined;
+          if (s.phone && s.phone.includes('8287384970')) {
+            bulkOps.push({
+              updateOne: { filter: { _id: s._id }, update: { $unset: { phone: 1 } } }
+            });
+          }
+        }
+      }
+      return obj;
+    });
+
+    if (bulkOps.length > 0) {
+      User.bulkWrite(bulkOps, { ordered: false }).catch(() => {});
+    }
+
     res.status(200).json({ success: true, count: formattedStudents.length, data: formattedStudents });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
@@ -819,12 +876,13 @@ export const getStaffList = async (req: Request, res: Response): Promise<void> =
   try {
     const staff = await User.find({ role: { $ne: 'STUDENT' } })
       .select('-password +lockUntil +failedLoginAttempts')
-      .sort({ createdAt: -1 });
-    const formattedStaff = staff.map((u) => {
-      const isLocked = Boolean(u.lockUntil && u.lockUntil.getTime() > Date.now());
-      const obj = u.toObject();
+      .sort({ createdAt: -1 })
+      .lean()
+      .maxTimeMS(4000);
+    const formattedStaff = staff.map((u: any) => {
+      const isLocked = Boolean(u.lockUntil && new Date(u.lockUntil).getTime() > Date.now());
       return {
-        ...obj,
+        ...u,
         isLocked,
         remainingLockMinutes: isLocked ? Math.ceil((u.lockUntil!.getTime() - Date.now()) / 60000) : 0
       };
@@ -1632,8 +1690,7 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
       if (!alreadyVerified) {
         const verifyRes = await verifyFast2SmsManagedOtp(value, cleanOtp);
         if (!verifyRes.success) {
-          user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
-          await user.save();
+          await User.findByIdAndUpdate(user._id, { $inc: { resetPasswordAttempts: 1 } });
           res.status(verifyRes.statusCode === 404 ? 404 : 400).json({
             success: false,
             message: verifyRes.message || 'Invalid recovery code.'
@@ -1646,9 +1703,13 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
     } else {
       const isOtpValid = await bcrypt.compare(cleanOtp, user.resetPasswordOtp);
       if (!isOtpValid) {
-        user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
-        await user.save();
-        const remainingAttempts = Math.max(0, 5 - user.resetPasswordAttempts);
+        const updatedUser = await User.findByIdAndUpdate(
+          user._id,
+          { $inc: { resetPasswordAttempts: 1 } },
+          { returnDocument: 'after', select: '+resetPasswordAttempts' }
+        );
+        const attempts = updatedUser?.resetPasswordAttempts || (user.resetPasswordAttempts || 0) + 1;
+        const remainingAttempts = Math.max(0, 5 - attempts);
         res.status(400).json({
           success: false,
           message: `Invalid recovery code. ${remainingAttempts} attempt${remainingAttempts === 1 ? '' : 's'} remaining.`
@@ -1668,9 +1729,11 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
     user.lockUntil = undefined;
     await user.save();
 
-    // Generate fresh JWT token so student can immediately log in
+    // Generate fresh JWT token with the proper cookie namespace for student vs staff
+    const staffRoles = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER', 'LEAD_MANAGER', 'COUNSELOR'];
+    const isStaff = staffRoles.includes(user.role);
     const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
-    setSessionCookie(res, token, false);
+    setSessionCookie(res, token, isStaff);
 
     res.status(200).json({
       success: true,

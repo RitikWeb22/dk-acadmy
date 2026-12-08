@@ -59,4 +59,7 @@ const pdfImportHistorySchema = new Schema({
         }
     }
 });
+pdfImportHistorySchema.index({ createdAt: -1 });
+// Automatically expire old bulk PDF import history logs after 90 days to prevent unbounded collection growth
+pdfImportHistorySchema.index({ createdAt: 1 }, { expireAfterSeconds: 90 * 24 * 60 * 60 });
 export const PdfImportHistory = mongoose.model('PdfImportHistory', pdfImportHistorySchema);

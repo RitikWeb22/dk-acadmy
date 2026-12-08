@@ -16,6 +16,7 @@ export const requestTimeout = (options = {}) => {
         const timeoutLimit = isHeavyRoute ? extendedTimeoutMs : defaultTimeoutMs;
         const timer = setTimeout(() => {
             if (!res.headersSent) {
+                res.locals.timedOut = true;
                 logger.warn({
                     requestId: req.id,
                     method: req.method,
@@ -29,6 +30,7 @@ export const requestTimeout = (options = {}) => {
                 });
             }
         }, timeoutLimit);
+        timer.unref?.();
         // Cancel timer when response finishes or closes
         res.on('finish', () => clearTimeout(timer));
         res.on('close', () => clearTimeout(timer));

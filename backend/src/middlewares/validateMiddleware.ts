@@ -71,7 +71,13 @@ export const validate = (schemas: ValidationSchemas) => {
           }));
           return next(new AppError('Invalid query string parameters', 400, errors));
         }
-        req.query = result.data as any;
+        // Express 5 defines req.query as a read-only getter; shadow safely on the instance
+        Object.defineProperty(req, 'query', {
+          value: result.data,
+          writable: true,
+          configurable: true,
+          enumerable: true
+        });
       }
 
       if (schemas.body) {

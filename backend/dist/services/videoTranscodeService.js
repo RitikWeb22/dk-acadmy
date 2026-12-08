@@ -124,6 +124,10 @@ class VideoTranscodeService {
         if (courseId && lectureId) {
             await this.updateCourseLectureVideo(courseId, lectureId, streamUrl, Math.round(duration));
         }
+        // 6. Clean up large raw source file after successful HLS transcoding to prevent disk exhaustion
+        if (rawFilePath && fs.existsSync(rawFilePath)) {
+            fs.promises.unlink(rawFilePath).catch(() => { });
+        }
         console.log(`[Transcode Complete] Video ${videoId} HLS conversion ready!`);
     }
     async updateCourseLectureVideo(courseId, lectureId, streamUrl, durationSec) {

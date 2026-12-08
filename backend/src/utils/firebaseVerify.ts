@@ -13,6 +13,7 @@ const fetchGooglePublicCerts = async (): Promise<Record<string, string>> => {
 
   const res = await fetch(GOOGLE_CERTS_URL, {
     method: 'GET',
+    signal: AbortSignal.timeout(8000),
     headers: { Accept: 'application/json' }
   });
 

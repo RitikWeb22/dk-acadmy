@@ -27,6 +27,7 @@ export const requestTimeout = (options: TimeoutOptions = {}) => {
 
     const timer = setTimeout(() => {
       if (!res.headersSent) {
+        res.locals.timedOut = true;
         logger.warn(
           {
             requestId: req.id,
@@ -44,6 +45,7 @@ export const requestTimeout = (options: TimeoutOptions = {}) => {
         });
       }
     }, timeoutLimit);
+    timer.unref?.();
 
     // Cancel timer when response finishes or closes
     res.on('finish', () => clearTimeout(timer));

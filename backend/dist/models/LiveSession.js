@@ -114,4 +114,6 @@ const liveSessionSchema = new Schema({
 }, {
     timestamps: true
 });
+liveSessionSchema.index({ status: 1, startedAt: -1 });
+liveSessionSchema.index({ batchId: 1, status: 1 });
 export const LiveSession = mongoose.model('LiveSession', liveSessionSchema);

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import { normalizeCanonicalMath, validateQuestion, validateTextField, importQuestionsFromDocxBuffer, parseQuestionsFromMarkdown, performMathpixOcr, repairMathWithGemini } from '../services/mathImport/index.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
 const router = Router();
 const upload = multer({
     limits: { fileSize: 30 * 1024 * 1024 } // 30 MB
@@ -67,7 +68,7 @@ router.post('/bulk-markdown', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MA
 /**
  * 3. Mathpix OCR Fallback for Equation Images (Step 3)
  */
-router.post('/ocr', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER', 'AUTHOR', 'DIRECTOR'), upload.single('image'), async (req, res) => {
+router.post('/ocr', aiActionLimiter, protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER', 'AUTHOR', 'DIRECTOR'), upload.single('image'), async (req, res) => {
     try {
         let imagePayload = '';
         let mimeType = 'image/png';
@@ -92,7 +93,7 @@ router.post('/ocr', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'T
 /**
  * 4. Gemini AI LaTeX Formatting Repair (Step 5)
  */
-router.post('/ai-repair', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER', 'AUTHOR', 'DIRECTOR'), async (req, res) => {
+router.post('/ai-repair', aiActionLimiter, protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER', 'AUTHOR', 'DIRECTOR'), async (req, res) => {
     try {
         const statement = req.body.statement || req.body.rawText || '';
         const { options = [], stepSolution, dkSirShortcut, targetExam, model } = req.body;

@@ -18,6 +18,9 @@ export const getEmailTransporter = () => {
             host,
             port: Number(port),
             secure: env.SMTP_SECURE ?? (Number(port) === 465),
+            connectionTimeout: 8000,
+            greetingTimeout: 8000,
+            socketTimeout: 15000,
             auth: {
                 user,
                 pass

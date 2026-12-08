@@ -257,6 +257,7 @@ const testSeriesSchema = new Schema<ITestSeries>(
 
 testSeriesSchema.index({ status: 1, examType: 1 });
 testSeriesSchema.index({ status: 1, createdAt: -1 });
+testSeriesSchema.index({ status: 1, 'schedule.startWindow': 1 });
 testSeriesSchema.index({ examType: 1, format: 1, status: 1, createdAt: -1 });
 
 export const TestSeries = mongoose.model<ITestSeries>('TestSeries', testSeriesSchema);

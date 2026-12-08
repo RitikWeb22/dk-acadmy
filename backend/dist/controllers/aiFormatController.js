@@ -246,15 +246,17 @@ export const formatMathWithAi = async (req, res) => {
  */
 async function callGeminiMathFormatter(params) {
     const { statement, options, stepSolution, dkSirShortcut, targetExam, apiKey, modelName } = params;
-    // Clean model name and build robust list of production models with gemini-3.8-flash first
-    const cleanModelName = modelName || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+    // Clean model name and build robust list of production models (valid fast models first)
+    const rawModelName = modelName || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    const cleanModelName = rawModelName === 'gemini-3.8-flash' ? 'gemini-2.5-flash' : rawModelName;
     const modelsToTry = [
         cleanModelName,
-        'gemini-3.8-flash',
         'gemini-2.5-flash',
         'gemini-2.0-flash',
         'gemini-1.5-flash'
-    ].filter((m, i, arr) => m && arr.indexOf(m) === i);
+    ]
+        .filter((m, i, arr) => m && arr.indexOf(m) === i)
+        .slice(0, 3);
     const prompt = `You are a Senior Mathematical Typesetting Engineer and KaTeX Document Processing Specialist for JEE Advanced & Main examination content.
 Your task is to repair, reconstruct, and typeset mathematical questions into production-grade KaTeX-compatible LaTeX.
 
@@ -323,10 +325,13 @@ Return ONLY a valid, raw JSON object (without markdown fences, or inside \`\`\`j
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 7000); // 7s timeout to prevent proxy 504
         try {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
             const response = await fetch(url, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': apiKey
+                },
                 signal: controller.signal,
                 body: JSON.stringify({
                     contents: [

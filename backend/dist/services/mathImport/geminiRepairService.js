@@ -39,14 +39,16 @@ export async function repairMathWithGemini(input, options = {}) {
         process.env.GEMINI_API_KEY ||
         process.env.GOOGLE_API_KEY ||
         '';
-    const requestedModel = options.model || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+    const rawRequestedModel = options.model || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    const requestedModel = rawRequestedModel === 'gemini-3.8-flash' ? 'gemini-2.5-flash' : rawRequestedModel;
     const modelsToTry = [
         requestedModel,
-        'gemini-3.8-flash',
         'gemini-2.5-flash',
         'gemini-2.0-flash',
         'gemini-1.5-flash'
-    ].filter((m, i, arr) => m && arr.indexOf(m) === i);
+    ]
+        .filter((m, i, arr) => m && arr.indexOf(m) === i)
+        .slice(0, 3);
     if (!apiKey || apiKey.trim().length < 5) {
         const normStatement = normalizeCanonicalMath(originalStatement);
         const normOptions = originalOptions.map((o) => ({
@@ -79,10 +81,13 @@ export async function repairMathWithGemini(input, options = {}) {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 7000); // 7-second strict timeout to prevent 504 Gateway Timeouts
         try {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey.trim()}`;
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
             const response = await fetch(url, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': apiKey.trim()
+                },
                 signal: controller.signal,
                 body: JSON.stringify({
                     contents: [

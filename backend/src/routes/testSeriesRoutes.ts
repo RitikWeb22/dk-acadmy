@@ -18,6 +18,7 @@ import {
 import { formatMathWithAi } from '../controllers/aiFormatController.js';
 import { protect, authorize, optionalProtect } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
+import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
 
 const router = Router();
 
@@ -97,6 +98,7 @@ router.post(
 // Mathematical KaTeX formatting utility (Staff/Admin protected to protect Gemini API quota)
 router.post(
   '/ai-format-math',
+  aiActionLimiter,
   protect,
   authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
   formatMathWithAi

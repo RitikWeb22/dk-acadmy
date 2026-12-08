@@ -69,6 +69,8 @@ const playbackSessionSchema = new Schema<IPlaybackSession>(
   }
 );
 
+// Compound index for hot-path active session lookup & revocation
+playbackSessionSchema.index({ studentId: 1, isActive: 1, revoked: 1 });
 // Expire inactive playback sessions after 24 hours of inactivity
 playbackSessionSchema.index({ lastHeartbeat: 1 }, { expireAfterSeconds: 86400 });
 

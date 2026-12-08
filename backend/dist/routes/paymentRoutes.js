@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { createOrder, verifyPayment, getOrdersList, getMyOrders, createAdminInvoice, updateOrderStatus, deleteOrder, purgeDemoOrders } from '../controllers/paymentController.js';
 import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
+import { paymentActionLimiter } from '../middlewares/securityMiddleware.js';
 const router = Router();
 const createOrderSchema = z
     .object({
@@ -48,8 +49,8 @@ const adminInvoiceSchema = z
 })
     .strict();
 // Order creation and payment verification
-router.post('/create-order', optionalProtect, validate({ body: createOrderSchema }), createOrder);
-router.post('/verify', optionalProtect, validate({ body: verifyPaymentSchema }), verifyPayment);
+router.post('/create-order', paymentActionLimiter, optionalProtect, validate({ body: createOrderSchema }), createOrder);
+router.post('/verify', paymentActionLimiter, optionalProtect, validate({ body: verifyPaymentSchema }), verifyPayment);
 // Student personal orders and fee receipts
 router.get('/my-orders', protect, getMyOrders);
 // Admin orders list, manual invoice creation, and management (strictly RBAC protected)

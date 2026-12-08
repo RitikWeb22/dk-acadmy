@@ -28,6 +28,7 @@ export const maskIndianPhone = (phone10) => {
 const postFast2Sms = async (apiKey, payload) => {
     const response = await fetch('https://www.fast2sms.com/dev/bulkV2', {
         method: 'POST',
+        signal: AbortSignal.timeout(10000),
         headers: {
             authorization: apiKey,
             'Content-Type': 'application/json',
@@ -159,6 +160,7 @@ export const sendFast2SmsManagedOtp = async (rawPhone) => {
     try {
         const response = await fetch('https://www.fast2sms.com/dev/otp/send', {
             method: 'POST',
+            signal: AbortSignal.timeout(10000),
             headers: {
                 Authorization: apiKey,
                 'Content-Type': 'application/json',
@@ -213,6 +215,7 @@ export const verifyFast2SmsManagedOtp = async (rawPhone, otp) => {
     try {
         const response = await fetch('https://www.fast2sms.com/dev/otp/verify', {
             method: 'POST',
+            signal: AbortSignal.timeout(10000),
             headers: {
                 Authorization: apiKey,
                 'Content-Type': 'application/json',

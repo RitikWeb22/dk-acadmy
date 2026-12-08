@@ -303,9 +303,13 @@ export const getAllDppPyq = async (req, res) => {
                 { chapter: { $regex: safeSearch, $options: 'i' } }
             ];
         }
-        const hasFilters = Object.keys(filter).length > 0;
+        const hasFilters = Boolean((moduleType && moduleType !== 'ALL') ||
+            (subject && subject !== 'ALL') ||
+            (status && status !== 'ALL') ||
+            (reqClass && reqClass !== 'ALL') ||
+            (search && typeof search === 'string' && search.trim()));
         const isAnonPublic = !admin && !req.user;
-        // Fast memory cache path (only for unauthenticated public listing)
+        // Fast memory cache path (only for unauthenticated public listing without query filters)
         if (isAnonPublic && !hasFilters && !isForce && !page && !limit && cachedDppPyqList && (Date.now() - lastDppPyqCacheTime < DPP_CACHE_TTL)) {
             res.status(200).json(cachedDppPyqList);
             return;

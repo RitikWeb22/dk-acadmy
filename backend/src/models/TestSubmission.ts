@@ -6,6 +6,8 @@ export interface ITestSubmission extends Document {
   studentId: string;
   studentEmail?: string;
   studentName?: string;
+  startedAt?: Date;
+  expiresAt?: Date;
   submittedAt: Date;
   timeSpentSeconds?: number;
   score: number;
@@ -38,6 +40,8 @@ const testSubmissionSchema = new Schema<ITestSubmission>(
     studentId: { type: String, required: true, index: true },
     studentEmail: { type: String, trim: true },
     studentName: { type: String, trim: true },
+    startedAt: { type: Date },
+    expiresAt: { type: Date },
     submittedAt: { type: Date, required: true, default: Date.now, index: true },
     timeSpentSeconds: { type: Number, default: 0 },
     score: { type: Number, default: 0 },
@@ -74,8 +78,8 @@ const testSubmissionSchema = new Schema<ITestSubmission>(
   }
 );
 
-testSubmissionSchema.index({ testId: 1, studentId: 1 });
-testSubmissionSchema.index({ testId: 1, totalScore: -1, timeSpentSeconds: 1 });
+testSubmissionSchema.index({ testId: 1, studentId: 1, status: 1 });
+testSubmissionSchema.index({ testId: 1, status: 1, score: -1, timeSpentSeconds: 1 });
 testSubmissionSchema.index({ studentId: 1, createdAt: -1 });
 
 export const TestSubmission = mongoose.model<ITestSubmission>('TestSubmission', testSubmissionSchema);

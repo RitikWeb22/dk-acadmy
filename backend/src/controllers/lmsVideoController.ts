@@ -327,22 +327,22 @@ export const lmsVideoController = {
         return;
       }
 
-      // Feature D: Session and Device Controls (Track active sessions, detect concurrent play)
-      const existingActiveSessions = await PlaybackSession.find({
-        studentId: user._id,
-        isActive: true,
-        revoked: false
-      });
-
-      // If session exists on different device, deactivate older sessions to enforce single active device
-      for (const oldSession of existingActiveSessions) {
-        if (oldSession.deviceFingerprint !== deviceFingerprint) {
-          oldSession.isActive = false;
-          oldSession.revoked = true;
-          oldSession.revokedReason = 'New playback session started on another device';
-          await oldSession.save();
+      // Feature D: Session and Device Controls (atomic single-query revocation of other devices)
+      await PlaybackSession.updateMany(
+        {
+          studentId: user._id,
+          isActive: true,
+          revoked: false,
+          deviceFingerprint: { $ne: deviceFingerprint }
+        },
+        {
+          $set: {
+            isActive: false,
+            revoked: true,
+            revokedReason: 'New playback session started on another device'
+          }
         }
-      }
+      );
 
       const sessionId = uuidv4();
       await PlaybackSession.create({

@@ -14,6 +14,7 @@ import {
 } from '../controllers/liveController.js';
 import { protect, authorize, optionalProtect } from '../middlewares/authMiddleware.js';
 import { validate } from '../middlewares/validateMiddleware.js';
+import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
 
 const router = Router();
 
@@ -39,7 +40,7 @@ const createSessionSchema = z
   .strict();
 
 // 1. Role-based LiveKit Token Generator
-router.post('/token', optionalProtect, validate({ body: tokenSchema }), getLiveToken);
+router.post('/token', aiActionLimiter, optionalProtect, validate({ body: tokenSchema }), getLiveToken);
 
 // 2. Live Session Management
 router.get('/sessions', getLiveSessions);

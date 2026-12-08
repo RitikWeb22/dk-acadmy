@@ -19,8 +19,12 @@ export const sendWhatsAppOtp = async (phone, studentName, otp) => {
     const displayName = studentName?.trim() || 'Aspirant';
     const token = env.WHATSAPP_ACCESS_TOKEN?.trim();
     const phoneId = env.WHATSAPP_PHONE_NUMBER_ID?.trim();
-    // If Meta API credentials are not yet configured in .env, log OTP to console for seamless dev testing
+    // If Meta API credentials are not yet configured in .env, refuse plaintext OTP logging in production
     if (!token || !phoneId) {
+        if (env.NODE_ENV === 'production') {
+            logger.error('[WhatsAppService] Refusing console OTP fallback in production (WHATSAPP credentials not configured)');
+            return { success: false, deliveredVia: 'console', error: 'WhatsApp delivery service is not configured.' };
+        }
         console.log('\n======================================================');
         console.log(`[DEV WHATSAPP OTP DISPATCH] DK Academy JEE`);
         console.log(`Recipient : +${recipient} (${displayName})`);
@@ -33,6 +37,7 @@ export const sendWhatsAppOtp = async (phone, studentName, otp) => {
         const url = `https://graph.facebook.com/v20.0/${phoneId}/messages`;
         const response = await fetch(url, {
             method: 'POST',
+            signal: AbortSignal.timeout(10000),
             headers: {
                 'Authorization': `Bearer ${token}`,
                 'Content-Type': 'application/json'

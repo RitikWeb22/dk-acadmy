@@ -11,6 +11,7 @@ import {
   summarizeBatchValidation
 } from '../services/mathImport/index.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
 
 const router = Router();
 const upload = multer({
@@ -110,6 +111,7 @@ router.post(
  */
 router.post(
   '/ocr',
+  aiActionLimiter,
   protect,
   authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER', 'AUTHOR', 'DIRECTOR'),
   upload.single('image'),
@@ -142,6 +144,7 @@ router.post(
  */
 router.post(
   '/ai-repair',
+  aiActionLimiter,
   protect,
   authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER', 'AUTHOR', 'DIRECTOR'),
   async (req: Request, res: Response): Promise<void> => {

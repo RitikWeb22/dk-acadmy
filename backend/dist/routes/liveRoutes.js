@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getLiveToken, getLiveSessions, startLiveSession, endLiveSession, getLiveSessionById, connectLectureLive, disconnectLectureLive, getCourseLiveStatuses, updateLiveModeration, publishLiveRecording } from '../controllers/liveController.js';
 import { protect, authorize, optionalProtect } from '../middlewares/authMiddleware.js';
 import { validate } from '../middlewares/validateMiddleware.js';
+import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
 const router = Router();
 const tokenSchema = z
     .object({
@@ -24,7 +25,7 @@ const createSessionSchema = z
 })
     .strict();
 // 1. Role-based LiveKit Token Generator
-router.post('/token', optionalProtect, validate({ body: tokenSchema }), getLiveToken);
+router.post('/token', aiActionLimiter, optionalProtect, validate({ body: tokenSchema }), getLiveToken);
 // 2. Live Session Management
 router.get('/sessions', getLiveSessions);
 router.post('/sessions', protect, authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER'), validate({ body: createSessionSchema }), startLiveSession);

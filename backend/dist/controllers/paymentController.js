@@ -375,10 +375,29 @@ export const handleRazorpayWebhook = async (req, res) => {
         // Safe payload parse
         const payload = JSON.parse(rawBody.toString('utf8'));
         const eventId = req.headers['x-razorpay-event-id'] || payload.event_id || payload.id;
+        let claimedWebhookInDb = false;
         if (eventId) {
             if (processedWebhookEvents.has(eventId)) {
                 res.status(200).json({ success: true, message: 'Event already processed (idempotent)' });
                 return;
+            }
+            if (mongoose.connection.readyState === 1) {
+                try {
+                    await WebhookEvent.create({
+                        eventId,
+                        eventType: payload.event || 'unknown',
+                        payload
+                    });
+                    claimedWebhookInDb = true;
+                }
+                catch (dupErr) {
+                    if (dupErr?.code === 11000) {
+                        processedWebhookEvents.add(eventId);
+                        res.status(200).json({ success: true, message: 'Event already processed (idempotent)' });
+                        return;
+                    }
+                    throw dupErr;
+                }
             }
             processedWebhookEvents.add(eventId);
             if (processedWebhookEvents.size > 10000) {
@@ -386,107 +405,118 @@ export const handleRazorpayWebhook = async (req, res) => {
                 if (oldest)
                     processedWebhookEvents.delete(oldest);
             }
-            if (mongoose.connection.readyState === 1) {
-                const alreadyProcessed = await WebhookEvent.findOne({ eventId });
-                if (alreadyProcessed) {
-                    res.status(200).json({ success: true, message: 'Event already processed (idempotent)' });
-                    return;
-                }
-                await WebhookEvent.create({
-                    eventId,
-                    eventType: payload.event || 'unknown',
-                    payload
-                });
-            }
         }
-        // Process event types if DB is ready
-        if ((payload.event === 'order.paid' || payload.event === 'payment.captured') && mongoose.connection.readyState === 1) {
-            const paymentEntity = payload.payload?.payment?.entity;
-            const orderId = paymentEntity?.order_id;
-            const paymentId = paymentEntity?.id;
-            if (orderId) {
-                const transitionResult = await Order.findOneAndUpdate({ orderId, status: { $ne: 'SUCCESS' } }, {
-                    $set: {
-                        status: 'SUCCESS',
-                        ...(paymentId ? { paymentId } : {})
-                    }
-                }, { returnDocument: 'after' });
-                const order = transitionResult || (await Order.findOne({ orderId }));
-                // Only increment enrolment count if this webhook call successfully transitioned the order to SUCCESS
-                if (transitionResult && order?.notes?.couponCode) {
-                    await Coupon.findOneAndUpdate({
-                        code: String(order.notes.couponCode).trim().toUpperCase(),
-                        isActive: true,
-                        $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
-                    }, { $inc: { usedCount: 1 } }).catch(() => { });
-                }
-                if (transitionResult && order?.userId && order?.courseId) {
-                    await User.findByIdAndUpdate(order.userId, {
-                        $addToSet: { enrolledCourses: order.courseId }
-                    });
-                    const courseFilter = {};
-                    if (mongoose.Types.ObjectId.isValid(order.courseId)) {
-                        courseFilter._id = order.courseId;
-                    }
-                    else {
-                        courseFilter.slug = order.courseId;
-                    }
-                    await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } });
-                }
-            }
-        }
-        else if (payload.event === 'payment.failed' && mongoose.connection.readyState === 1) {
-            const paymentEntity = payload.payload?.payment?.entity;
-            const orderId = paymentEntity?.order_id;
-            if (orderId) {
-                const order = await Order.findOne({ orderId });
-                if (order && order.status !== 'SUCCESS') {
-                    order.status = 'FAILED';
-                    await order.save();
-                }
-            }
-        }
-        else if ((payload.event === 'refund.processed' || payload.event === 'refund.created') && mongoose.connection.readyState === 1) {
-            const refundEntity = payload.payload?.refund?.entity;
-            const paymentId = refundEntity?.payment_id;
-            if (paymentId) {
-                // Atomic transition to REFUNDED to prevent race conditions across duplicate/parallel webhook deliveries
-                const transitionResult = await Order.findOneAndUpdate({ paymentId, status: { $ne: 'REFUNDED' } }, {
-                    $set: {
-                        status: 'REFUNDED',
-                        refundAmount: Number(refundEntity?.amount ? refundEntity.amount / 100 : 0)
-                    }
-                }, { returnDocument: 'after' });
-                if (transitionResult) {
-                    const order = transitionResult;
-                    if (order.courseId) {
-                        if (order.userId) {
-                            // Safety: Check if student has OTHER active successful orders for this exact course
-                            const otherOrders = await Order.countDocuments({
-                                userId: order.userId,
-                                courseId: order.courseId,
-                                status: 'SUCCESS',
-                                _id: { $ne: order._id }
-                            });
-                            // Only revoke course access if no other active paid orders grant it
-                            if (otherOrders === 0) {
-                                await User.findByIdAndUpdate(order.userId, {
-                                    $pull: { enrolledCourses: order.courseId }
-                                });
-                            }
+        try {
+            // Process event types if DB is ready
+            if ((payload.event === 'order.paid' || payload.event === 'payment.captured') && mongoose.connection.readyState === 1) {
+                const paymentEntity = payload.payload?.payment?.entity;
+                const orderId = paymentEntity?.order_id;
+                const paymentId = paymentEntity?.id;
+                if (orderId) {
+                    const existingOrder = await Order.findOne({ orderId }).lean();
+                    if (existingOrder) {
+                        const paidPaise = Number(paymentEntity?.amount);
+                        const expectedPaise = Math.round(Number(existingOrder.amount || 0) * 100);
+                        const paidCurrency = String(paymentEntity?.currency || 'INR').toUpperCase();
+                        const expectedCurrency = String(existingOrder.currency || 'INR').toUpperCase();
+                        if (expectedPaise > 0 &&
+                            Number.isFinite(paidPaise) &&
+                            paidPaise > 0 &&
+                            (paidPaise < expectedPaise - 100 || paidCurrency !== expectedCurrency)) {
+                            console.error(`[Webhook Security] Amount/currency mismatch for order ${orderId}: expected ${expectedPaise} ${expectedCurrency}, got ${paidPaise} ${paidCurrency}`);
+                            res.status(400).json({ success: false, message: 'Webhook payment amount or currency mismatch' });
+                            return;
                         }
-                        // Decrement course enrolmentCount ONLY if > 0 (prevents negative counts)
-                        const courseFilter = { enrolmentCount: { $gt: 0 } };
+                    }
+                    const transitionResult = await Order.findOneAndUpdate({ orderId, status: { $ne: 'SUCCESS' } }, {
+                        $set: {
+                            status: 'SUCCESS',
+                            ...(paymentId ? { paymentId } : {})
+                        }
+                    }, { returnDocument: 'after' });
+                    const order = transitionResult || (await Order.findOne({ orderId }));
+                    // Only increment enrolment count if this webhook call successfully transitioned the order to SUCCESS
+                    if (transitionResult && order?.notes?.couponCode) {
+                        await Coupon.findOneAndUpdate({
+                            code: String(order.notes.couponCode).trim().toUpperCase(),
+                            isActive: true,
+                            $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
+                        }, { $inc: { usedCount: 1 } }).catch(() => { });
+                    }
+                    if (transitionResult && order?.userId && order?.courseId) {
+                        await User.findByIdAndUpdate(order.userId, {
+                            $addToSet: { enrolledCourses: order.courseId }
+                        });
+                        const courseFilter = {};
                         if (mongoose.Types.ObjectId.isValid(order.courseId)) {
                             courseFilter._id = order.courseId;
                         }
                         else {
                             courseFilter.slug = order.courseId;
                         }
-                        await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: -1 } });
+                        await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } });
                     }
                 }
             }
+            else if (payload.event === 'payment.failed' && mongoose.connection.readyState === 1) {
+                const paymentEntity = payload.payload?.payment?.entity;
+                const orderId = paymentEntity?.order_id;
+                if (orderId) {
+                    await Order.findOneAndUpdate({ orderId, status: { $ne: 'SUCCESS' } }, { $set: { status: 'FAILED' } });
+                }
+            }
+            else if ((payload.event === 'refund.processed' || payload.event === 'refund.created') && mongoose.connection.readyState === 1) {
+                const refundEntity = payload.payload?.refund?.entity;
+                const paymentId = refundEntity?.payment_id;
+                if (paymentId) {
+                    // Atomic transition to REFUNDED to prevent race conditions across duplicate/parallel webhook deliveries
+                    const transitionResult = await Order.findOneAndUpdate({ paymentId, status: { $ne: 'REFUNDED' } }, {
+                        $set: {
+                            status: 'REFUNDED',
+                            refundAmount: Number(refundEntity?.amount ? refundEntity.amount / 100 : 0)
+                        }
+                    }, { returnDocument: 'after' });
+                    if (transitionResult) {
+                        const order = transitionResult;
+                        if (order.courseId) {
+                            if (order.userId) {
+                                // Safety: Check if student has OTHER active successful orders for this exact course
+                                const otherOrders = await Order.countDocuments({
+                                    userId: order.userId,
+                                    courseId: order.courseId,
+                                    status: 'SUCCESS',
+                                    _id: { $ne: order._id }
+                                });
+                                // Only revoke course access if no other active paid orders grant it
+                                if (otherOrders === 0) {
+                                    await User.findByIdAndUpdate(order.userId, {
+                                        $pull: { enrolledCourses: order.courseId }
+                                    });
+                                }
+                            }
+                            // Decrement course enrolmentCount ONLY if > 0 (prevents negative counts)
+                            const courseFilter = { enrolmentCount: { $gt: 0 } };
+                            if (mongoose.Types.ObjectId.isValid(order.courseId)) {
+                                courseFilter._id = order.courseId;
+                            }
+                            else {
+                                courseFilter.slug = order.courseId;
+                            }
+                            await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: -1 } });
+                        }
+                    }
+                }
+            }
+        }
+        catch (processErr) {
+            // Roll back idempotency claim on transient DB failure so Razorpay retries can succeed
+            if (eventId) {
+                processedWebhookEvents.delete(eventId);
+                if (claimedWebhookInDb && mongoose.connection.readyState === 1) {
+                    await WebhookEvent.deleteOne({ eventId }).catch(() => { });
+                }
+            }
+            throw processErr;
         }
         res.status(200).json({ success: true, received: true });
     }

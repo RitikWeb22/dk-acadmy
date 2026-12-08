@@ -60,7 +60,13 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
       }
     }
 
-    // 2. Fetch Base Aggregates with fast timeouts
+    // 2. Fetch Base Aggregates with fast timeouts (push order date/course/status filters into MongoDB)
+    const orderQuery: Record<string, any> = {
+      createdAt: { $gte: fromDate, $lte: toDate }
+    };
+    if (courseId !== 'ALL') orderQuery.courseId = courseId;
+    if (status !== 'ALL') orderQuery.status = status;
+
     const [
       totalStudents,
       totalTeachers,
@@ -70,7 +76,7 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
       totalFreeLectures,
       totalPaidLectures,
       pendingLeadsCount,
-      allOrders,
+      filteredOrders,
       reviewsStats
     ] = await Promise.all([
       User.countDocuments({ role: 'STUDENT' }).maxTimeMS(3500).catch(() => 0),
@@ -81,21 +87,16 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
       FreeLecture.countDocuments({ isFree: true }).maxTimeMS(3500).catch(() => 0),
       FreeLecture.countDocuments({ isFree: false }).maxTimeMS(3500).catch(() => 0),
       Lead.countDocuments({ status: 'New' }).maxTimeMS(3500).catch(() => 0),
-      Order.find({}).lean().maxTimeMS(3500).catch(() => []),
+      Order.find(orderQuery)
+        .select('status amount refundAmount createdAt courseTitle courseId')
+        .lean()
+        .maxTimeMS(3500)
+        .catch(() => []),
       Review.aggregate([
         { $match: { status: 'APPROVED' } },
         { $group: { _id: null, avgRating: { $avg: '$rating' }, totalReviews: { $sum: 1 } } }
       ]).option({ maxTimeMS: 3500 }).catch(() => [])
     ]);
-
-    // 3. Filter orders based on query parameters
-    let filteredOrders = allOrders.filter((o) => {
-      const orderDate = new Date(o.createdAt);
-      if (orderDate < fromDate) return false;
-      if (courseId !== 'ALL' && o.courseId !== courseId) return false;
-      if (status !== 'ALL' && o.status !== status) return false;
-      return true;
-    });
 
     // True orders from database
 

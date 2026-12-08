@@ -25,7 +25,7 @@ module.exports = {
       watch: false,
       max_memory_restart: '1024M',
       listen_timeout: 10000,
-      kill_timeout: 8000, // Allow ongoing exam submissions to complete before SIGKILL
+      kill_timeout: 12000, // Greater than Node 10s shutdown timer so DB/Redis disconnect cleanly before SIGKILL
       wait_ready: false,
       env_production: {
         NODE_ENV: 'production',

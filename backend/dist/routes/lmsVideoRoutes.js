@@ -10,6 +10,12 @@ const uploadLimiter = rateLimit({
     max: 30, // 30 video upload initiations per 15 min
     message: { success: false, message: 'Too many upload attempts, please try again later.' }
 });
+// Higher ceiling for resumable chunked uploads (a 2GB video at 5MB/chunk = ~400 chunks)
+const chunkUploadLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 600,
+    message: { success: false, message: 'Too many video chunk upload requests, please retry shortly.' }
+});
 // Rate limiter for playback tokens
 const tokenLimiter = rateLimit({
     windowMs: 1 * 60 * 1000, // 1 minute
@@ -19,7 +25,7 @@ const tokenLimiter = rateLimit({
 // 1. Video Upload (Admin / Teacher / Super Admin / CMS Manager)
 router.post('/upload', uploadLimiter, protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), uploadRawVideo.single('video'), lmsVideoController.uploadVideo);
 // 2. Resumable Chunked Upload (for large videos / network-fail resilience)
-router.post('/upload/chunk', uploadLimiter, protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), uploadVideoChunk.single('chunk'), lmsVideoController.uploadChunk);
+router.post('/upload/chunk', chunkUploadLimiter, protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), uploadVideoChunk.single('chunk'), lmsVideoController.uploadChunk);
 // 3. Playback Token Generation (Feature A & B)
 router.post('/playback-token', tokenLimiter, protect, lmsVideoController.getPlaybackToken);
 // 4. Secure HLS Streaming (Token verified in controller; scoped cross-origin policy for media elements)

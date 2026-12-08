@@ -21,6 +21,7 @@ import {
   broadcastTestSeriesDeleted
 } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
+import { withDistributedLock } from '../utils/distributedLock.js';
 
 // Default starter dataset if DB is empty
 const BASE_SEED_TEST_SERIES = [
@@ -987,49 +988,63 @@ export const invalidateTestSeriesCache = () => {};
  * Automatically publishes any tests that were Scheduled and whose scheduled startWindow has arrived.
  * Updates MongoDB in real-time, invalidates cache, and notifies via WebSocket.
  */
-export const publishDueScheduledTests = async (): Promise<number> => {
+let lastScheduledPublishCheckAt = 0;
+const SCHEDULED_PUBLISH_MIN_INTERVAL_MS = 15000;
+
+export const publishDueScheduledTests = async (force = false): Promise<number> => {
   if (mongoose.connection.readyState !== 1) return 0;
-  try {
-    const now = new Date();
-    // Query scheduled tests that have reached or passed their opening window
-    const dueTests = await TestSeries.find({
-      status: 'Scheduled',
-      'schedule.startWindow': { $exists: true, $lte: now }
-    });
-
-    if (!dueTests || dueTests.length === 0) return 0;
-
-    const dueIds = dueTests.map((t) => t._id);
-    await TestSeries.updateMany(
-      { _id: { $in: dueIds } },
-      { $set: { status: 'Published' } }
-    );
-
-    invalidateTestSeriesCache();
-
-    dueTests.forEach((t) => {
-      const plain = t.toObject ? t.toObject() : { ...t };
-      plain.status = 'Published';
-      broadcastTestSeriesUpdated(plain);
-    });
-
-    console.log(`[Auto-Publisher] Automatically published ${dueTests.length} scheduled test(s) to live: ${dueTests.map((t) => t.title).join(', ')}`);
-    return dueTests.length;
-  } catch (err: any) {
-    console.error('[publishDueScheduledTests Error]:', err?.message || err);
+  const nowMs = Date.now();
+  if (!force && nowMs - lastScheduledPublishCheckAt < SCHEDULED_PUBLISH_MIN_INTERVAL_MS) {
     return 0;
   }
+  lastScheduledPublishCheckAt = nowMs;
+
+  const published = await withDistributedLock('scheduler:publish-due-tests', 25000, async () => {
+    try {
+      const now = new Date();
+      // Query scheduled tests that have reached or passed their opening window
+      const dueTests = await TestSeries.find({
+        status: 'Scheduled',
+        'schedule.startWindow': { $exists: true, $lte: now }
+      })
+        .select('_id id title status schedule')
+        .lean()
+        .maxTimeMS(3000);
+
+      if (!dueTests || dueTests.length === 0) return 0;
+
+      const dueIds = dueTests.map((t: any) => t._id);
+      await TestSeries.updateMany(
+        { _id: { $in: dueIds }, status: 'Scheduled' },
+        { $set: { status: 'Published' } }
+      );
+
+      invalidateTestSeriesCache();
+
+      dueTests.forEach((t: any) => {
+        broadcastTestSeriesUpdated({ ...t, status: 'Published' });
+      });
+
+      console.log(`[Auto-Publisher] Automatically published ${dueTests.length} scheduled test(s) to live: ${dueTests.map((t: any) => t.title).join(', ')}`);
+      return dueTests.length;
+    } catch (err: any) {
+      console.error('[publishDueScheduledTests Error]:', err?.message || err);
+      return 0;
+    }
+  });
+
+  return published.executed && typeof published.result === 'number' ? published.result : 0;
 };
 
 // Check every 30 seconds for scheduled tests reaching publication window (.unref() ensures clean process/test exit)
 setInterval(() => {
-  publishDueScheduledTests().catch(() => {});
+  publishDueScheduledTests(true).catch(() => {});
 }, 30000).unref();
 
 export const getAllTestSeries = async (req: Request, res: Response): Promise<void> => {
   try {
-    // Reconcile and auto-publish any scheduled tests that have reached or passed their opening window
-    await publishDueScheduledTests();
+    // Non-blocking throttled check (at most once per 15s via distributed lock) so catalog reads stay fast
+    publishDueScheduledTests(false).catch(() => {});
 
     // Prevent browser & CDN caching so newly published tests appear instantly
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -1508,7 +1523,7 @@ export const getTestSeriesByIdOrSlug = async (req: Request, res: Response): Prom
           .catch(() => null);
       }
 
-      // 2. Fallback: verify explicit submissionId (supports guest attempts, logged-out/expired sessions, and cross-format student IDs)
+      // 2. Fallback: verify explicit submissionId (only if requester owns it OR it is a guest submission)
       if (!latestSub && querySubmissionId) {
         const subById = await TestSubmission.findOne({
           submissionId: querySubmissionId,
@@ -1519,7 +1534,17 @@ export const getTestSeriesByIdOrSlug = async (req: Request, res: Response): Prom
           .catch(() => null);
 
         if (subById) {
-          latestSub = subById;
+          const subStudentId = String(subById.studentId || '');
+          const isGuestSub = subStudentId.startsWith('guest-');
+          const ownsById = candidateStudentIds.includes(subStudentId);
+          const ownsByEmail = Boolean(
+            requesterEmail &&
+            subById.studentEmail &&
+            String(subById.studentEmail).trim().toLowerCase() === requesterEmail
+          );
+          if (isGuestSub || ownsById || ownsByEmail) {
+            latestSub = subById;
+          }
         }
       }
 
@@ -2400,6 +2425,26 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
 
     const submissionId = clientSubmissionId || `sub-${Date.now()}-${crypto.randomBytes(10).toString('hex')}`;
 
+    // Derive server-authoritative elapsed time from existing IN_PROGRESS draft when present
+    let authoritativeTimeSpent = Math.max(0, Number(timeSpentSeconds) || 0);
+    const maxDurationSec = Math.max(60, (Number(test.durationMinutes) || 180) * 60);
+    const progressKeyForSubmit = authedStudentId ? `progress_${test.id}_${authedStudentId}` : null;
+    let startedAtFromDraft: Date | undefined;
+    if (progressKeyForSubmit) {
+      const existingDraftForSubmit = await TestSubmission.findOne({ submissionId: progressKeyForSubmit })
+        .select('startedAt createdAt')
+        .lean()
+        .catch(() => null);
+      if (existingDraftForSubmit) {
+        startedAtFromDraft = existingDraftForSubmit.startedAt || existingDraftForSubmit.createdAt;
+        if (startedAtFromDraft) {
+          const serverElapsed = Math.max(0, Math.floor((submittedAt.getTime() - new Date(startedAtFromDraft).getTime()) / 1000));
+          authoritativeTimeSpent = Math.min(maxDurationSec, Math.max(authoritativeTimeSpent, serverElapsed));
+        }
+      }
+    }
+    authoritativeTimeSpent = Math.min(maxDurationSec, authoritativeTimeSpent);
+
     let newSubmission: any;
     try {
       newSubmission = await TestSubmission.create({
@@ -2408,8 +2453,9 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
         studentId: String(studentId),
         studentEmail,
         studentName,
+        ...(startedAtFromDraft ? { startedAt: startedAtFromDraft } : {}),
         submittedAt,
-        timeSpentSeconds: Number(timeSpentSeconds) || 0,
+        timeSpentSeconds: authoritativeTimeSpent,
         score: totalScore,
         totalMarks,
         accuracy,
@@ -2429,15 +2475,25 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
       });
 
       // Clear authenticated student's in-progress autosaved draft upon finalized submission (H-07)
-      if (authedStudentId) {
-        const progressKey = `progress_${test.id}_${authedStudentId}`;
-        await TestSubmission.deleteOne({ submissionId: progressKey }).catch(() => {});
+      if (progressKeyForSubmit) {
+        await TestSubmission.deleteOne({ submissionId: progressKeyForSubmit }).catch(() => {});
       }
     } catch (createErr: any) {
-      // Graceful concurrency catch: if another request created this submissionId milliseconds ago, return it idempotently
+      // Graceful concurrency catch: if another request created this submissionId milliseconds ago, verify ownership and return it idempotently
       if (createErr?.code === 11000 || createErr?.name === 'MongoServerError') {
         const existingSub = await TestSubmission.findOne({ submissionId });
         if (existingSub) {
+          const submitterRole = String(req.user?.role || '').toUpperCase();
+          const isSubmitterAdmin = ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER', 'AUTHOR', 'FACULTY', 'DIRECTOR'].includes(submitterRole);
+          const isExistingOwner = Boolean(authedStudentId && String(existingSub.studentId) === String(authedStudentId));
+          const isGuestSub = String(existingSub.studentId || '').startsWith('guest-');
+          if (!isSubmitterAdmin && !isExistingOwner && !isGuestSub) {
+            res.status(403).json({
+              success: false,
+              message: 'Access denied: You are not authorized to access this submission.'
+            });
+            return;
+          }
           const existingUnlocked =
             !existingSub.solutionSchedule?.enabled ||
             new Date().getTime() >= new Date(existingSub.solutionSchedule.solutionUnlockAt).getTime();
@@ -2516,10 +2572,19 @@ export const autosaveTestProgress = async (req: AuthRequest, res: Response): Pro
 
     const test = await TestSeries.findOne({
       $or: [{ id }, { slug: id }, { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }]
-    });
+    })
+      .select('id slug _id status durationMinutes schedule')
+      .lean();
 
     if (!test) {
       res.status(404).json({ success: false, message: 'Test Series not found' });
+      return;
+    }
+
+    const reqRole = String(req.user?.role || '').toUpperCase();
+    const isAdminUser = ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'].includes(reqRole);
+    if (!isAdminUser && (test.status === 'Draft' || test.status === 'Scheduled')) {
+      res.status(403).json({ success: false, message: 'This test is not currently open for attempts.' });
       return;
     }
 
@@ -2527,9 +2592,7 @@ export const autosaveTestProgress = async (req: AuthRequest, res: Response): Pro
     if (req.user) {
       const authId = String((req.user as any)._id || (req.user as any).id);
       if (req.body.studentId && String(req.body.studentId) !== authId) {
-        const role = String(req.user.role || '').toUpperCase();
-        const isAdmin = ['ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'].includes(role);
-        if (!isAdmin) {
+        if (!isAdminUser) {
           res.status(403).json({
             success: false,
             message: 'Forbidden: You cannot autosave progress for another student account.'
@@ -2558,7 +2621,9 @@ export const autosaveTestProgress = async (req: AuthRequest, res: Response): Pro
     const finalizedQuery: any = clientSubmissionId
       ? { submissionId: clientSubmissionId, status: 'SUBMITTED' }
       : { testId: test.id, studentId: String(studentId), status: 'SUBMITTED' };
-    const finalizedSameAttempt = await TestSubmission.findOne(finalizedQuery);
+    const finalizedSameAttempt = await TestSubmission.findOne(finalizedQuery)
+      .select('submissionId submittedAt')
+      .lean();
     if (finalizedSameAttempt) {
       res.status(409).json({
         success: false,
@@ -2571,50 +2636,91 @@ export const autosaveTestProgress = async (req: AuthRequest, res: Response): Pro
       return;
     }
 
-    // 2. Out-of-order jitter guard: Check if an existing draft has a newer client timestamp
+    // 2. Atomic out-of-order jitter guard directly in the MongoDB filter (eliminates TOCTOU overwrites)
     const incomingTimestamp = Number(clientTimestamp) || Date.now();
-    const existingDraft = await TestSubmission.findOne({ submissionId: progressKey });
+    const nowDate = new Date();
+    const durationMs = Math.max(1, Number(test.durationMinutes) || 180) * 60 * 1000;
+    const defaultExpiresAt = new Date(nowDate.getTime() + durationMs);
 
-    if (existingDraft && existingDraft.clientTimestamp && incomingTimestamp < existingDraft.clientTimestamp) {
-      res.status(200).json({
-        success: true,
-        ignored: true,
-        message: 'Newer progress already recorded; ignoring delayed out-of-order packet',
+    let updated: any;
+    try {
+      updated = await TestSubmission.findOneAndUpdate(
+        {
+          submissionId: progressKey,
+          $or: [
+            { clientTimestamp: { $exists: false } },
+            { clientTimestamp: { $lte: incomingTimestamp } }
+          ]
+        },
+        {
+          $setOnInsert: {
+            startedAt: nowDate,
+            expiresAt: defaultExpiresAt
+          },
+          $set: {
+            testId: test.id,
+            studentId: String(studentId),
+            studentEmail: req.user?.email || req.body.studentEmail || '',
+            studentName: req.user?.name || req.body.studentName || 'Student',
+            timeSpentSeconds: Math.max(0, Number(timeSpentSeconds) || 0),
+            responses: responses || {},
+            clientTimestamp: incomingTimestamp,
+            lastSavedAt: nowDate,
+            status: 'IN_PROGRESS',
+            solutionSchedule: {
+              enabled: false,
+              releaseDelayHours: 24,
+              solutionUnlockAt: new Date(nowDate.getTime() + 24 * 3600 * 1000),
+              releaseStatus: 'DISABLED'
+            }
+          },
+          $inc: { attemptVersion: 1 }
+        },
+        { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+      ).lean();
+    } catch (upsertErr: any) {
+      // E11000 happens when a document with submissionId=progressKey already exists with a NEWER clientTimestamp
+      if (upsertErr?.code === 11000) {
+        const existingDraft = await TestSubmission.findOne({ submissionId: progressKey })
+          .select('submissionId testId attemptVersion lastSavedAt startedAt expiresAt')
+          .lean();
+        res.status(200).json({
+          success: true,
+          ignored: true,
+          message: 'Newer progress already recorded; ignoring delayed out-of-order packet',
+          data: existingDraft
+            ? {
+                submissionId: existingDraft.submissionId,
+                testId: existingDraft.testId,
+                attemptVersion: existingDraft.attemptVersion,
+                lastSavedAt: existingDraft.lastSavedAt,
+                startedAt: existingDraft.startedAt,
+                expiresAt: existingDraft.expiresAt,
+                serverNow: nowDate.toISOString()
+              }
+            : undefined
+        });
+        return;
+      }
+      throw upsertErr;
+    }
+
+    // 3. Post-upsert race guard: prevent draft resurrection if a concurrent submit finalized milliseconds earlier
+    const postSubmitCheck = await TestSubmission.findOne(finalizedQuery)
+      .select('submissionId submittedAt')
+      .lean();
+    if (postSubmitCheck) {
+      await TestSubmission.deleteOne({ submissionId: progressKey }).catch(() => {});
+      res.status(409).json({
+        success: false,
+        message: 'Exam has already been finalized and submitted. Autosave rejected.',
         data: {
-          submissionId: existingDraft.submissionId,
-          testId: existingDraft.testId,
-          attemptVersion: existingDraft.attemptVersion,
-          lastSavedAt: existingDraft.lastSavedAt
+          submissionId: postSubmitCheck.submissionId,
+          submittedAt: postSubmitCheck.submittedAt
         }
       });
       return;
     }
-
-    // 3. Atomically update draft with optimistic version bump
-    const updated = await TestSubmission.findOneAndUpdate(
-      { submissionId: progressKey },
-      {
-        $set: {
-          testId: test.id,
-          studentId: String(studentId),
-          studentEmail: req.user?.email || req.body.studentEmail || '',
-          studentName: req.user?.name || req.body.studentName || 'Student',
-          timeSpentSeconds: Number(timeSpentSeconds) || 0,
-          responses: responses || {},
-          clientTimestamp: incomingTimestamp,
-          lastSavedAt: new Date(),
-          status: 'IN_PROGRESS',
-          solutionSchedule: {
-            enabled: false,
-            releaseDelayHours: 24,
-            solutionUnlockAt: new Date(Date.now() + 24 * 3600 * 1000),
-            releaseStatus: 'DISABLED'
-          }
-        },
-        $inc: { attemptVersion: 1 }
-      },
-      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
-    );
 
     res.status(200).json({
       success: true,
@@ -2625,6 +2731,9 @@ export const autosaveTestProgress = async (req: AuthRequest, res: Response): Pro
         timeSpentSeconds: updated.timeSpentSeconds,
         attemptVersion: updated.attemptVersion,
         lastSavedAt: updated.lastSavedAt,
+        startedAt: updated.startedAt,
+        expiresAt: updated.expiresAt,
+        serverNow: nowDate.toISOString(),
         updatedAt: updated.updatedAt
       }
     });
@@ -2892,21 +3001,54 @@ export const getTestSeriesSolutionAdminOverview = async (req: AuthRequest, res: 
     const testId = test.id;
     const now = new Date();
 
-    const submissions = await TestSubmission.find({ testId });
-    const totalSubmissions = submissions.length;
-    let scheduledReleases = 0;
-    let unlockedSubmissions = 0;
-    let disabledReleases = 0;
-
-    submissions.forEach((sub) => {
-      if (!sub.solutionSchedule?.enabled) {
-        disabledReleases++;
-      } else if (new Date(sub.solutionSchedule.solutionUnlockAt).getTime() > now.getTime()) {
-        scheduledReleases++;
-      } else {
-        unlockedSubmissions++;
+    // Single MongoDB aggregation instead of loading all TestSubmission documents into Node RAM
+    const [aggStats] = await TestSubmission.aggregate([
+      { $match: { testId, status: 'SUBMITTED' } },
+      {
+        $group: {
+          _id: null,
+          totalSubmissions: { $sum: 1 },
+          disabledReleases: {
+            $sum: {
+              $cond: [{ $ne: ['$solutionSchedule.enabled', true] }, 1, 0]
+            }
+          },
+          scheduledReleases: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ['$solutionSchedule.enabled', true] },
+                    { $gt: ['$solutionSchedule.solutionUnlockAt', now] }
+                  ]
+                },
+                1,
+                0
+              ]
+            }
+          },
+          unlockedSubmissions: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ['$solutionSchedule.enabled', true] },
+                    { $lte: ['$solutionSchedule.solutionUnlockAt', now] }
+                  ]
+                },
+                1,
+                0
+              ]
+            }
+          }
+        }
       }
-    });
+    ]).option({ maxTimeMS: 4000 });
+
+    const totalSubmissions = aggStats?.totalSubmissions || 0;
+    const scheduledReleases = aggStats?.scheduledReleases || 0;
+    const unlockedSubmissions = aggStats?.unlockedSubmissions || 0;
+    const disabledReleases = aggStats?.disabledReleases || 0;
 
     res.status(200).json({
       success: true,
@@ -2971,17 +3113,27 @@ export const updateTestSeriesSolutionConfig = async (req: AuthRequest, res: Resp
       }
     }
 
-    // Validate Video URL format (supports Google Drive and YouTube)
-    const isDrive = trimmedVideo.includes('drive.google.com');
-    const isYouTube = trimmedVideo.includes('youtube.com') || trimmedVideo.includes('youtu.be');
-    const isValidHttp = trimmedVideo.startsWith('http://') || trimmedVideo.startsWith('https://');
+    // Validate Video URL format strictly by parsed hostname (supports Google Drive and YouTube)
+    if (trimmedVideo) {
+      let isValidVideoHost = false;
+      try {
+        const parsedVideo = new URL(trimmedVideo);
+        const host = parsedVideo.hostname.toLowerCase();
+        const isHttp = parsedVideo.protocol === 'http:' || parsedVideo.protocol === 'https:';
+        const isDrive = host === 'drive.google.com';
+        const isYouTube = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
+        isValidVideoHost = isHttp && (isDrive || isYouTube);
+      } catch {
+        isValidVideoHost = false;
+      }
 
-    if (trimmedVideo && (!isValidHttp || (!isDrive && !isYouTube))) {
-      res.status(400).json({
-        success: false,
-        message: 'Video Solution URL must be a valid Google Drive (drive.google.com) or YouTube (youtube.com / youtu.be) link.'
-      });
-      return;
+      if (!isValidVideoHost) {
+        res.status(400).json({
+          success: false,
+          message: 'Video Solution URL must be a valid Google Drive (drive.google.com) or YouTube (youtube.com / youtu.be) link.'
+        });
+        return;
+      }
     }
 
     // Validate PDF URL format
@@ -3083,25 +3235,18 @@ export const unlockTestSeries = async (req: AuthRequest, res: Response): Promise
       return;
     }
 
-    if (!Array.isArray(test.unlockedStudents)) {
-      test.unlockedStudents = [];
-    }
-    if (!test.unlockedStudents.includes(studentIdentifier)) {
-      test.unlockedStudents.push(studentIdentifier);
-      await test.save();
-    }
-
-    // Also add to student's enrolledCourses if not already there
-    const userToUpdate = await User.findById(studentIdentifier);
-    if (userToUpdate) {
-      const currentEnrolled = userToUpdate.enrolledCourses || [];
-      const testKey = test.id || String(test._id);
-      if (!currentEnrolled.map((c: any) => String(c)).includes(testKey)) {
-        currentEnrolled.push(testKey as any);
-        userToUpdate.enrolledCourses = currentEnrolled;
-        await userToUpdate.save();
-      }
-    }
+    // Atomic $addToSet updates prevent lost updates under concurrent unlock calls
+    const testKey = test.id || String(test._id);
+    await Promise.all([
+      TestSeries.updateOne(
+        { _id: test._id },
+        { $addToSet: { unlockedStudents: studentIdentifier } }
+      ),
+      User.updateOne(
+        { _id: studentIdentifier },
+        { $addToSet: { enrolledCourses: testKey } }
+      )
+    ]);
 
     res.status(200).json({
       success: true,

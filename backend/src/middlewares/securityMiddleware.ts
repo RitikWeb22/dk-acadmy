@@ -50,6 +50,35 @@ export const sensitiveActionLimiter = rateLimit({
 });
 
 /**
+ * Payment Order & Verification Limiter
+ * Prevents unauthenticated Razorpay order spam and checkout abuse.
+ */
+export const paymentActionLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40, // 40 payment attempts per 15 minutes per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many payment requests from this IP. Please wait a few minutes and try again.'
+  }
+});
+
+/**
+ * AI / Expensive Compute Limiter (Gemini Auto-Fix, OCR, Live Token)
+ */
+export const aiActionLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 60, // 60 AI requests per 5 minutes per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'AI processing rate limit exceeded. Please wait briefly before retrying.'
+  }
+});
+
+/**
  * NoSQL & Parameter Pollution Sanitizer
  * Recursively removes MongoDB operator keys (e.g. $gt, $ne, $regex) and dotted keys
  * to stop NoSQL injection attacks dead in their tracks.

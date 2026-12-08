@@ -8,6 +8,7 @@ const fetchGooglePublicCerts = async () => {
     }
     const res = await fetch(GOOGLE_CERTS_URL, {
         method: 'GET',
+        signal: AbortSignal.timeout(8000),
         headers: { Accept: 'application/json' }
     });
     if (!res.ok) {

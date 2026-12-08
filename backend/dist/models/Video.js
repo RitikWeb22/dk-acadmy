@@ -33,4 +33,6 @@ const videoSchema = new Schema({
 }, {
     timestamps: true
 });
+videoSchema.index({ courseId: 1, lectureId: 1 });
+videoSchema.index({ courseId: 1, status: 1 });
 export const Video = mongoose.model('Video', videoSchema);

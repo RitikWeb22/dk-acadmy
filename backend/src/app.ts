@@ -22,20 +22,19 @@ export const app = express();
 // 1. Assign correlation IDs and log structured requests with Pino
 app.use(requestLogger);
 
-// Fast-path favicon handler: serves immediately with immutable cache or 204 to prevent 408/404 timeouts
+// Fast-path favicon handler: resolved once at boot to avoid sync fs.existsSync per request
+const resolvedFaviconPath = [
+  path.join(__dirname, '../public/favicon.ico'),
+  path.join(process.cwd(), 'backend', 'public', 'favicon.ico'),
+  path.join(process.cwd(), 'public', 'favicon.ico'),
+  path.join(__dirname, '../../frontend/dist/favicon.ico')
+].find((candidate) => fs.existsSync(candidate));
+
 app.get('/favicon.ico', (_req, res) => {
-  const faviconCandidates = [
-    path.join(process.cwd(), 'backend', 'public', 'favicon.ico'),
-    path.join(process.cwd(), 'public', 'favicon.ico'),
-    path.join(__dirname, '../public/favicon.ico'),
-    path.join(__dirname, '../../frontend/dist/favicon.ico')
-  ];
-  for (const candidate of faviconCandidates) {
-    if (fs.existsSync(candidate)) {
-      res.setHeader('Content-Type', 'image/x-icon');
-      res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
-      return res.sendFile(candidate);
-    }
+  if (resolvedFaviconPath) {
+    res.setHeader('Content-Type', 'image/x-icon');
+    res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+    return res.sendFile(resolvedFaviconPath);
   }
   return res.status(204).end();
 });
@@ -261,7 +260,8 @@ app.use(
 // Razorpay Webhook endpoint mounted with raw body parser BEFORE global express.json()
 app.post(
   ['/api/v1/payment/webhook', '/api/payment/webhook'],
-  express.raw({ type: 'application/json' }),
+  globalApiLimiter,
+  express.raw({ type: 'application/json', limit: '1mb' }),
   handleRazorpayWebhook
 );
 
@@ -315,11 +315,11 @@ app.use(
 app.use('/api/v1', globalApiLimiter, apiRoutes);
 app.use('/api', globalApiLimiter, apiRoutes);
 
-// Candidate directories for static React frontend build
+// Candidate directories for static React frontend build (prefer unified build output in backend/public)
 const candidateFrontendDirs = [
-  path.join(process.cwd(), 'public'),
-  path.join(process.cwd(), 'backend', 'public'),
   path.join(__dirname, '../public'),
+  path.join(process.cwd(), 'backend', 'public'),
+  path.join(process.cwd(), 'public'),
   path.join(__dirname, '../../frontend/dist'),
   path.join(process.cwd(), 'frontend', 'dist')
 ];

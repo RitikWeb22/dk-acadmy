@@ -244,13 +244,16 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       }
     }
 
-    // Simple per-socket message rate limiting (max 30 events per 10 seconds)
+    // Zero-timer per-socket sliding window rate limiter (max 30 events per 10 seconds)
     let eventCount = 0;
-    const rateLimitTimer = setInterval(() => {
-      eventCount = 0;
-    }, 10000);
+    let windowStart = Date.now();
 
     const isRateLimited = (): boolean => {
+      const now = Date.now();
+      if (now - windowStart >= 10000) {
+        windowStart = now;
+        eventCount = 0;
+      }
       eventCount++;
       return eventCount > 30;
     };
@@ -329,10 +332,28 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           | string
           | { roomId?: string; role?: 'teacher' | 'student' | string; userId?: string; name?: string }
       ) => {
+        if (isRateLimited()) {
+          socket.emit('error', { message: 'Rate limit exceeded' });
+          return;
+        }
         const rawRoomId = typeof payload === 'string' ? payload : payload?.roomId;
         const roomId = String(rawRoomId || '').trim();
         if (!roomId || roomId.length > 80 || !/^[a-zA-Z0-9_\-:]+$/.test(roomId)) {
           return;
+        }
+
+        // Guard against unbounded liveRoomsState memory growth via synthetic room floods
+        if (!liveRoomsState.has(roomId) && liveRoomsState.size >= 500) {
+          for (const [k, v] of liveRoomsState.entries()) {
+            if (v.participants.size === 0) {
+              liveRoomsState.delete(k);
+            }
+            if (liveRoomsState.size < 500) break;
+          }
+          if (liveRoomsState.size >= 500) {
+            socket.emit('error', { message: 'Live room capacity reached' });
+            return;
+          }
         }
 
         const roomKey = `live_room:${roomId}`;
@@ -346,9 +367,10 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
         const sessionRole: 'teacher' | 'student' =
           isStaffToken && requestedRole === 'teacher' ? 'teacher' : 'student';
 
+        // Always prioritize cryptographically verified JWT userId over client-supplied payload.userId
         const participantKey =
-          (typeof payload === 'object' && payload?.userId ? String(payload.userId).trim() : '') ||
           (authUser?.id ? String(authUser.id) : '') ||
+          (typeof payload === 'object' && payload?.userId ? String(payload.userId).trim() : '') ||
           socket.id;
 
         const participantName =
@@ -428,6 +450,11 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           viewerCount: rosterPayload.viewerCount
         });
         io?.to(roomKey).emit('live_room:participants', rosterPayload);
+
+        // Evict empty rooms from RAM to prevent unbounded memory leak across ended classes
+        if (st.participants.size === 0 && !st.activePoll) {
+          liveRoomsState.delete(roomId);
+        }
       } else {
         const count = Math.max(0, (io?.sockets.adapter.rooms.get(roomKey)?.size || 1) - 1);
         io?.to(roomKey).emit('live_room:viewers', { roomId, count, viewerCount: count });
@@ -728,7 +755,7 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
     });
 
     socket.on('disconnect', () => {
-      clearInterval(rateLimitTimer);
+      // No per-socket timer to clean up; sliding window is stateless
     });
   });
 
