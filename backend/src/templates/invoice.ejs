@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>DK Academy JEE - Tax Invoice #<%= orderId %></title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      color: #0f172a;
+      background: #ffffff;
+      -webkit-font-smoothing: antialiased;
+    }
+    .invoice-sheet {
+      width: 100%;
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 36px 40px;
+      background: #ffffff;
+    }
+    .top-accent {
+      height: 5px;
+      width: 100%;
+      background: linear-gradient(90deg, #1e3a8a 0%, #2563eb 65%, #3b82f6 100%);
+      border-radius: 3px;
+      margin-bottom: 24px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 24px;
+      padding-bottom: 22px;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .brand-col {
+      flex: 1;
+    }
+    .brand-eyebrow {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: #2563eb;
+      margin-bottom: 4px;
+    }
+    .brand-name {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      color: #0f172a;
+    }
+    .brand-tagline {
+      margin: 3px 0 10px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #475569;
+    }
+    .brand-address {
+      margin: 0;
+      font-size: 11px;
+      line-height: 1.55;
+      color: #64748b;
+    }
+    .invoice-meta-col {
+      text-align: right;
+      min-width: 220px;
+    }
+    .doc-label {
+      margin: 0 0 8px;
+      font-size: 18px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #1e3a8a;
+    }
+    .status-badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      margin-bottom: 10px;
+    }
+    .status-paid {
+      background: #eff6ff;
+      color: #1d4ed8;
+      border: 1px solid #bfdbfe;
+    }
+    .status-free {
+      background: #ecfdf5;
+      color: #047857;
+      border: 1px solid #a7f3d0;
+    }
+    .meta-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+    }
+    .meta-table td {
+      padding: 2px 0;
+    }
+    .meta-key {
+      color: #64748b;
+      text-align: right;
+      padding-right: 10px !important;
+    }
+    .meta-val {
+      color: #0f172a;
+      font-weight: 600;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .parties-grid {
+      display: table;
+      width: 100%;
+      table-layout: fixed;
+      margin: 22px 0;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #f8fafc;
+    }
+    .party-cell {
+      display: table-cell;
+      width: 50%;
+      padding: 16px 18px;
+      vertical-align: top;
+    }
+    .party-cell + .party-cell {
+      border-left: 1px solid #e2e8f0;
+    }
+    .party-heading {
+      margin: 0 0 8px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #64748b;
+    }
+    .party-name {
+      margin: 0 0 4px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #0f172a;
+    }
+    .party-line {
+      margin: 2px 0;
+      font-size: 11.5px;
+      color: #475569;
+      line-height: 1.45;
+    }
+    .items-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 18px 0 0;
+      border: 1px solid #e2e8f0;
+    }
+    .items-table thead th {
+      background: #1e3a8a;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    .items-table thead th.num {
+      text-align: right;
+    }
+    .items-table tbody td {
+      padding: 14px 12px;
+      font-size: 12.5px;
+      color: #0f172a;
+      border-bottom: 1px solid #e2e8f0;
+      vertical-align: top;
+    }
+    .items-table tbody td.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      font-weight: 600;
+    }
+    .course-sub {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #64748b;
+    }
+    .totals-wrap {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 14px;
+    }
+    .totals-box {
+      width: 300px;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .totals-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 8px 14px;
+      font-size: 12px;
+      color: #475569;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .totals-row span:last-child {
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: #0f172a;
+    }
+    .totals-grand {
+      display: flex;
+      justify-content: space-between;
+      padding: 11px 14px;
+      background: #eff6ff;
+      font-size: 13.5px;
+      font-weight: 800;
+      color: #1e3a8a;
+    }
+    .totals-grand span:last-child {
+      font-variant-numeric: tabular-nums;
+    }
+    .bottom-grid {
+      display: table;
+      width: 100%;
+      margin-top: 28px;
+      padding-top: 18px;
+      border-top: 1px solid #e2e8f0;
+    }
+    .notes-col {
+      display: table-cell;
+      width: 65%;
+      vertical-align: top;
+      padding-right: 20px;
+    }
+    .sign-col {
+      display: table-cell;
+      width: 35%;
+      vertical-align: bottom;
+      text-align: right;
+    }
+    .notes-title {
+      margin: 0 0 6px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #475569;
+    }
+    .notes-list {
+      margin: 0;
+      padding-left: 16px;
+      font-size: 10.5px;
+      line-height: 1.55;
+      color: #64748b;
+    }
+    .sign-line {
+      display: inline-block;
+      width: 170px;
+      border-top: 1px solid #94a3b8;
+      padding-top: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      color: #0f172a;
+    }
+    .sign-sub {
+      display: block;
+      font-size: 10px;
+      font-weight: 500;
+      color: #64748b;
+    }
+    .footer-strip {
+      margin-top: 26px;
+      padding-top: 12px;
+      border-top: 1px dashed #cbd5e1;
+      text-align: center;
+      font-size: 10px;
+      color: #94a3b8;
+    }
+  </style>
+</head>
+<body>
+  <div class="invoice-sheet">
+    <div class="top-accent"></div>
+
+    <header class="header">
+      <div class="brand-col">
+        <span class="brand-eyebrow">Official Admission &amp; Fee Receipt</span>
+        <h1 class="brand-name">DK ACADEMY JEE</h1>
+        <p class="brand-tagline">IIT-JEE Mathematics &amp; Foundation Coaching by DK Sir (Ex-IITian)</p>
+        <p class="brand-address">
+          Manish Chamber, Office 55 &amp; 56, Plot No. 7, LSC, Sector 12, Dwarka, New Delhi - 110078<br />
+          <strong>GSTIN:</strong> <%= gstin %> &nbsp;|&nbsp; <strong>SAC Code:</strong> <%= sac %> (Educational Coaching Services)<br />
+          <strong>Support:</strong> +91 93259 87875 &nbsp;|&nbsp; info@dkacademyjee.com &nbsp;|&nbsp; dkacademyjee.com
+        </p>
+      </div>
+
+      <div class="invoice-meta-col">
+        <h2 class="doc-label">Tax Invoice</h2>
+        <span class="status-badge <%= isFree ? 'status-free' : 'status-paid' %>">
+          <%= isFree ? '100% Merit Scholarship' : 'Paid in Full' %>
+        </span>
+        <table class="meta-table">
+          <tr>
+            <td class="meta-key">Invoice No:</td>
+            <td class="meta-val">#<%= orderId %></td>
+          </tr>
+          <tr>
+            <td class="meta-key">Issue Date:</td>
+            <td class="meta-val"><%= orderDate %></td>
+          </tr>
+          <tr>
+            <td class="meta-key">Payment Mode:</td>
+            <td class="meta-val"><%= paymentGateway %></td>
+          </tr>
+        </table>
+      </div>
+    </header>
+
+    <section class="parties-grid">
+      <div class="party-cell">
+        <h3 class="party-heading">Billed To (Student)</h3>
+        <p class="party-name"><%= studentName %></p>
+        <p class="party-line">
+          <strong>Student ID:</strong> <%= studentId %><br />
+          <strong>Phone:</strong> <%= studentPhone %><br />
+          <strong>Email:</strong> <%= studentEmail %>
+        </p>
+      </div>
+      <div class="party-cell">
+        <h3 class="party-heading">Academic Enrollment Details</h3>
+        <p class="party-name"><%= targetExam %></p>
+        <p class="party-line">
+          <strong>Batch Status:</strong> <%= enrollmentStatus %><br />
+          <strong>Delivery Mode:</strong> <%= campusTag %><br />
+          <strong>Access Validity:</strong> <%= validityTag %>
+        </p>
+      </div>
+    </section>
+
+    <table class="items-table">
+      <thead>
+        <tr>
+          <th style="width: 44%;">Program / Course Description</th>
+          <th style="width: 14%;">SAC</th>
+          <th class="num" style="width: 14%;">Base Fee</th>
+          <th class="num" style="width: 14%;">GST (18%)</th>
+          <th class="num" style="width: 14%;">Total</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>
+            <strong><%= courseTitle %></strong>
+            <div class="course-sub">
+              Includes Digital LMS Access, Practice DPPs, Solutions &amp; CBT Assessments
+            </div>
+          </td>
+          <td><%= sac %></td>
+          <td class="num"><%= isFree ? '₹0.00' : baseTuition %></td>
+          <td class="num"><%= isFree ? '₹0.00' : gstAmount %></td>
+          <td class="num"><%= isFree ? '₹0.00' : price %></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="totals-wrap">
+      <div class="totals-box">
+        <div class="totals-row">
+          <span>Taxable Tuition Value</span>
+          <span><%= isFree ? '₹0.00' : baseTuition %></span>
+        </div>
+        <div class="totals-row">
+          <span>CGST (9%) + SGST (9%)</span>
+          <span><%= isFree ? '₹0.00' : gstAmount %></span>
+        </div>
+        <div class="totals-grand">
+          <span>Total Amount Paid</span>
+          <span><%= totalAmount %></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="bottom-grid">
+      <div class="notes-col">
+        <h4 class="notes-title">Terms &amp; Verification</h4>
+        <ul class="notes-list">
+          <li>This is a digitally verified GST tax invoice issued by DK Academy JEE.</li>
+          <li>Course access and LMS credentials are bound to the registered student account above.</li>
+          <li>For billing or installment queries, contact Accounts Desk at +91 97171 59062.</li>
+        </ul>
+      </div>
+      <div class="sign-col">
+        <span class="sign-line">
+          Authorized Signatory
+          <span class="sign-sub">DK Academy JEE · New Delhi</span>
+        </span>
+      </div>
+    </div>
+
+    <div class="footer-strip">
+      DK Academy JEE · Dwarka Sector 12, New Delhi - 110078 · Computer-generated document — no physical signature required.
+    </div>
+  </div>
+</body>
+</html>

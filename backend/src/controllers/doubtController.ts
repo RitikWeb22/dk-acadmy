@@ -11,7 +11,7 @@ import { escapeRegex, getPagination } from '../utils/sanitize.js';
  */
 export const getDoubts = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { status, subject, courseId, search, page = 1, limit = 50 } = req.query;
+    const { status, subject, courseId, search, mine, page = 1, limit = 50 } = req.query;
     const filter: Record<string, any> = {};
 
     if (typeof status === 'string' && status && status !== 'ALL') {
@@ -43,7 +43,9 @@ export const getDoubts = async (req: AuthRequest, res: Response): Promise<void> 
       return;
     }
 
-    if (!isStaff) {
+    if (String(mine || '').toLowerCase() === 'true') {
+      filter.studentId = req.user._id;
+    } else if (!isStaff) {
       const enrolledIds = (req.user.enrolledCourses || []).map((c: any) =>
         typeof c === 'string' ? c : c?.courseId || c?.id || String(c)
       ).filter(Boolean);

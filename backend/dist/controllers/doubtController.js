@@ -8,7 +8,7 @@ import { escapeRegex, getPagination } from '../utils/sanitize.js';
  */
 export const getDoubts = async (req, res) => {
     try {
-        const { status, subject, courseId, search, page = 1, limit = 50 } = req.query;
+        const { status, subject, courseId, search, mine, page = 1, limit = 50 } = req.query;
         const filter = {};
         if (typeof status === 'string' && status && status !== 'ALL') {
             filter.status = status.trim();
@@ -36,7 +36,10 @@ export const getDoubts = async (req, res) => {
             res.status(401).json({ success: false, message: 'Authentication required to view doubts.' });
             return;
         }
-        if (!isStaff) {
+        if (String(mine || '').toLowerCase() === 'true') {
+            filter.studentId = req.user._id;
+        }
+        else if (!isStaff) {
             const enrolledIds = (req.user.enrolledCourses || []).map((c) => typeof c === 'string' ? c : c?.courseId || c?.id || String(c)).filter(Boolean);
             // Object-level authorization: students can only read their own doubts or doubts in courses they are enrolled in (or free courses)
             const freeCourses = await Course.find({ $or: [{ price: 0 }, { isFree: true }] })

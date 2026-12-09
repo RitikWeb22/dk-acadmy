@@ -3260,3 +3260,130 @@ export const unlockTestSeries = async (req: AuthRequest, res: Response): Promise
   }
 };
 
+/**
+ * GET /api/v1/test-series/my-submissions
+ * Returns the authenticated student's real attended/submitted tests joined against live (non-deleted) TestSeries.
+ */
+export const getMyTestSubmissions = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({ success: false, message: 'Authentication required' });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+
+    const studentIdentifiers = Array.from(
+      new Set(
+        [
+          req.user._id ? String(req.user._id) : '',
+          (req.user as any).id ? String((req.user as any).id) : '',
+          (req.user as any).studentId ? String((req.user as any).studentId) : ''
+        ].filter(Boolean)
+      )
+    );
+
+    const orClauses: Record<string, any>[] = [];
+    if (studentIdentifiers.length > 0) {
+      orClauses.push({ studentId: { $in: studentIdentifiers } });
+    }
+    if (req.user.email) {
+      orClauses.push({ studentEmail: String(req.user.email).trim() });
+    }
+
+    if (orClauses.length === 0) {
+      res.status(200).json({ success: true, data: [] });
+      return;
+    }
+
+    const [submissions, deletedConfig] = await Promise.all([
+      TestSubmission.find({ $or: orClauses })
+        .sort({ submittedAt: -1, updatedAt: -1 })
+        .lean(),
+      CMSConfig.findOne({ key: 'deleted_test_series_ids' }).lean().catch(() => null)
+    ]);
+
+    const deletedSet = new Set(
+      (Array.isArray(deletedConfig?.data) ? deletedConfig.data : []).map((d: any) => String(d).toLowerCase())
+    );
+
+    const testIds = Array.from(new Set(submissions.map((s: any) => String(s.testId || '')).filter(Boolean)));
+    const objectIds = testIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
+
+    const liveTests = testIds.length > 0
+      ? await TestSeries.find({
+          $and: [
+            {
+              $or: [
+                { id: { $in: testIds } },
+                { slug: { $in: testIds } },
+                ...(objectIds.length > 0 ? [{ _id: { $in: objectIds } }] : [])
+              ]
+            },
+            { status: { $nin: ['Draft', 'Archived'] } }
+          ]
+        })
+          .select('_id id slug title examType format totalQuestions totalMarks status')
+          .lean()
+      : [];
+
+    const liveMap = new Map<string, any>();
+    liveTests.forEach((t: any) => {
+      const idLow = t.id ? String(t.id).toLowerCase() : '';
+      const slugLow = t.slug ? String(t.slug).toLowerCase() : '';
+      const objLow = t._id ? String(t._id).toLowerCase() : '';
+      if (deletedSet.has(idLow) || deletedSet.has(slugLow) || deletedSet.has(objLow)) return;
+      if (idLow) liveMap.set(idLow, t);
+      if (slugLow) liveMap.set(slugLow, t);
+      if (objLow) liveMap.set(objLow, t);
+    });
+
+    // Deduplicate per live test (keep latest submission / progress)
+    const seenCanonical = new Set<string>();
+    const results: any[] = [];
+
+    for (const sub of submissions) {
+      const rawKey = String((sub as any).testId || '').toLowerCase();
+      const liveTest = liveMap.get(rawKey);
+      if (!liveTest) continue; // Exclude deleted or archived tests
+
+      const canonicalId = String(liveTest.slug || liveTest.id || liveTest._id);
+      if (seenCanonical.has(canonicalId.toLowerCase())) continue;
+      seenCanonical.add(canonicalId.toLowerCase());
+
+      const responsesObj = (sub as any).responses && typeof (sub as any).responses === 'object'
+        ? (sub as any).responses
+        : {};
+      const attemptedCount =
+        typeof (sub as any).correctCount === 'number' && typeof (sub as any).incorrectCount === 'number' && (sub as any).status === 'SUBMITTED'
+          ? Number((sub as any).correctCount) + Number((sub as any).incorrectCount)
+          : Object.keys(responsesObj).length;
+
+      results.push({
+        submissionId: (sub as any).submissionId,
+        testId: String(liveTest.id || liveTest.slug || liveTest._id),
+        slug: liveTest.slug || liveTest.id,
+        title: liveTest.title,
+        examType: liveTest.examType || 'JEE Main',
+        format: liveTest.format || 'Mock Test',
+        totalScore: Number((sub as any).score || 0),
+        maxScore: Number((sub as any).totalMarks || liveTest.totalMarks || 0),
+        correctCount: Number((sub as any).correctCount || 0),
+        incorrectCount: Number((sub as any).incorrectCount || 0),
+        unattemptedCount: Number((sub as any).unattemptedCount || 0),
+        attemptedCount,
+        totalQuestions: Number(liveTest.totalQuestions || 0),
+        accuracy: Number((sub as any).accuracy || 0),
+        timeSpentSeconds: Number((sub as any).timeSpentSeconds || 0),
+        responses: responsesObj,
+        status: (sub as any).status || 'SUBMITTED',
+        submittedAt: (sub as any).submittedAt || (sub as any).lastSavedAt || (sub as any).updatedAt
+      });
+    }
+
+    res.status(200).json({ success: true, data: results });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message || 'Failed to fetch submissions' });
+  }
+};
+

@@ -5,6 +5,7 @@ import {
   verifyPayment,
   getOrdersList,
   getMyOrders,
+  renderOrderInvoiceHtml,
   createAdminInvoice,
   updateOrderStatus,
   deleteOrder,
@@ -68,8 +69,17 @@ const adminInvoiceSchema = z
 router.post('/create-order', paymentActionLimiter, optionalProtect, validate({ body: createOrderSchema }), createOrder);
 router.post('/verify', paymentActionLimiter, optionalProtect, validate({ body: verifyPaymentSchema }), verifyPayment);
 
+const invoiceRenderSchema = z
+  .object({
+    orderId: z.string().trim().optional(),
+    courseId: z.string().trim().optional(),
+    courseTitle: z.string().trim().optional()
+  })
+  .strict();
+
 // Student personal orders and fee receipts
 router.get('/my-orders', protect, getMyOrders);
+router.post('/invoice-render', protect, validate({ body: invoiceRenderSchema }), renderOrderInvoiceHtml);
 
 // Admin orders list, manual invoice creation, and management (strictly RBAC protected)
 router.get('/orders', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), getOrdersList);

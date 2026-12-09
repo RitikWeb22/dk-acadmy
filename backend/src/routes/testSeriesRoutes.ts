@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import {
   getAllTestSeries,
+  getMyTestSubmissions,
   getTestSeriesByIdOrSlug,
   createTestSeries,
   updateTestSeries,
@@ -62,6 +63,9 @@ const createTestSeriesSchema = z
     tests: z.array(z.any()).optional()
   })
   .passthrough();
+
+// Student attended test series (real DB submissions joined with live non-deleted tests)
+router.get('/my-submissions', protect, getMyTestSubmissions);
 
 // Public routes for catalog & CBT simulator
 router.get('/', optionalProtect, getAllTestSeries);

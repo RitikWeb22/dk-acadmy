@@ -1,4 +1,8 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import ejs from 'ejs';
 import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { razorpayInstance } from '../config/razorpay.js';
@@ -867,6 +871,137 @@ export const getMyOrders = async (req, res) => {
     }
     catch (error) {
         res.status(500).json({ success: false, message: error.message });
+    }
+};
+const __invoiceDirname = path.dirname(fileURLToPath(import.meta.url));
+/**
+ * Render an authoritative, EJS-templated GST Tax Invoice HTML for PDF download.
+ * Enforces object-level ownership on req.user's Orders or enrolledCourses.
+ */
+export const renderOrderInvoiceHtml = async (req, res) => {
+    try {
+        if (!req.user) {
+            res.status(401).json({ success: false, message: 'Authentication required' });
+            return;
+        }
+        const reqOrderId = String(req.body?.orderId || '').trim();
+        const reqCourseId = String(req.body?.courseId || '').trim();
+        const reqCourseTitle = String(req.body?.courseTitle || '').trim();
+        if (!reqOrderId && !reqCourseId) {
+            res.status(400).json({ success: false, message: 'orderId or courseId is required' });
+            return;
+        }
+        const userId = req.user._id;
+        const email = req.user.email;
+        const ownerOr = [];
+        if (userId)
+            ownerOr.push({ userId });
+        if (email)
+            ownerOr.push({ studentEmail: email });
+        let matchedOrder = null;
+        if (reqOrderId && !reqOrderId.startsWith('ENR-') && ownerOr.length > 0) {
+            matchedOrder = await Order.findOne({
+                $and: [
+                    { $or: ownerOr },
+                    { $or: [{ orderId: reqOrderId }, { paymentId: reqOrderId }] },
+                    { status: 'SUCCESS' }
+                ]
+            }).lean();
+        }
+        let isAuthorized = Boolean(matchedOrder);
+        let resolvedCourseTitle = matchedOrder?.courseTitle || reqCourseTitle || 'DK Sir JEE Mathematics Batch';
+        let resolvedCourseId = String(matchedOrder?.courseId || reqCourseId || 'jee-course');
+        if (!isAuthorized) {
+            const enrolled = Array.isArray(req.user.enrolledCourses)
+                ? req.user.enrolledCourses
+                : [];
+            const enrolledSet = new Set(enrolled
+                .map((c) => (typeof c === 'string' ? c : c?.courseId || c?.id || c?._id || String(c)))
+                .filter(Boolean)
+                .map((s) => s.toLowerCase()));
+            let courseDoc = null;
+            if (reqCourseId) {
+                const isObjId = mongoose.Types.ObjectId.isValid(reqCourseId);
+                courseDoc = await Course.findOne(isObjId
+                    ? { $or: [{ id: reqCourseId }, { slug: reqCourseId }, { _id: reqCourseId }] }
+                    : { $or: [{ id: reqCourseId }, { slug: reqCourseId }] })
+                    .select('_id id slug title isFree price')
+                    .lean()
+                    .catch(() => null);
+            }
+            if (enrolledSet.has(reqCourseId.toLowerCase()) ||
+                (courseDoc &&
+                    (enrolledSet.has(String(courseDoc.id || '').toLowerCase()) ||
+                        enrolledSet.has(String(courseDoc.slug || '').toLowerCase()) ||
+                        enrolledSet.has(String(courseDoc._id || '').toLowerCase()))) ||
+                enrolledSet.has('all-access')) {
+                isAuthorized = true;
+                if (courseDoc?.title)
+                    resolvedCourseTitle = courseDoc.title;
+                if (courseDoc?.slug || courseDoc?.id)
+                    resolvedCourseId = String(courseDoc.slug || courseDoc.id);
+            }
+        }
+        if (!isAuthorized) {
+            res.status(403).json({ success: false, message: 'Forbidden: Invoice does not belong to this account' });
+            return;
+        }
+        const gross = matchedOrder ? Number(matchedOrder.amount || 0) : 0;
+        const base = Math.round(gross / 1.18);
+        const gst = gross - base;
+        const isFree = gross === 0;
+        const dateObj = new Date(matchedOrder?.createdAt || Date.now());
+        const formattedDate = dateObj.toLocaleDateString('en-IN', {
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric'
+        });
+        const invoiceData = {
+            orderId: matchedOrder?.orderId || matchedOrder?.paymentId || reqOrderId || `ENR-${resolvedCourseId.slice(0, 10).toUpperCase()}`,
+            orderDate: formattedDate,
+            paymentGateway: matchedOrder?.paymentGateway
+                ? `${matchedOrder.paymentGateway} · Online`
+                : isFree
+                    ? 'Direct Enrollment · Free'
+                    : 'Razorpay · UPI / NetBanking',
+            studentName: req.user.name || 'DK Academy Student',
+            studentId: req.user.studentId || String(req.user._id || ''),
+            studentPhone: req.user.phone || 'Not provided',
+            studentEmail: req.user.email || 'student@dkacademyjee.com',
+            targetExam: req.user.targetExam || 'JEE Main & Advanced',
+            enrollmentStatus: 'Admission Confirmed',
+            campusTag: 'Digital LMS & Classroom',
+            validityTag: isFree ? 'Active access' : '2-year validity',
+            courseTitle: resolvedCourseTitle,
+            price: isFree ? '₹0.00' : `₹${gross.toLocaleString('en-IN')}`,
+            baseTuition: `₹${base.toLocaleString('en-IN')}`,
+            gstAmount: `₹${gst.toLocaleString('en-IN')}`,
+            totalAmount: isFree ? '₹0.00 (Scholarship)' : `₹${gross.toLocaleString('en-IN')}`,
+            isFree,
+            gstin: '07AABCU9603R1ZM',
+            sac: '999293'
+        };
+        const candidateTemplatePaths = [
+            path.join(__invoiceDirname, '../templates/invoice.ejs'),
+            path.join(process.cwd(), 'backend', 'src', 'templates', 'invoice.ejs'),
+            path.join(process.cwd(), 'src', 'templates', 'invoice.ejs')
+        ];
+        const templatePath = candidateTemplatePaths.find((p) => fs.existsSync(p));
+        if (!templatePath) {
+            res.status(500).json({ success: false, message: 'Invoice template unavailable' });
+            return;
+        }
+        const html = await ejs.renderFile(templatePath, invoiceData);
+        res.status(200).json({
+            success: true,
+            data: {
+                orderId: invoiceData.orderId,
+                html
+            }
+        });
+    }
+    catch (error) {
+        res.status(500).json({ success: false, message: error.message || 'Failed to render invoice' });
     }
 };
 /**

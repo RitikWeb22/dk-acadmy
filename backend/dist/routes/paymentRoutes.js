@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { createOrder, verifyPayment, getOrdersList, getMyOrders, createAdminInvoice, updateOrderStatus, deleteOrder, purgeDemoOrders } from '../controllers/paymentController.js';
+import { createOrder, verifyPayment, getOrdersList, getMyOrders, renderOrderInvoiceHtml, createAdminInvoice, updateOrderStatus, deleteOrder, purgeDemoOrders } from '../controllers/paymentController.js';
 import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import { paymentActionLimiter } from '../middlewares/securityMiddleware.js';
@@ -52,8 +52,16 @@ const adminInvoiceSchema = z
 // Order creation and payment verification
 router.post('/create-order', paymentActionLimiter, optionalProtect, validate({ body: createOrderSchema }), createOrder);
 router.post('/verify', paymentActionLimiter, optionalProtect, validate({ body: verifyPaymentSchema }), verifyPayment);
+const invoiceRenderSchema = z
+    .object({
+    orderId: z.string().trim().optional(),
+    courseId: z.string().trim().optional(),
+    courseTitle: z.string().trim().optional()
+})
+    .strict();
 // Student personal orders and fee receipts
 router.get('/my-orders', protect, getMyOrders);
+router.post('/invoice-render', protect, validate({ body: invoiceRenderSchema }), renderOrderInvoiceHtml);
 // Admin orders list, manual invoice creation, and management (strictly RBAC protected)
 router.get('/orders', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), getOrdersList);
 router.post('/admin-invoice', protect, authorize('SUPER_ADMIN', 'ADMIN'), validate({ body: adminInvoiceSchema }), createAdminInvoice);
