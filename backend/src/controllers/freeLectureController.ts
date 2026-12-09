@@ -6,7 +6,8 @@ import { cacheDel } from '../config/redis.js';
 import {
   broadcastFreeLectureCreated,
   broadcastFreeLectureUpdated,
-  broadcastFreeLectureDeleted
+  broadcastFreeLectureDeleted,
+  broadcastCourseUpdated
 } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
 
@@ -536,6 +537,9 @@ const sanitizeFreeLectureForRequester = (lec: any, req: Request) => {
 
 export const getFreeLectures = async (req: Request, res: Response): Promise<void> => {
   try {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     await ensureSeedData();
 
     const { subject, trackId, isFree, search, status, page, limit } = req.query;
@@ -833,6 +837,7 @@ export const updateFreeLecture = async (req: Request, res: Response): Promise<vo
           if (modified) {
             courseDoc.markModified('curriculumSections');
             await courseDoc.save();
+            broadcastCourseUpdated(courseDoc);
           }
         }
       } catch (syncErr) {

@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { FreeLecture } from '../models/FreeLecture.js';
 import { Course } from '../models/Course.js';
 import { cacheDel } from '../config/redis.js';
-import { broadcastFreeLectureCreated, broadcastFreeLectureUpdated, broadcastFreeLectureDeleted } from '../sockets/socket.js';
+import { broadcastFreeLectureCreated, broadcastFreeLectureUpdated, broadcastFreeLectureDeleted, broadcastCourseUpdated } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
 const SEED_FREE_LECTURES = [
     // Track 1: Mathematics - Differential Calculus Shortcuts
@@ -529,6 +529,9 @@ const sanitizeFreeLectureForRequester = (lec, req) => {
 };
 export const getFreeLectures = async (req, res) => {
     try {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
         await ensureSeedData();
         const { subject, trackId, isFree, search, status, page, limit } = req.query;
         const admin = isFreeLectureAdmin(req);
@@ -775,6 +778,7 @@ export const updateFreeLecture = async (req, res) => {
                     if (modified) {
                         courseDoc.markModified('curriculumSections');
                         await courseDoc.save();
+                        broadcastCourseUpdated(courseDoc);
                     }
                 }
             }
