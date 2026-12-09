@@ -1175,17 +1175,17 @@ export const getAllTestSeries = async (req, res) => {
                     .skip(pagination.skip)
                     .limit(pagination.limit)
                     .lean()
-                    .maxTimeMS(4000),
+                    .maxTimeMS(15000),
                 TestSeries.countDocuments(filter)
             ]);
             items = fetchedItems;
             totalCount = total;
         }
         else {
+            // Sorted in Node.js below (sanitizedItems.sort) to avoid MongoDB 32MB in-memory sort limits on large question arrays
             items = await TestSeries.find(filter, projection)
-                .sort({ order: 1, createdAt: -1 })
                 .lean()
-                .maxTimeMS(4000);
+                .maxTimeMS(15000);
             totalCount = items.length;
         }
         // Exclude permanently deleted test series
@@ -1304,11 +1304,9 @@ export const getAllTestSeries = async (req, res) => {
     }
     catch (error) {
         console.error('[getAllTestSeries Error]:', error?.message || error);
-        res.status(200).json({
-            success: true,
-            count: 0,
-            data: [],
-            error: error?.message || 'DB query error'
+        res.status(500).json({
+            success: false,
+            message: error?.message || 'Failed to fetch test series'
         });
     }
 };

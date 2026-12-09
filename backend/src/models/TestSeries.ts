@@ -255,6 +255,7 @@ const testSeriesSchema = new Schema<ITestSeries>(
   }
 );
 
+testSeriesSchema.index({ order: 1, createdAt: -1 });
 testSeriesSchema.index({ status: 1, examType: 1 });
 testSeriesSchema.index({ status: 1, createdAt: -1 });
 testSeriesSchema.index({ status: 1, 'schedule.startWindow': 1 });
