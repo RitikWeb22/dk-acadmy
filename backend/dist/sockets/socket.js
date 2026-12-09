@@ -1,9 +1,11 @@
 import { Server as SocketIOServer } from 'socket.io';
-import jwt from 'jsonwebtoken';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { env } from '../config/env.js';
 import { createRedisClient } from '../config/redis.js';
+import { verifyAccessToken } from '../utils/jwt.js';
 import { LiveSession } from '../models/LiveSession.js';
+import { User } from '../models/User.js';
+import { Course } from '../models/Course.js';
 let io = null;
 const liveRoomsState = new Map();
 const serializeLivePoll = (poll) => {
@@ -162,7 +164,7 @@ export const initSocket = (server) => {
             const rawToken = socket.handshake.auth?.token ||
                 socket.handshake.headers.authorization?.replace(/^Bearer\s+/i, '');
             if (rawToken && typeof rawToken === 'string') {
-                const decoded = jwt.verify(rawToken, env.JWT_SECRET, { algorithms: ['HS256'] });
+                const decoded = verifyAccessToken(rawToken);
                 socket.data.user = decoded;
             }
         }
@@ -202,7 +204,7 @@ export const initSocket = (server) => {
             try {
                 if (!data?.token || typeof data.token !== 'string')
                     return;
-                const decoded = jwt.verify(data.token, env.JWT_SECRET, { algorithms: ['HS256'] });
+                const decoded = verifyAccessToken(data.token);
                 // Leave any prior user/admin rooms before switching identity
                 for (const r of socket.rooms) {
                     if (r.startsWith('user:') || r === 'admin_room' || r === 'counselor_room' || r === 'staff_room') {
@@ -277,12 +279,51 @@ export const initSocket = (server) => {
                     return;
                 }
             }
-            const roomKey = `live_room:${roomId}`;
-            socket.join(roomKey);
-            const st = await hydrateLiveRoomState(roomId);
             const authUser = socket.data?.user;
             const userRoleUpper = String(authUser?.role || '').toUpperCase();
             const isStaffToken = ADMIN_SOCKET_ROLES.has(userRoleUpper);
+            // Enforce authentication & enrollment for paid live rooms
+            if (!isStaffToken) {
+                const sess = await LiveSession.findOne({ roomId })
+                    .select('batchId courseId courseSlug')
+                    .lean()
+                    .catch(() => null);
+                if (sess && sess.batchId && !['all', 'free-demo', 'public'].includes(sess.batchId)) {
+                    let isFree = false;
+                    if (sess.courseId || sess.courseSlug) {
+                        const course = await Course.findOne(sess.courseSlug ? { slug: sess.courseSlug } : { _id: sess.courseId })
+                            .select('price isFree')
+                            .lean()
+                            .catch(() => null);
+                        if (course && (Number(course.price) === 0 || course.isFree === true)) {
+                            isFree = true;
+                        }
+                    }
+                    if (!isFree) {
+                        if (!authUser?.id) {
+                            socket.emit('unauthorized_room', { room: roomId, message: 'Authentication required for this live room.' });
+                            return;
+                        }
+                        const dbUser = await User.findById(authUser.id).select('enrolledCourses isSuspended').lean().catch(() => null);
+                        if (!dbUser || dbUser.isSuspended) {
+                            socket.emit('unauthorized_room', { room: roomId, message: 'Account not authorized.' });
+                            return;
+                        }
+                        const candidateIds = new Set([sess.batchId, sess.courseId, sess.courseSlug].filter(Boolean).map(String));
+                        const isEnrolled = (dbUser.enrolledCourses || []).some((c) => {
+                            const cId = typeof c === 'string' ? c : c?.courseId || c?.id || String(c);
+                            return cId === 'all-access' || candidateIds.has(cId);
+                        });
+                        if (!isEnrolled) {
+                            socket.emit('unauthorized_room', { room: roomId, message: 'Enrollment required to join this live room.' });
+                            return;
+                        }
+                    }
+                }
+            }
+            const roomKey = `live_room:${roomId}`;
+            socket.join(roomKey);
+            const st = await hydrateLiveRoomState(roomId);
             const requestedRole = typeof payload === 'object' ? String(payload?.role || '').toLowerCase() : '';
             const sessionRole = isStaffToken && requestedRole === 'teacher' ? 'teacher' : 'student';
             // Always prioritize cryptographically verified JWT userId over client-supplied payload.userId
@@ -441,6 +482,14 @@ export const initSocket = (server) => {
                 return;
             const st = await hydrateLiveRoomState(roomId);
             const user = socket.data?.user;
+            if (!user?.id) {
+                socket.emit('live_chat:error', {
+                    roomId,
+                    code: 'AUTH_REQUIRED',
+                    message: 'Please sign in to send messages in live chat.'
+                });
+                return;
+            }
             const userRole = String(user?.role || '').toUpperCase();
             const liveMeta = socket.data?.liveRoomMeta?.[roomId];
             // Security: Never allow non-staff to claim teacher role; staff acting in student LMS tab uses 'student' rules
@@ -541,6 +590,11 @@ export const initSocket = (server) => {
             const optionId = String(payload?.optionId || '').trim();
             if (!roomId || !pollId || !optionId)
                 return;
+            const voterAuth = socket.data?.user;
+            if (!voterAuth?.id) {
+                socket.emit('live_poll:error', { roomId, message: 'Please sign in to vote in live polls.' });
+                return;
+            }
             const st = await hydrateLiveRoomState(roomId);
             const poll = st.activePoll;
             if (!poll || poll.id !== pollId) {
@@ -922,7 +976,11 @@ export const broadcastReviewDeleted = (reviewId) => {
 };
 export const broadcastLiveLectureStatus = (payload) => {
     if (io) {
-        io.emit('live_lecture:status', {
+        const publicPayload = { ...payload, timestamp: Date.now() };
+        delete publicPayload.streamUrl;
+        delete publicPayload.recordingUrl;
+        io.emit('live_lecture:status', publicPayload);
+        io.to('admin_room').emit('live_lecture:status', {
             ...payload,
             timestamp: Date.now()
         });

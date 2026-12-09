@@ -5,6 +5,7 @@ import { formatMathWithAi } from '../controllers/aiFormatController.js';
 import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import { uploadPdfMiddleware } from '../middlewares/uploadMiddleware.js';
+import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
 const router = Router();
 const createDppPyqSchema = z
     .object({
@@ -33,7 +34,7 @@ const createDppPyqSchema = z
 })
     .passthrough();
 // 1. PDF Studio Import & Extraction Routes
-router.post('/ai-format-math', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), formatMathWithAi);
+router.post('/ai-format-math', aiActionLimiter, protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), formatMathWithAi);
 router.post('/import-pdf', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), uploadPdfMiddleware.single('file'), importPdfQuestions);
 router.post('/bulk-upload', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), uploadPdfMiddleware.array('files', 15), bulkUploadDppPyqDocuments);
 router.get('/pdf-history', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), getPdfImportHistory);

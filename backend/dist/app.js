@@ -12,6 +12,7 @@ import { notFound, errorHandler } from './middlewares/errorMiddleware.js';
 import { sanitizeInputs, globalApiLimiter } from './middlewares/securityMiddleware.js';
 import { requestLogger } from './middlewares/loggerMiddleware.js';
 import { requestTimeout } from './middlewares/timeoutMiddleware.js';
+import { generateDynamicSitemapXml, resolveRouteMeta, injectMetaIntoHtml } from './utils/seoRenderer.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const app = express();
@@ -57,7 +58,6 @@ app.use(helmet({
             scriptSrc: [
                 "'self'",
                 "'unsafe-inline'",
-                "'unsafe-eval'",
                 'https://cdn.jsdelivr.net',
                 'https://checkout.razorpay.com',
                 'https://*.razorpay.com',
@@ -66,7 +66,7 @@ app.use(helmet({
                 'https://*.google.com',
                 'https://apis.google.com'
             ],
-            scriptSrcAttr: ["'unsafe-inline'"],
+            scriptSrcAttr: ["'none'"],
             styleSrc: [
                 "'self'",
                 "'unsafe-inline'",
@@ -121,9 +121,8 @@ app.use(helmet({
                 'https://api.razorpay.com',
                 'https://lumberjack.razorpay.com',
                 'https://*.razorpay.com',
-                'https://lvh.me:*',
-                'ws:',
-                'wss:',
+                ...(env.NODE_ENV !== 'production' ? ['https://lvh.me:*', 'ws://localhost:*', 'ws://127.0.0.1:*'] : []),
+                'wss://*.dkacademyjee.com',
                 'https://*.livekit.cloud',
                 'wss://*.livekit.cloud',
                 'https://res.cloudinary.com',
@@ -152,7 +151,9 @@ app.use(helmet({
                 'https://docs.google.com'
             ],
             objectSrc: ["'none'"],
-            baseUri: ["'self'"]
+            baseUri: ["'self'"],
+            formAction: ["'self'"],
+            frameAncestors: ["'none'"]
         }
     },
     crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' }, // Enables Google Identity Services (GSI) & OAuth popups to communicate with window.opener / postMessage without getting blocked
@@ -174,8 +175,7 @@ const CORS_ALLOWED_HEADERS = [
     'Authorization',
     'X-Requested-With',
     'Accept',
-    'x-admin-request',
-    'x-gemini-api-key'
+    'x-admin-request'
 ];
 app.use(cors((req, callback) => {
     const origin = req.headers.origin;
@@ -261,9 +261,14 @@ app.use((req, _res, next) => {
 });
 // NoSQL Injection & Input Sanitizer (recursively cleans req.body, req.query, req.params)
 app.use(sanitizeInputs);
-// Serve local media uploads statically with download/view restrictions and scoped cross-origin policy
-app.use('/uploads', (_req, res, next) => {
+// Serve local media uploads statically with non-executable headers and scoped cross-origin policy
+app.use('/uploads', (req, res, next) => {
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    if (/\.(docx|zip|bin)$/i.test(req.path)) {
+        res.setHeader('Content-Disposition', 'attachment');
+    }
     next();
 }, express.static(path.join(process.cwd(), 'backend', 'public', 'uploads'), {
     dotfiles: 'ignore',
@@ -284,7 +289,27 @@ const candidateFrontendDirs = [
     path.join(process.cwd(), 'frontend', 'dist')
 ];
 const resolvedFrontendDir = candidateFrontendDirs.find((dir) => fs.existsSync(path.join(dir, 'index.html')));
+// Dynamic XML Sitemap (includes static routes + all published MongoDB courses + custom CMS pages)
+app.get('/sitemap.xml', async (_req, res) => {
+    try {
+        const xml = await generateDynamicSitemapXml();
+        res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+        res.setHeader('Cache-Control', 'public, max-age=600');
+        res.status(200).send(xml);
+    }
+    catch {
+        res.status(500).send('Unable to generate sitemap');
+    }
+});
 if (resolvedFrontendDir) {
+    const indexHtmlPath = path.join(resolvedFrontendDir, 'index.html');
+    let cachedBaseHtml = null;
+    try {
+        cachedBaseHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
+    }
+    catch {
+        cachedBaseHtml = null;
+    }
     // Serve static assets from frontend build with high-performance immutable caching
     app.use(express.static(resolvedFrontendDir, {
         maxAge: '1y',
@@ -299,8 +324,8 @@ if (resolvedFrontendDir) {
             }
         }
     }));
-    // SPA fallback for all non-API / non-upload GET routes
-    app.use((req, res, next) => {
+    // SPA fallback with SSR-lite per-route HTML meta & JSON-LD injection for search & social bots
+    app.use(async (req, res, next) => {
         if (req.method !== 'GET' || req.path.startsWith('/api') || req.path.startsWith('/uploads')) {
             return next();
         }
@@ -311,7 +336,18 @@ if (resolvedFrontendDir) {
             return res.status(404).json({ error: 'Asset not found', path: req.path });
         }
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-        res.sendFile(path.join(resolvedFrontendDir, 'index.html'));
+        if (cachedBaseHtml) {
+            try {
+                const meta = await resolveRouteMeta(req.path);
+                const renderedHtml = injectMetaIntoHtml(cachedBaseHtml, meta);
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                return res.status(200).send(renderedHtml);
+            }
+            catch {
+                return res.sendFile(indexHtmlPath);
+            }
+        }
+        return res.sendFile(indexHtmlPath);
     });
 }
 else {

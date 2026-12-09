@@ -23,7 +23,9 @@ import {
   verifyResetOtp,
   resetPassword,
   checkRecoveryPhone,
-  resetPasswordWithFirebase
+  resetPasswordWithFirebase,
+  sendSignupOtp,
+  verifySignupOtp
 } from '../controllers/authController.js';
 import { protect, optionalProtect, authorize, directoryProtect } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
@@ -205,8 +207,82 @@ const updatePasswordSchema = z
   })
   .strict();
 
+const createStudentSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Name is required').max(100),
+    email: z.string().trim().email('Valid email address is required'),
+    phone: z.string().trim().optional(),
+    targetClass: z.string().trim().optional(),
+    targetYear: z.string().trim().optional(),
+    targetExam: z.string().trim().optional()
+  })
+  .strict();
+
+const updateStudentSchema = z
+  .object({
+    name: z.string().trim().min(1).max(100).optional(),
+    email: z.string().trim().email().optional().or(z.literal('')),
+    phone: z.string().trim().optional(),
+    targetGrade: z.string().trim().optional(),
+    targetClass: z.string().trim().optional(),
+    status: z.enum(['ACTIVE', 'SUSPENDED']).optional(),
+    targetExam: z.string().trim().optional(),
+    targetYear: z.string().trim().optional(),
+    parentRelation: z.string().trim().optional(),
+    parentName: z.string().trim().optional(),
+    parentPhone: z.string().trim().optional(),
+    parentAltPhone: z.string().trim().optional(),
+    parentEmail: z.string().trim().email().optional().or(z.literal('')),
+    city: z.string().trim().optional(),
+    state: z.string().trim().optional(),
+    address: z.record(z.string(), z.unknown()).optional()
+  })
+  .strict();
+
+const STAFF_ROLE_VALUES = ['TEACHER', 'COUNSELOR', 'LEAD_MANAGER', 'CMS_MANAGER', 'ADMIN', 'SUPER_ADMIN'] as const;
+
+const createStaffSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Name is required').max(100),
+    email: z.string().trim().email('Valid email address is required'),
+    phone: z.string().trim().optional(),
+    role: z.string().trim().optional(),
+    department: z.string().trim().optional(),
+    designation: z.string().trim().optional(),
+    specialization: z.string().trim().optional(),
+    password: z.string().min(6).optional()
+  })
+  .strict();
+
+const updateStaffSchema = z
+  .object({
+    name: z.string().trim().min(1).max(100).optional(),
+    phone: z.string().trim().optional(),
+    role: z.string().trim().optional(),
+    password: z.string().min(6).optional()
+  })
+  .strict();
+void STAFF_ROLE_VALUES;
+
+const sendSignupOtpSchema = z
+  .object({
+    name: z.string().trim().optional(),
+    email: z.string().trim().email('Valid email address is required'),
+    phone: z.string().trim().optional()
+  })
+  .strict();
+
+const verifySignupOtpSchema = z
+  .object({
+    email: z.string().trim().email('Valid email address is required'),
+    otp: z.string().trim().regex(/^\d{6}$/, 'OTP must be a 6-digit code')
+  })
+  .strict();
+
 // Public Auth Endpoints
 router.post('/register', authLimiter, validate({ body: registerSchema }), register);
+router.post('/send-signup-otp', otpLimiter, otpIdentifierLimiter, validate({ body: sendSignupOtpSchema }), sendSignupOtp);
+router.post('/verify-signup-otp', authLimiter, otpIdentifierLimiter, validate({ body: verifySignupOtpSchema }), verifySignupOtp);
 router.post('/login', authLimiter, validate({ body: loginSchema }), login);
 router.post('/google', authLimiter, validate({ body: googleAuthSchema }), googleAuth);
 router.post('/admin-login', authLimiter, validate({ body: loginSchema }), adminLogin);
@@ -221,24 +297,24 @@ router.post('/reset-password-firebase', authLimiter, otpIdentifierLimiter, valid
 
 // Protected Student / User Endpoints
 router.get('/me', protect, getMe);
-router.post('/refresh', protect, refreshSession);
+router.post('/refresh', optionalProtect, refreshSession);
 router.put('/profile', protect, validate({ body: updateProfileSchema }), updateProfile);
 router.post('/enroll-course', protect, validate({ body: enrollCourseSchema }), enrollCourse);
 router.post('/enroll', protect, validate({ body: enrollCourseSchema }), enrollCourse);
 
 // Admin User Lists & Directory Management (supports valid JWT and admin session)
 router.get('/students', directoryProtect, getStudentsList);
-router.post('/students', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), createStudentByAdmin);
-router.put('/students/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), updateStudentByAdmin);
-router.patch('/students/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), updateStudentByAdmin);
+router.post('/students', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), validate({ body: createStudentSchema }), createStudentByAdmin);
+router.put('/students/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), validate({ params: idOrSlugParamSchema, body: updateStudentSchema }), updateStudentByAdmin);
+router.patch('/students/:id', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), validate({ params: idOrSlugParamSchema, body: updateStudentSchema }), updateStudentByAdmin);
 router.delete('/students/:id', protect, authorize('SUPER_ADMIN', 'ADMIN'), deleteUserByAdmin);
 router.get('/staff', directoryProtect, getStaffList);
-router.post('/staff', protect, authorize('SUPER_ADMIN', 'ADMIN'), createStaffByAdmin);
+router.post('/staff', protect, authorize('SUPER_ADMIN', 'ADMIN'), validate({ body: createStaffSchema }), createStaffByAdmin);
 router.put(
   '/staff/:id',
   protect,
   authorize('SUPER_ADMIN', 'ADMIN'),
-  validate({ params: idOrSlugParamSchema }),
+  validate({ params: idOrSlugParamSchema, body: updateStaffSchema }),
   updateStaffByAdmin
 );
 router.put(

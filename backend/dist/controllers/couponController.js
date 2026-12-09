@@ -1,4 +1,8 @@
+import mongoose from 'mongoose';
 import { Coupon } from '../models/Coupon.js';
+import { CouponRedemption } from '../models/CouponRedemption.js';
+import { Course } from '../models/Course.js';
+import { TestSeries } from '../models/TestSeries.js';
 const SEED_COUPONS = [
     {
         code: 'DKSIR10',
@@ -89,8 +93,18 @@ export const createCoupon = async (req, res) => {
             res.status(400).json({ success: false, message: 'Coupon code is required' });
             return;
         }
-        if (!discountValue || Number(discountValue) <= 0) {
+        const numDiscount = Number(discountValue);
+        if (!Number.isFinite(numDiscount) || numDiscount <= 0) {
             res.status(400).json({ success: false, message: 'Discount value must be greater than 0' });
+            return;
+        }
+        if (discountType === 'percent' && numDiscount > 100) {
+            res.status(400).json({ success: false, message: 'Percentage discount cannot exceed 100%' });
+            return;
+        }
+        const numLimit = Number(usageLimit);
+        if (!Number.isInteger(numLimit) || numLimit < 1 || numLimit > 1000000) {
+            res.status(400).json({ success: false, message: 'Usage limit must be a positive integer between 1 and 1,000,000' });
             return;
         }
         const formattedCode = code.trim().toUpperCase();
@@ -208,13 +222,51 @@ export const validateAndApplyCoupon = async (req, res) => {
             });
             return;
         }
+        // Resolve authoritative price & candidate identifiers from Database when courseId is provided
+        let price = Number(coursePrice) || 0;
+        const candidateCourseIds = [];
+        if (courseId) {
+            const cleanCourseId = String(courseId).trim();
+            candidateCourseIds.push(cleanCourseId);
+            const isOid = mongoose.isValidObjectId(cleanCourseId);
+            const course = await Course.findOne({
+                $or: [...(isOid ? [{ _id: cleanCourseId }] : []), { slug: cleanCourseId }]
+            }).select('_id slug price pricingConfig').lean().catch(() => null);
+            if (course && course.pricingConfig?.couponEligible === false) {
+                res.status(400).json({
+                    success: false,
+                    message: 'Coupons are not eligible for this course.'
+                });
+                return;
+            }
+            if (course && typeof course.price === 'number') {
+                price = Number(course.price);
+                if (course._id)
+                    candidateCourseIds.push(String(course._id));
+                if (course.slug)
+                    candidateCourseIds.push(course.slug);
+            }
+            else {
+                const test = await TestSeries.findOne({
+                    $or: [...(isOid ? [{ _id: cleanCourseId }] : []), { id: cleanCourseId }, { slug: cleanCourseId }]
+                }).select('_id id slug price').lean().catch(() => null);
+                if (test && typeof test.price === 'number') {
+                    price = Number(test.price);
+                    if (test._id)
+                        candidateCourseIds.push(String(test._id));
+                    if (test.id)
+                        candidateCourseIds.push(test.id);
+                    if (test.slug)
+                        candidateCourseIds.push(test.slug);
+                }
+            }
+        }
         // Security (H-09): Enforce applicableCourses restriction when configured on the coupon
         const applicableList = Array.isArray(coupon.applicableCourses)
             ? coupon.applicableCourses.map((c) => String(c).trim()).filter(Boolean)
             : [];
         if (applicableList.length > 0 && !applicableList.includes('ALL')) {
-            const reqCourseId = courseId ? String(courseId).trim() : '';
-            if (!reqCourseId || !applicableList.includes(reqCourseId)) {
+            if (candidateCourseIds.length === 0 || !candidateCourseIds.some((cid) => applicableList.includes(cid))) {
                 res.status(400).json({
                     success: false,
                     message: 'This coupon code is not applicable to the selected course.'
@@ -222,7 +274,6 @@ export const validateAndApplyCoupon = async (req, res) => {
                 return;
             }
         }
-        const price = Number(coursePrice) || 0;
         if (coupon.minCoursePrice && coupon.minCoursePrice > 0 && price < coupon.minCoursePrice) {
             res.status(400).json({
                 success: false,
@@ -241,6 +292,26 @@ export const validateAndApplyCoupon = async (req, res) => {
         else {
             discountAmount = Math.min(coupon.discountValue, price);
         }
+        // Per-user uniqueness check for authenticated users
+        if (req.user?._id || req.user?.email) {
+            const redemptionClauses = [];
+            if (req.user._id)
+                redemptionClauses.push({ userId: req.user._id });
+            if (req.user.email)
+                redemptionClauses.push({ studentEmail: String(req.user.email).trim().toLowerCase() });
+            const existingRedemption = await CouponRedemption.findOne({
+                couponCode: formattedCode,
+                status: { $in: ['RESERVED', 'REDEEMED'] },
+                $or: redemptionClauses
+            }).lean().catch(() => null);
+            if (existingRedemption) {
+                res.status(409).json({
+                    success: false,
+                    message: 'You have already redeemed or reserved this coupon code.'
+                });
+                return;
+            }
+        }
         // Security (H-09): Prevent coupon exhaustion DoS — direct apply:true mutation requires ADMIN/SUPER_ADMIN
         if (apply === true) {
             const roleUpper = String(req.user?.role || '').toUpperCase();
@@ -258,10 +329,14 @@ export const validateAndApplyCoupon = async (req, res) => {
                 });
                 return;
             }
+            const now = new Date();
             const updatedCoupon = await Coupon.findOneAndUpdate({
                 _id: coupon._id,
                 isActive: true,
-                $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
+                $and: [
+                    { $or: [{ expiryDate: { $exists: false } }, { expiryDate: null }, { expiryDate: { $gt: now } }] },
+                    { $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }] }
+                ]
             }, { $inc: { usedCount: 1 } }, { returnDocument: 'after' });
             if (!updatedCoupon) {
                 res.status(400).json({

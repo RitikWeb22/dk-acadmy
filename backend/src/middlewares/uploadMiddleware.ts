@@ -12,8 +12,8 @@ export const uploadPdfMiddleware = multer({
     const mime = String(file.mimetype || '').toLowerCase();
     const isPdf = name.endsWith('.pdf') && (mime === 'application/pdf' || mime === 'application/octet-stream');
     const isDocx =
-      (name.endsWith('.docx') || name.endsWith('.doc')) &&
-      (mime.includes('word') || mime.includes('officedocument') || mime === 'application/octet-stream');
+      name.endsWith('.docx') &&
+      (mime.includes('wordprocessingml') || mime.includes('officedocument') || mime === 'application/octet-stream');
     const isText =
       (name.endsWith('.txt') || name.endsWith('.csv') || name.endsWith('.tsv')) &&
       (mime.startsWith('text/') || mime === 'application/csv' || mime === 'application/octet-stream');

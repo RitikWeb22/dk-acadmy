@@ -12,6 +12,7 @@ import {
 } from '../services/mathImport/index.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
 import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
+import { verifyMagicBytesBuffer, scanBufferForMaliciousContent } from '../utils/fileValidation.js';
 
 const router = Router();
 const upload = multer({
@@ -30,6 +31,16 @@ router.post(
     try {
       if (!req.file || !req.file.buffer) {
         res.status(400).json({ error: 'Please upload a valid .docx document.' });
+        return;
+      }
+
+      if (!verifyMagicBytesBuffer(req.file.buffer, 'docx')) {
+        res.status(400).json({ error: 'Invalid DOCX file signature (magic bytes mismatch).' });
+        return;
+      }
+      const docxScan = scanBufferForMaliciousContent(req.file.buffer, 'docx');
+      if (!docxScan.safe) {
+        res.status(400).json({ error: `Security Alert: ${docxScan.reason}` });
         return;
       }
 

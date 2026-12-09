@@ -72,23 +72,37 @@ const upload = multer({
 router.post('/', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), uploadRateLimiter, upload.single('file'), uploadMedia);
 // Delete media asset (Admin & Staff protected)
 router.post('/delete', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'), deleteMedia);
-// Public view / download route for uploaded files (serves PDFs inline with zero 403 blocks)
+// Public view / download route for uploaded files (isolated, non-executable headers)
 router.get('/file/:filename', (req, res) => {
-    const filename = path.basename(req.params.filename);
-    const possiblePaths = [
-        path.join(process.cwd(), 'backend', 'public', 'uploads', filename),
-        path.join(process.cwd(), 'public', 'uploads', filename),
-        path.join(process.cwd(), 'frontend', 'public', 'uploads', filename),
-        path.join(process.cwd(), 'frontend', 'dist', 'uploads', filename)
+    const filename = path.basename(String(req.params.filename || ''));
+    if (!filename || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+        return res.status(400).json({ error: 'Invalid filename' });
+    }
+    const ext = path.extname(filename).toLowerCase();
+    if (!ALLOWED_EXTENSIONS.has(ext)) {
+        return res.status(403).json({ error: 'File type not permitted for download' });
+    }
+    const candidateDirs = [
+        path.resolve(process.cwd(), 'backend', 'public', 'uploads'),
+        path.resolve(process.cwd(), 'public', 'uploads'),
+        path.resolve(process.cwd(), 'frontend', 'public', 'uploads'),
+        path.resolve(process.cwd(), 'frontend', 'dist', 'uploads')
     ];
-    for (const p of possiblePaths) {
-        if (fs.existsSync(p)) {
-            if (filename.toLowerCase().endsWith('.pdf')) {
+    for (const dir of candidateDirs) {
+        const resolved = path.resolve(dir, filename);
+        if (!resolved.startsWith(dir + path.sep))
+            continue;
+        if (fs.existsSync(resolved)) {
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+            if (ext === '.pdf') {
                 res.setHeader('Content-Type', 'application/pdf');
-                res.setHeader('Content-Disposition', 'inline; filename="' + filename + '"');
+                res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
             }
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            return res.sendFile(p);
+            else if (ext === '.docx') {
+                res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+            }
+            return res.sendFile(resolved);
         }
     }
     return res.status(404).json({ error: 'File not found' });

@@ -2,6 +2,8 @@ import dns from 'dns';
 import mongoose from 'mongoose';
 import { env } from './env.js';
 import { logger } from './logger.js';
+// Enforce Mongoose ORM-level query filter sanitization globally (defense-in-depth against NoSQL operator injection)
+mongoose.set('sanitizeFilter', true);
 // Prioritize IPv4 DNS lookups on Windows (prevents getaddrinfo ENOTFOUND with MongoDB Atlas replica sets)
 try {
     if (typeof dns.setDefaultResultOrder === 'function') {

@@ -18,8 +18,9 @@ const router = Router();
 
 const createOrderSchema = z
   .object({
-    amount: z.union([z.number(), z.string().regex(/^\d+(\.\d+)?$/)]).transform((v) => Number(v)),
-    courseId: z.string().trim().optional(),
+    amount: z.union([z.number(), z.string().regex(/^\d+(\.\d+)?$/)]).transform((v) => Number(v)).optional(),
+    quantity: z.number().int('Quantity must be a positive integer').min(1, 'Quantity must be at least 1').max(1, 'Only 1 enrollment quantity is permitted per checkout').optional(),
+    courseId: z.string().trim().min(1, 'Valid courseId is required'),
     courseTitle: z.string().trim().optional(),
     couponCode: z.string().trim().optional(),
     studentName: z.string().trim().optional(),

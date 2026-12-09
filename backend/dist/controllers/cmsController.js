@@ -1,9 +1,47 @@
 import { CMSConfig } from '../models/CMS.js';
 import { broadcastCMSUpdated } from '../sockets/socket.js';
 import { cacheGet, cacheSet, cacheDel } from '../config/redis.js';
+const PUBLIC_CMS_KEYS = new Set([
+    'navbar',
+    'footer',
+    'hero_slides',
+    'pages',
+    'offline_centers',
+    'results',
+    'classroom',
+    'courses',
+    'test_series',
+    'pyqs',
+    'dpp',
+    'achievers',
+    'announcements',
+    'banners',
+    'settings'
+]);
+const CMS_STAFF_ROLES = new Set([
+    'SUPER_ADMIN',
+    'ADMIN',
+    'CMS_MANAGER',
+    'TEACHER',
+    'AUTHOR',
+    'CONTENT_MANAGER',
+    'CONTENT_AUTHOR',
+    'DIRECTOR'
+]);
 export const getCMSConfig = async (req, res) => {
     try {
         const type = String(req.params.type);
+        if (!PUBLIC_CMS_KEYS.has(type)) {
+            if (!req.user) {
+                res.status(401).json({ success: false, message: 'Authentication required to access this CMS resource.' });
+                return;
+            }
+            const role = String(req.user.role || '').toUpperCase().replace(/[\s_-]+/g, '_');
+            if (!CMS_STAFF_ROLES.has(role)) {
+                res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions for this CMS resource.' });
+                return;
+            }
+        }
         const cacheKey = `cms:${type}`;
         // Try fast retrieval from Redis cache
         const cached = await cacheGet(cacheKey);

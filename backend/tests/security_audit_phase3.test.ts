@@ -17,6 +17,7 @@ const { Order } = await import('../src/models/Order.js');
 const { WebhookEvent } = await import('../src/models/WebhookEvent.js');
 const { Video } = await import('../src/models/Video.js');
 const { getPagination } = await import('../src/utils/sanitize.js');
+const { signAccessToken } = await import('../src/utils/jwt.js');
 
 const startEphemeralServer = async () => {
   const server = http.createServer(app);
@@ -26,7 +27,7 @@ const startEphemeralServer = async () => {
 };
 
 const signRoleToken = (role: string, id = 'test_mock_p3') =>
-  jwt.sign({ id, role, tv: 0 }, process.env.JWT_SECRET!, { algorithm: 'HS256', expiresIn: '1h' });
+  signAccessToken(id, role, 0);
 
 describe('Phase 3 Security Hardening — CORS, Uploads, SSRF, Email, Pandoc/FFmpeg & Models', () => {
   it('H-12: CORS rejects arbitrary *.vercel.app origins', async () => {

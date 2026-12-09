@@ -22,6 +22,7 @@ import { formatMathWithAi } from '../controllers/aiFormatController.js';
 import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import { uploadPdfMiddleware } from '../middlewares/uploadMiddleware.js';
+import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
 
 const router = Router();
 
@@ -55,6 +56,7 @@ const createDppPyqSchema = z
 // 1. PDF Studio Import & Extraction Routes
 router.post(
   '/ai-format-math',
+  aiActionLimiter,
   protect,
   authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
   formatMathWithAi

@@ -3,6 +3,7 @@ import multer from 'multer';
 import { normalizeCanonicalMath, validateQuestion, validateTextField, importQuestionsFromDocxBuffer, parseQuestionsFromMarkdown, performMathpixOcr, repairMathWithGemini } from '../services/mathImport/index.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
 import { aiActionLimiter } from '../middlewares/securityMiddleware.js';
+import { verifyMagicBytesBuffer, scanBufferForMaliciousContent } from '../utils/fileValidation.js';
 const router = Router();
 const upload = multer({
     limits: { fileSize: 30 * 1024 * 1024 } // 30 MB
@@ -14,6 +15,15 @@ router.post('/bulk-docx', protect, authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGE
     try {
         if (!req.file || !req.file.buffer) {
             res.status(400).json({ error: 'Please upload a valid .docx document.' });
+            return;
+        }
+        if (!verifyMagicBytesBuffer(req.file.buffer, 'docx')) {
+            res.status(400).json({ error: 'Invalid DOCX file signature (magic bytes mismatch).' });
+            return;
+        }
+        const docxScan = scanBufferForMaliciousContent(req.file.buffer, 'docx');
+        if (!docxScan.safe) {
+            res.status(400).json({ error: `Security Alert: ${docxScan.reason}` });
             return;
         }
         const { defaultSubject = 'Mathematics', defaultTopic = 'General', defaultTargetExam = 'JEE Main', positiveMarks = '4', negativeMarks = '1' } = req.body;

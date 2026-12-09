@@ -1,8 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { User, type IUser } from '../models/User.js';
+import { verifyAccessToken } from '../utils/jwt.js';
 
 export interface AuthRequest extends Request {
   user?: IUser;
@@ -79,29 +79,13 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
   const token = extractToken(req);
 
   if (!token) {
-    if (
-      env.NODE_ENV === 'development' &&
-      process.env.ALLOW_DEV_ADMIN_BYPASS === 'true' &&
-      req.headers['x-admin-request'] === 'true'
-    ) {
-      req.user = {
-        _id: new mongoose.Types.ObjectId(),
-        id: 'dev_admin_root',
-        role: 'SUPER_ADMIN',
-        name: 'System Administrator',
-        email: 'director@dkacademy.com'
-      } as any;
-      next();
-      return;
-    }
     res.status(401).json({ success: false, message: 'Not authorized, no access token provided.' });
     return;
   }
 
   try {
-    const secret = env.JWT_SECRET;
-    // Explicitly enforce HS256 algorithm and reject none/tampered tokens
-    const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] }) as DecodedToken;
+    // Explicitly enforce HS256, issuer, audience, and access_session purpose
+    const decoded = verifyAccessToken(token) as DecodedToken;
 
     if (!decoded || !decoded.id) {
       res.status(401).json({ success: false, message: 'Malformed authentication token payload.' });
@@ -181,8 +165,7 @@ export const optionalProtect = async (req: AuthRequest, _res: Response, next: Ne
   }
 
   try {
-    const secret = env.JWT_SECRET;
-    const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] }) as DecodedToken;
+    const decoded = verifyAccessToken(token) as DecodedToken;
 
     if (decoded?.id) {
       if (mongoose.connection.readyState !== 1) {
@@ -219,7 +202,24 @@ export const directoryProtect = async (req: AuthRequest, res: Response, next: Ne
 
 export const authorize = (...roles: string[]) => {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
-    const rawRole = String(req.user?.role || '').toUpperCase().replace(/[\s_-]+/g, '_');
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: 'Not authorized, authentication required.'
+      });
+      return;
+    }
+
+    const rawRole = String(req.user.role || '').toUpperCase().replace(/[\s_-]+/g, '_');
+
+    // Deny-by-default if no roles are specified
+    if (roles.length === 0) {
+      res.status(403).json({
+        success: false,
+        message: 'Access denied: no authorized roles configured for this resource'
+      });
+      return;
+    }
 
     // Super admin has unrestricted authorization
     if (rawRole === 'SUPER_ADMIN' || rawRole === 'DIRECTOR') {
@@ -238,7 +238,7 @@ export const authorize = (...roles: string[]) => {
     const normalizedRoles = roles.map((r) => r.toUpperCase().replace(/[\s_-]+/g, '_'));
     const isAuthorized = normalizedRoles.includes(userRole) || normalizedRoles.includes(rawRole);
 
-    if (!req.user || !isAuthorized) {
+    if (!isAuthorized) {
       res.status(403).json({
         success: false,
         message: `Role (${req.user?.role}) is not authorized to access this resource`
@@ -247,4 +247,74 @@ export const authorize = (...roles: string[]) => {
     }
     next();
   };
+};
+
+interface PublicRouteRule {
+  method: string;
+  pattern: RegExp;
+}
+
+/**
+ * Explicit allowlist of intentionally public API endpoints.
+ * Any route not matching this allowlist is denied-by-default unless authenticated via protect().
+ */
+const PUBLIC_API_ALLOWLIST: PublicRouteRule[] = [
+  // Health & Readiness Probes
+  { method: 'GET', pattern: /^\/health(\/liveness|\/readiness)?$/ },
+
+  // Public Authentication & Recovery Endpoints
+  { method: 'POST', pattern: /^\/auth\/(register|send-signup-otp|verify-signup-otp|login|google|admin-login|logout|refresh|forgot-password|verify-reset-otp|reset-password|check-recovery-phone|reset-password-firebase)$/ },
+
+  // Public Lead & Contact Submission
+  { method: 'POST', pattern: /^\/(leads|contact)$/ },
+
+  // Public Catalog & Content Reads (controllers enforce published/paid/enrollment filtering)
+  { method: 'GET', pattern: /^\/courses(\/[^/]+)?$/ },
+  { method: 'GET', pattern: /^\/test-series(\/[^/]+)?$/ },
+  { method: 'POST', pattern: /^\/test-series\/[^/]+\/(submit|autosave)$/ },
+  { method: 'GET', pattern: /^\/test-series\/[^/]+\/progress$/ },
+  { method: 'GET', pattern: /^\/test-series\/submissions\/[^/]+\/(status|solution)$/ },
+  { method: 'GET', pattern: /^\/(dpp-pyq|dpp-pyqs)(\/[^/]+)?$/ },
+  { method: 'GET', pattern: /^\/free-lectures(\/[^/]+)?$/ },
+  { method: 'GET', pattern: /^\/cms\/[^/]+$/ },
+  { method: 'GET', pattern: /^\/reviews$/ },
+  { method: 'GET', pattern: /^\/coupons\/active$/ },
+  { method: 'POST', pattern: /^\/coupons\/validate$/ },
+  { method: 'GET', pattern: /^\/offers$/ },
+
+  // Public Checkout & Webhook (Razorpay signature verified in controller)
+  { method: 'POST', pattern: /^\/payment\/(create-order|verify|webhook)$/ },
+
+  // Public Media Viewing & Token-Gated HLS Streaming (token verified in controller)
+  { method: 'GET', pattern: /^\/upload\/(file\/[^/]+|view-pdf)$/ },
+  { method: 'GET', pattern: /^\/lms\/stream\/[^/]+\/[^/]+$/ },
+
+  // Live Classroom Public/Optional Endpoints (controller enforces role & enrollment)
+  { method: 'POST', pattern: /^\/live\/token$/ },
+  { method: 'GET', pattern: /^\/live\/course\/[^/]+\/status$/ }
+];
+
+/**
+ * Global Deny-by-Default API Gate.
+ * Requires valid authentication on every API route unless explicitly allowlisted above.
+ */
+export const denyByDefaultApiGate = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+  const method = req.method.toUpperCase();
+  if (method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  const reqPath = req.path.replace(/\/+$/, '') || '/';
+  const isExplicitlyPublic = PUBLIC_API_ALLOWLIST.some(
+    (rule) => rule.method === method && rule.pattern.test(reqPath)
+  );
+
+  if (isExplicitlyPublic) {
+    next();
+    return;
+  }
+
+  // Deny by default: enforce server-side authentication for all non-allowlisted endpoints
+  await protect(req, res, next);
 };

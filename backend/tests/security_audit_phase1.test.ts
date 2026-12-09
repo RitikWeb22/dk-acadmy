@@ -16,6 +16,7 @@ process.env.RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || 'rz
 const { app } = await import('../src/app.js');
 const { User } = await import('../src/models/User.js');
 const { PhoneOtp } = await import('../src/models/PhoneOtp.js');
+const { signAccessToken } = await import('../src/utils/jwt.js');
 
 const startEphemeralServer = async () => {
   const server = http.createServer(app);
@@ -68,11 +69,7 @@ describe('Phase 1 Security Hardening — Secrets, Auth, Session Revocation & RBA
   it('H-02: protect middleware rejects JWT supplied via URL query string (?token=...)', async () => {
     const { server, baseUrl } = await startEphemeralServer();
     try {
-      const token = jwt.sign(
-        { id: '507f1f77bcf86cd799439011', role: 'STUDENT', tv: 0 },
-        process.env.JWT_SECRET!,
-        { algorithm: 'HS256', expiresIn: '1h' }
-      );
+      const token = signAccessToken('507f1f77bcf86cd799439011', 'STUDENT', 0);
       const res = await fetch(`${baseUrl}/api/v1/auth/me?token=${encodeURIComponent(token)}`);
       assert.equal(res.status, 401);
     } finally {
@@ -83,11 +80,7 @@ describe('Phase 1 Security Hardening — Secrets, Auth, Session Revocation & RBA
   it('H-01: protect middleware accepts HttpOnly Cookie token and ignores __proto__ cookie keys', async () => {
     const { server, baseUrl } = await startEphemeralServer();
     try {
-      const token = jwt.sign(
-        { id: '507f1f77bcf86cd799439011', role: 'STUDENT', tv: 0 },
-        process.env.JWT_SECRET!,
-        { algorithm: 'HS256', expiresIn: '1h' }
-      );
+      const token = signAccessToken('507f1f77bcf86cd799439011', 'STUDENT', 0);
       const res = await fetch(`${baseUrl}/api/v1/auth/me`, {
         headers: {
           Cookie: `__proto__=polluted; token=${token}`
@@ -128,16 +121,8 @@ describe('Phase 1 Security Hardening — Secrets, Auth, Session Revocation & RBA
   it('Admin Auth Isolation: x-admin-request prioritizes adminToken cookie over student token cookie', async () => {
     const { server, baseUrl } = await startEphemeralServer();
     try {
-      const studentToken = jwt.sign(
-        { id: '507f1f77bcf86cd799439011', role: 'STUDENT', tv: 0 },
-        process.env.JWT_SECRET!,
-        { algorithm: 'HS256', expiresIn: '1h' }
-      );
-      const adminToken = jwt.sign(
-        { id: '507f1f77bcf86cd799439022', role: 'SUPER_ADMIN', tv: 0 },
-        process.env.JWT_SECRET!,
-        { algorithm: 'HS256', expiresIn: '1h' }
-      );
+      const studentToken = signAccessToken('507f1f77bcf86cd799439011', 'STUDENT', 0);
+      const adminToken = signAccessToken('507f1f77bcf86cd799439022', 'SUPER_ADMIN', 0);
       const res = await fetch(`${baseUrl}/api/v1/auth/me`, {
         headers: {
           'x-admin-request': 'true',
@@ -155,11 +140,7 @@ describe('Phase 1 Security Hardening — Secrets, Auth, Session Revocation & RBA
   it('Admin Auth Isolation: student logout does not clear adminToken cookie and /auth/refresh renews token', async () => {
     const { server, baseUrl } = await startEphemeralServer();
     try {
-      const adminToken = jwt.sign(
-        { id: '507f1f77bcf86cd799439022', role: 'SUPER_ADMIN', tv: 0 },
-        process.env.JWT_SECRET!,
-        { algorithm: 'HS256', expiresIn: '1h' }
-      );
+      const adminToken = signAccessToken('507f1f77bcf86cd799439022', 'SUPER_ADMIN', 0);
 
       const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
         method: 'POST',

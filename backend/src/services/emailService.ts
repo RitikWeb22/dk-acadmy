@@ -1,7 +1,14 @@
 import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
+import ejs from 'ejs';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 let transporter: Transporter | null = null;
 
@@ -178,6 +185,70 @@ export const sendPasswordResetOtpEmail = async (
 };
 
 import { sendFast2SmsOtp } from './smsService.js';
+
+/**
+ * Dispatches 6-digit Email Verification OTP for Student Registration using EJS + Nodemailer
+ */
+export const sendSignupOtpEmail = async (
+  toEmail: string,
+  studentName: string,
+  otp: string
+): Promise<{ success: boolean; deliveredVia: 'smtp' | 'console'; error?: string }> => {
+  const mailer = getEmailTransporter();
+  const cleanEmail = toEmail.trim().toLowerCase();
+  const displayName = studentName?.trim() || 'Aspirant';
+  const currentYear = new Date().getFullYear();
+
+  if (!mailer) {
+    if (env.NODE_ENV === 'production') {
+      logger.error('[EmailService] Refusing console signup OTP fallback in production (SMTP_PASS not configured)');
+      return { success: false, deliveredVia: 'console', error: 'Email delivery service is not configured.' };
+    }
+    console.log('\n======================================================');
+    console.log(`[DEV SIGNUP OTP DISPATCH] DK Academy JEE Registration`);
+    console.log(`Recipient : ${cleanEmail} (${displayName})`);
+    console.log(`OTP Code  : >>> ${otp} <<< (Valid for 10 minutes)`);
+    console.log('======================================================\n');
+    return { success: true, deliveredVia: 'console' };
+  }
+
+  try {
+    const candidateTemplatePaths = [
+      path.join(__dirname, '../templates/signupOtpEmail.ejs'),
+      path.join(process.cwd(), 'backend', 'src', 'templates', 'signupOtpEmail.ejs'),
+      path.join(process.cwd(), 'src', 'templates', 'signupOtpEmail.ejs')
+    ];
+    const templatePath = candidateTemplatePaths.find((p) => fs.existsSync(p));
+
+    const htmlBody = templatePath
+      ? await ejs.renderFile(templatePath, {
+          studentName: displayName,
+          otp,
+          currentYear
+        })
+      : ejs.render(
+          `<div style="font-family:sans-serif;padding:24px;"><h2>DK Academy JEE</h2><p>Hello <strong><%= studentName %></strong>,</p><p>Your registration OTP is: <strong style="font-size:24px;letter-spacing:4px;"><%= otp %></strong> (valid for 10 minutes).</p></div>`,
+          { studentName: displayName, otp }
+        );
+
+    const fromName = env.SMTP_FROM_NAME || 'DK Academy JEE';
+    const fromEmail = env.SMTP_FROM || env.SMTP_USER || 'info@dkacademyjee.com';
+
+    await mailer.sendMail({
+      from: `"${fromName}" <${fromEmail}>`,
+      to: cleanEmail,
+      subject: `${otp} is your DK Academy JEE registration OTP`,
+      text: `Hello ${displayName},\n\nYour 6-digit OTP to create your DK Academy JEE account is: ${otp}\n\nThis code expires in 10 minutes.\n\nDK Academy JEE`,
+      html: htmlBody
+    });
+
+    logger.info({ to: cleanEmail }, '[EmailService] Signup OTP email sent via Nodemailer + EJS');
+    return { success: true, deliveredVia: 'smtp' };
+  } catch (err: any) {
+    logger.error({ err: err.message, to: cleanEmail }, '[EmailService] Signup OTP dispatch failed');
+    return { success: false, deliveredVia: 'smtp', error: err.message };
+  }
+};
 
 /**
  * Dispatches SMS OTP via Fast2SMS

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getCMSConfig, saveCMSConfig, resetCMSConfig } from '../controllers/cmsController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate } from '../middlewares/validateMiddleware.js';
 
 const router = Router();
@@ -18,8 +18,8 @@ const saveCmsSchema = z
   })
   .strict();
 
-// Publicly readable CMS configs (navbar, footer, pages, academic resources)
-router.get('/:type', validate({ params: typeParamSchema }), getCMSConfig);
+// Publicly readable CMS configs (strictly allowlisted public keys; internal keys require admin auth)
+router.get('/:type', optionalProtect, validate({ params: typeParamSchema }), getCMSConfig);
 
 // Admin-managed CMS updates
 router.post(

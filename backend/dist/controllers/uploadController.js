@@ -3,7 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { cloudinary } from '../config/cloudinary.js';
 import { env } from '../config/env.js';
-import { verifyMagicBytes } from '../utils/fileValidation.js';
+import { verifyMagicBytes, verifyMagicBytesBuffer, scanFileForMaliciousContent, scanBufferForMaliciousContent } from '../utils/fileValidation.js';
 /**
  * Upload single media asset (image, video, document)
  * Accepts either:
@@ -30,6 +30,18 @@ export const uploadMedia = async (req, res) => {
                 });
                 return;
             }
+            // Active-content / macro threat scanning for PDF and DOCX uploads
+            const threatScan = scanFileForMaliciousContent(uploadedFile.path, ext);
+            if (!threatScan.safe) {
+                if (fs.existsSync(uploadedFile.path)) {
+                    fs.unlinkSync(uploadedFile.path);
+                }
+                res.status(400).json({
+                    success: false,
+                    message: `Security Alert: ${threatScan.reason || 'Malicious content detected in uploaded file.'}`
+                });
+                return;
+            }
             const mime = uploadedFile.mimetype || '';
             const isPdf = ext === '.pdf' || mime === 'application/pdf' || Boolean(uploadedFile.originalname?.toLowerCase().endsWith('.pdf'));
             const isVideo = mime.startsWith('video/') || /\.(mp4|mkv|mov|webm)$/i.test(uploadedFile.filename);
@@ -45,8 +57,7 @@ export const uploadMedia = async (req, res) => {
                 const __ctrlDir = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
                 const canonicalUploadsDir = path.resolve(__ctrlDir, '../../public/uploads');
                 await fs.promises.mkdir(canonicalUploadsDir, { recursive: true });
-                const safeOriginalName = (uploadedFile.originalname || 'document.pdf').replace(/[^a-zA-Z0-9.-]/g, '_');
-                const filename = `syllabus-${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${safeOriginalName}`;
+                const filename = `syllabus-${crypto.randomUUID()}.pdf`;
                 const destPath = path.join(canonicalUploadsDir, filename);
                 await fs.promises.copyFile(uploadedFile.path, destPath);
                 await fs.promises.unlink(uploadedFile.path).catch(() => { });
@@ -156,13 +167,38 @@ export const uploadMedia = async (req, res) => {
         ]);
         const isDataUri = file.startsWith('data:');
         if (isDataUri) {
-            const mimeMatch = /^data:([a-zA-Z0-9.+\/-]+);base64,/i.exec(file);
+            const mimeMatch = /^data:([a-zA-Z0-9.+\/-]+);base64,(.+)$/i.exec(file);
             const declaredMime = mimeMatch?.[1]?.toLowerCase() || '';
             if (!ALLOWED_DATA_URI_MIMES.has(declaredMime)) {
                 res.status(400).json({
                     success: false,
                     message: `Disallowed data URI media type (${declaredMime || 'unknown'}). Only PNG, JPEG, WEBP, GIF, PDF, MP4, and WEBM are permitted.`
                 });
+                return;
+            }
+            const rawBuf = Buffer.from(mimeMatch[2], 'base64');
+            if (rawBuf.length > 25 * 1024 * 1024) {
+                res.status(413).json({ success: false, message: 'Decoded upload payload exceeds 25MB limit.' });
+                return;
+            }
+            const extMap = {
+                'image/png': 'png',
+                'image/jpeg': 'jpg',
+                'image/jpg': 'jpg',
+                'image/webp': 'webp',
+                'image/gif': 'gif',
+                'application/pdf': 'pdf',
+                'video/mp4': 'mp4',
+                'video/webm': 'webm'
+            };
+            const expectedExt = extMap[declaredMime];
+            if (!expectedExt || !verifyMagicBytesBuffer(rawBuf, expectedExt)) {
+                res.status(400).json({ success: false, message: 'Invalid file signature in base64 payload.' });
+                return;
+            }
+            const scanRes = scanBufferForMaliciousContent(rawBuf, expectedExt);
+            if (!scanRes.safe) {
+                res.status(400).json({ success: false, message: `Security Alert: ${scanRes.reason}` });
                 return;
             }
         }
@@ -265,10 +301,14 @@ export const uploadMedia = async (req, res) => {
                         return;
                     }
                     fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
-                    if (!verifyMagicBytes(filePath, ext)) {
+                    const localThreatScan = scanFileForMaliciousContent(filePath, ext);
+                    if (!verifyMagicBytes(filePath, ext) || !localThreatScan.safe) {
                         if (fs.existsSync(filePath))
                             fs.unlinkSync(filePath);
-                        res.status(400).json({ success: false, message: 'Invalid file signature in payload' });
+                        res.status(400).json({
+                            success: false,
+                            message: localThreatScan.safe ? 'Invalid file signature in payload' : `Security Alert: ${localThreatScan.reason}`
+                        });
                         return;
                     }
                     // Use root-relative URL to prevent mixed content on HTTPS

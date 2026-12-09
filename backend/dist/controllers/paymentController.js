@@ -7,100 +7,237 @@ import { Order } from '../models/Order.js';
 import { Course } from '../models/Course.js';
 import { TestSeries } from '../models/TestSeries.js';
 import { Coupon } from '../models/Coupon.js';
+import { CouponRedemption } from '../models/CouponRedemption.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
 import { broadcastPaymentSuccess, broadcastCMSUpdated } from '../sockets/socket.js';
 import { getPagination } from '../utils/sanitize.js';
 export const createOrder = async (req, res) => {
     try {
-        const { amount, courseId, courseTitle, studentName, studentEmail, studentPhone, couponCode, parentDetails, studentMeta } = req.body;
-        const numericAmount = Number(amount);
-        if (!numericAmount || numericAmount <= 0 || isNaN(numericAmount)) {
-            res.status(400).json({ success: false, message: 'Please provide valid payment amount' });
+        const { amount, quantity = 1, courseId, courseTitle, studentName, studentEmail, studentPhone, couponCode, parentDetails, studentMeta } = req.body;
+        // Strict server-side quantity validation (positive integer within permitted limit [1..1])
+        const parsedQuantity = Number(quantity);
+        if (typeof quantity === 'boolean' ||
+            !Number.isFinite(parsedQuantity) ||
+            !Number.isInteger(parsedQuantity) ||
+            parsedQuantity < 1 ||
+            parsedQuantity > 1) {
+            res.status(400).json({
+                success: false,
+                message: 'Invalid purchase quantity: Quantity must be a positive integer (1 per course/test enrollment).'
+            });
             return;
         }
-        // Verify price against Database if courseId or testId is provided
-        if (courseId && courseId !== 'general') {
-            const isOid = mongoose.isValidObjectId(courseId);
-            const course = await Course.findOne({
+        const cleanCourseId = String(courseId || '').trim();
+        if (!cleanCourseId || cleanCourseId.toLowerCase() === 'general') {
+            res.status(400).json({
+                success: false,
+                message: 'A valid courseId or test series identifier is required to create a payment order.'
+            });
+            return;
+        }
+        // Look up authoritative item & price from Database (never trust client-supplied price or title)
+        const isOid = mongoose.isValidObjectId(cleanCourseId);
+        const course = await Course.findOne({
+            $or: [
+                ...(isOid ? [{ _id: cleanCourseId }] : []),
+                { slug: cleanCourseId }
+            ]
+        });
+        let targetItem = null;
+        if (course && typeof course.price === 'number') {
+            if (course.isPublished === false || String(course.status || '').toLowerCase() === 'draft') {
+                res.status(400).json({ success: false, message: 'This course is not currently open for enrollment.' });
+                return;
+            }
+            targetItem = {
+                _id: String(course._id),
+                slug: course.slug,
+                title: course.title,
+                price: Number(course.price),
+                couponEligible: course.pricingConfig?.couponEligible !== false
+            };
+        }
+        else {
+            const test = await TestSeries.findOne({
                 $or: [
-                    ...(isOid ? [{ _id: courseId }] : []),
-                    { slug: courseId }
+                    ...(isOid ? [{ _id: cleanCourseId }] : []),
+                    { id: cleanCourseId },
+                    { slug: cleanCourseId }
                 ]
             });
-            let targetItem = null;
-            if (course && typeof course.price === 'number') {
-                targetItem = { title: course.title, price: course.price };
-            }
-            else {
-                const test = await TestSeries.findOne({
-                    $or: [
-                        ...(isOid ? [{ _id: courseId }] : []),
-                        { id: courseId },
-                        { slug: courseId }
-                    ]
-                });
-                if (test && typeof test.price === 'number') {
-                    targetItem = { title: test.title, price: test.price };
+            if (test && typeof test.price === 'number') {
+                if (test.isPublished === false || String(test.status || '').toLowerCase() === 'draft') {
+                    res.status(400).json({ success: false, message: 'This test series is not currently open for purchase.' });
+                    return;
                 }
+                targetItem = {
+                    _id: String(test._id),
+                    slug: test.slug,
+                    id: test.id,
+                    title: test.title,
+                    price: Number(test.price)
+                };
             }
-            if (!targetItem) {
-                res.status(404).json({
+        }
+        if (!targetItem) {
+            res.status(404).json({
+                success: false,
+                message: `Requested course or test series ("${cleanCourseId}") was not found.`
+            });
+            return;
+        }
+        if (targetItem.price <= 0) {
+            res.status(400).json({
+                success: false,
+                message: 'This item is free and does not require payment checkout.'
+            });
+            return;
+        }
+        let discountAmount = 0;
+        const subtotal = targetItem.price * parsedQuantity;
+        let authoritativeAmount = subtotal;
+        const normalizedCouponCode = couponCode ? String(couponCode).trim().toUpperCase() : '';
+        let reservedCouponId = null;
+        if (normalizedCouponCode) {
+            if (targetItem.couponEligible === false) {
+                res.status(400).json({ success: false, message: 'Coupons are not eligible for this course.' });
+                return;
+            }
+            const coupon = await Coupon.findOne({ code: normalizedCouponCode, isActive: true });
+            if (!coupon) {
+                res.status(400).json({ success: false, message: 'Invalid or inactive coupon code.' });
+                return;
+            }
+            const now = new Date();
+            const isNotExpired = !coupon.expiryDate || new Date(coupon.expiryDate) > now;
+            if (!isNotExpired) {
+                res.status(400).json({ success: false, message: 'This coupon code has expired.' });
+                return;
+            }
+            const withinUsageLimit = !coupon.usageLimit || coupon.usedCount < coupon.usageLimit;
+            if (!withinUsageLimit) {
+                res.status(400).json({ success: false, message: 'This coupon has reached its maximum redemption limit.' });
+                return;
+            }
+            const meetsMinPrice = !coupon.minCoursePrice || targetItem.price >= coupon.minCoursePrice;
+            if (!meetsMinPrice) {
+                res.status(400).json({
                     success: false,
-                    message: `Requested course or test series ("${courseId}") was not found.`
+                    message: `This coupon requires a minimum course price of ₹${coupon.minCoursePrice}.`
                 });
                 return;
             }
-            if (targetItem.price > 0) {
-                let expectedPrice = targetItem.price;
-                if (couponCode) {
-                    const formattedCode = String(couponCode).trim().toUpperCase();
-                    const coupon = await Coupon.findOne({ code: formattedCode, isActive: true });
-                    if (coupon) {
-                        const isNotExpired = !coupon.expiryDate || new Date(coupon.expiryDate) > new Date();
-                        const withinUsageLimit = !coupon.usageLimit || coupon.usedCount < coupon.usageLimit;
-                        const meetsMinPrice = !coupon.minCoursePrice || targetItem.price >= coupon.minCoursePrice;
-                        const applicableList = Array.isArray(coupon.applicableCourses)
-                            ? coupon.applicableCourses.map((c) => String(c).trim()).filter(Boolean)
-                            : [];
-                        const isApplicableToCourse = applicableList.length === 0 ||
-                            applicableList.includes('ALL') ||
-                            applicableList.includes(String(courseId || '')) ||
-                            applicableList.includes(String(targetItem.slug || '')) ||
-                            applicableList.includes(String(targetItem._id || ''));
-                        if (isNotExpired && withinUsageLimit && meetsMinPrice && isApplicableToCourse) {
-                            let discount = 0;
-                            if (coupon.discountType === 'percent') {
-                                discount = (targetItem.price * coupon.discountValue) / 100;
-                                if (coupon.maxDiscountAmount) {
-                                    discount = Math.min(discount, coupon.maxDiscountAmount);
-                                }
-                            }
-                            else {
-                                discount = coupon.discountValue;
-                            }
-                            expectedPrice = Math.max(0, targetItem.price - discount);
-                        }
-                    }
+            const applicableList = Array.isArray(coupon.applicableCourses)
+                ? coupon.applicableCourses.map((c) => String(c).trim()).filter(Boolean)
+                : [];
+            const candidateIds = [cleanCourseId, targetItem._id, targetItem.slug, targetItem.id].filter(Boolean);
+            const isApplicableToCourse = applicableList.length === 0 ||
+                applicableList.includes('ALL') ||
+                candidateIds.some((cid) => applicableList.includes(cid));
+            if (!isApplicableToCourse) {
+                res.status(400).json({ success: false, message: 'This coupon is not applicable to the selected item.' });
+                return;
+            }
+            if (coupon.discountType === 'percent') {
+                discountAmount = Math.round((targetItem.price * coupon.discountValue) / 100);
+                if (coupon.maxDiscountAmount) {
+                    discountAmount = Math.min(discountAmount, coupon.maxDiscountAmount);
                 }
-                // Price manipulation guard: student cannot pay less than verified expected price
-                if (numericAmount < Math.floor(expectedPrice)) {
-                    res.status(400).json({
-                        success: false,
-                        message: `Invalid payment amount: Expected at least ₹${Math.floor(expectedPrice)} for "${targetItem.title}", but received ₹${numericAmount}. Price tampering detected.`
-                    });
-                    return;
-                }
+            }
+            else {
+                discountAmount = Math.min(coupon.discountValue, targetItem.price);
+            }
+            authoritativeAmount = Math.max(0, Math.round((targetItem.price - discountAmount) * 100) / 100);
+            reservedCouponId = coupon._id;
+        }
+        if (authoritativeAmount <= 0) {
+            res.status(400).json({
+                success: false,
+                message: 'Final payable amount must be greater than ₹0 for payment gateway checkout.'
+            });
+            return;
+        }
+        // Reject client-controlled price tampering if client sent an amount that deviates from server-computed total
+        if (amount !== undefined && amount !== null && amount !== '') {
+            const numericAmount = Number(amount);
+            if (!Number.isFinite(numericAmount) ||
+                numericAmount <= 0 ||
+                numericAmount < Math.floor(authoritativeAmount) ||
+                Math.abs(numericAmount - authoritativeAmount) > 1) {
+                res.status(400).json({
+                    success: false,
+                    message: `Invalid payment amount: Server-calculated total is ₹${authoritativeAmount} for "${targetItem.title}", but received ₹${amount}. Price tampering detected.`
+                });
+                return;
             }
         }
         const options = {
-            amount: Math.round(numericAmount * 100), // convert to paise
+            amount: Math.round(authoritativeAmount * 100), // convert server-computed total to paise
             currency: 'INR',
             receipt: `rcpt_${Date.now()}_${crypto.randomInt(100, 999)}`,
             notes: {
-                courseId: courseId || '',
-                courseTitle: courseTitle || '',
-                couponCode: couponCode ? String(couponCode).trim().toUpperCase() : '',
+                courseId: cleanCourseId,
+                courseTitle: targetItem.title,
+                couponCode: normalizedCouponCode,
+                basePrice: String(targetItem.price),
+                discountAmount: String(discountAmount),
+                finalAmount: String(authoritativeAmount),
                 studentId: req.user?._id?.toString() || 'guest'
+            }
+        };
+        // Atomically reserve coupon slot BEFORE creating Razorpay order (prevents concurrent over-redemption)
+        const effectiveEmail = (studentEmail || req.user?.email || '').trim().toLowerCase() || undefined;
+        let couponReservedAtomically = false;
+        const reservationOrderRef = `resv_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+        if (normalizedCouponCode && mongoose.connection.readyState === 1) {
+            const now = new Date();
+            const reservedCoupon = await Coupon.findOneAndUpdate({
+                code: normalizedCouponCode,
+                isActive: true,
+                $and: [
+                    { $or: [{ expiryDate: { $exists: false } }, { expiryDate: null }, { expiryDate: { $gt: now } }] },
+                    { $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }] }
+                ]
+            }, { $inc: { usedCount: 1 } }, { returnDocument: 'after' });
+            if (!reservedCoupon) {
+                res.status(409).json({
+                    success: false,
+                    message: 'This coupon has expired or reached its maximum redemption limit.'
+                });
+                return;
+            }
+            couponReservedAtomically = true;
+            reservedCouponId = reservedCoupon._id;
+            try {
+                await CouponRedemption.create({
+                    couponId: reservedCoupon._id,
+                    couponCode: normalizedCouponCode,
+                    userId: req.user?._id,
+                    studentEmail: effectiveEmail,
+                    orderId: reservationOrderRef,
+                    courseId: cleanCourseId,
+                    discountAmount,
+                    status: 'RESERVED'
+                });
+            }
+            catch (redemptionErr) {
+                await Coupon.findOneAndUpdate({ _id: reservedCoupon._id, usedCount: { $gt: 0 } }, { $inc: { usedCount: -1 } }).catch(() => { });
+                if (redemptionErr?.code === 11000) {
+                    res.status(409).json({
+                        success: false,
+                        message: 'You have already redeemed or reserved this coupon code.'
+                    });
+                    return;
+                }
+                throw redemptionErr;
+            }
+        }
+        const releaseCouponReservation = async () => {
+            if (!couponReservedAtomically)
+                return;
+            await CouponRedemption.findOneAndUpdate({ orderId: reservationOrderRef, status: 'RESERVED' }, { $set: { status: 'RELEASED' } }).catch(() => { });
+            if (reservedCouponId) {
+                await Coupon.findOneAndUpdate({ _id: reservedCouponId, usedCount: { $gt: 0 } }, { $inc: { usedCount: -1 } }).catch(() => { });
             }
         };
         let order;
@@ -108,6 +245,7 @@ export const createOrder = async (req, res) => {
             order = await razorpayInstance.orders.create(options);
         }
         catch (rzpErr) {
+            await releaseCouponReservation();
             console.error('[Razorpay Order Creation Failed]:', rzpErr.error?.description || rzpErr.message);
             res.status(502).json({
                 success: false,
@@ -115,6 +253,9 @@ export const createOrder = async (req, res) => {
                 error: rzpErr.error?.description || rzpErr.message
             });
             return;
+        }
+        if (couponReservedAtomically && order?.id) {
+            await CouponRedemption.findOneAndUpdate({ orderId: reservationOrderRef }, { $set: { orderId: order.id } }).catch(() => { });
         }
         // Persist order in MongoDB (fail fast if persistence fails so paid orders are never orphaned)
         const cleanContact = studentPhone ? studentPhone.toString().replace(/\D/g, '').slice(-10) : '';
@@ -150,9 +291,10 @@ export const createOrder = async (req, res) => {
             studentPhone: validPhone || req.user?.phone,
             parentDetails: sanitizedParent,
             address: sanitizedAddress,
-            courseId: courseId || 'general',
-            courseTitle: courseTitle || 'JEE Academic Cohort',
-            amount: Number(amount),
+            courseId: cleanCourseId,
+            courseTitle: targetItem.title,
+            quantity: parsedQuantity,
+            amount: authoritativeAmount,
             currency: 'INR',
             status: 'PENDING',
             paymentGateway: 'Razorpay',
@@ -235,6 +377,20 @@ export const verifyPayment = async (req, res) => {
             res.status(404).json({ success: false, message: 'Order record not found in system' });
             return;
         }
+        if (existingOrder.status === 'REFUNDED' || existingOrder.status === 'FAILED') {
+            res.status(400).json({
+                success: false,
+                message: `Order is in "${existingOrder.status}" state and cannot be verified for enrollment.`
+            });
+            return;
+        }
+        if (Number(existingOrder.amount || 0) <= 0) {
+            res.status(400).json({
+                success: false,
+                message: 'Invalid order amount for payment verification.'
+            });
+            return;
+        }
         if (existingOrder.userId) {
             if (!req.user || existingOrder.userId.toString() !== req.user._id.toString()) {
                 res.status(403).json({
@@ -244,8 +400,81 @@ export const verifyPayment = async (req, res) => {
                 return;
             }
         }
-        // 1. Atomically transition Order status in MongoDB to prevent race conditions with Webhooks
-        const transitionResult = await Order.findOneAndUpdate({ orderId: razorpay_order_id, status: { $ne: 'SUCCESS' } }, {
+        // Validate courseId match BEFORE any order transition or fulfillment
+        if (courseId && existingOrder.courseId && existingOrder.courseId !== 'general' && existingOrder.courseId !== courseId) {
+            res.status(400).json({
+                success: false,
+                message: 'Security violation: Course ID does not match order record'
+            });
+            return;
+        }
+        // Idempotent fast-path: if already verified with the same paymentId, return 200 without re-fulfilling
+        if (existingOrder.status === 'SUCCESS') {
+            if (existingOrder.paymentId && existingOrder.paymentId !== razorpay_payment_id) {
+                res.status(409).json({
+                    success: false,
+                    message: 'Order is already paid with a different payment reference.'
+                });
+                return;
+            }
+            res.status(200).json({
+                success: true,
+                message: 'Payment already verified and enrollment confirmed (idempotent)',
+                paymentId: existingOrder.paymentId || razorpay_payment_id,
+                order: existingOrder
+            });
+            return;
+        }
+        // Direct backend verification with Razorpay Payment Provider API (never mark paid on signature alone)
+        let providerPayment;
+        try {
+            providerPayment = await razorpayInstance.payments.fetch(String(razorpay_payment_id));
+        }
+        catch (providerErr) {
+            res.status(502).json({
+                success: false,
+                message: 'Unable to verify payment status with payment provider. Please retry.',
+                error: providerErr?.error?.description || providerErr?.message
+            });
+            return;
+        }
+        if (!providerPayment || providerPayment.id !== razorpay_payment_id) {
+            res.status(400).json({
+                success: false,
+                message: 'Payment record not found with payment provider.'
+            });
+            return;
+        }
+        if (providerPayment.order_id && providerPayment.order_id !== razorpay_order_id) {
+            res.status(400).json({
+                success: false,
+                message: 'Payment order_id mismatch with payment provider.'
+            });
+            return;
+        }
+        if (String(providerPayment.status || '').toLowerCase() !== 'captured') {
+            res.status(402).json({
+                success: false,
+                message: `Payment is not confirmed yet (provider status: ${providerPayment.status || 'unknown'}). Order will not be fulfilled until payment is captured.`
+            });
+            return;
+        }
+        const expectedPaise = Math.round(Number(existingOrder.amount || 0) * 100);
+        const providerPaise = Number(providerPayment.amount);
+        const expectedCurrency = String(existingOrder.currency || 'INR').toUpperCase();
+        const providerCurrency = String(providerPayment.currency || '').toUpperCase();
+        if (!Number.isFinite(providerPaise) ||
+            providerPaise <= 0 ||
+            providerPaise < expectedPaise - 100 ||
+            providerCurrency !== expectedCurrency) {
+            res.status(400).json({
+                success: false,
+                message: `Payment amount or currency mismatch with provider (expected ${expectedPaise} ${expectedCurrency}, got ${providerPaise} ${providerCurrency}).`
+            });
+            return;
+        }
+        // 1. Atomically transition Order status in MongoDB (only after provider confirmation)
+        const transitionResult = await Order.findOneAndUpdate({ orderId: razorpay_order_id, status: { $in: ['PENDING'] } }, {
             $set: {
                 status: 'SUCCESS',
                 paymentId: razorpay_payment_id,
@@ -254,22 +483,22 @@ export const verifyPayment = async (req, res) => {
         }, { returnDocument: 'after' });
         const becameSuccessInThisCall = Boolean(transitionResult);
         const currentOrder = transitionResult || (await Order.findOne({ orderId: razorpay_order_id })) || existingOrder;
-        // 2. Enroll user in Course (server-side verified only)
-        if (courseId && currentOrder.courseId && currentOrder.courseId !== 'general' && currentOrder.courseId !== courseId) {
-            res.status(400).json({
-                success: false,
-                message: 'Security violation: Course ID does not match order record'
-            });
-            return;
-        }
         const targetCourseId = currentOrder.courseId || courseId;
         const targetUserId = req.user?._id || currentOrder.userId;
         if (becameSuccessInThisCall && currentOrder.notes?.couponCode) {
-            await Coupon.findOneAndUpdate({
-                code: String(currentOrder.notes.couponCode).trim().toUpperCase(),
-                isActive: true,
-                $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
-            }, { $inc: { usedCount: 1 } }).catch(() => { });
+            const codeUpper = String(currentOrder.notes.couponCode).trim().toUpperCase();
+            const updatedRedemption = await CouponRedemption.findOneAndUpdate({ orderId: razorpay_order_id, couponCode: codeUpper }, { $set: { status: 'REDEEMED' } }, { returnDocument: 'after' }).catch(() => null);
+            if (!updatedRedemption) {
+                const now = new Date();
+                await Coupon.findOneAndUpdate({
+                    code: codeUpper,
+                    isActive: true,
+                    $and: [
+                        { $or: [{ expiryDate: { $exists: false } }, { expiryDate: null }, { expiryDate: { $gt: now } }] },
+                        { $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }] }
+                    ]
+                }, { $inc: { usedCount: 1 } }).catch(() => { });
+            }
         }
         if (becameSuccessInThisCall && targetCourseId && targetUserId) {
             const studentToEnroll = (req.user && typeof req.user.save === 'function')
@@ -319,19 +548,21 @@ export const verifyPayment = async (req, res) => {
             }
             await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } });
         }
-        // 3. Broadcast real-time payment success via WebSockets
-        broadcastPaymentSuccess({
-            orderId: razorpay_order_id,
-            paymentId: razorpay_payment_id,
-            courseId: targetCourseId,
-            studentName: currentOrder.studentName || req.user?.name || 'Enrolled Student',
-            studentEmail: currentOrder.studentEmail || req.user?.email || 'student@dkacademy.com',
-            amount: currentOrder.amount || 0,
-            status: 'SUCCESS',
-            timestamp: Date.now()
-        });
-        if (targetCourseId) {
-            broadcastCMSUpdated('courses', targetCourseId);
+        // 3. Broadcast real-time payment success via WebSockets only on first transition
+        if (becameSuccessInThisCall) {
+            broadcastPaymentSuccess({
+                orderId: razorpay_order_id,
+                paymentId: razorpay_payment_id,
+                courseId: targetCourseId,
+                studentName: currentOrder.studentName || req.user?.name || 'Enrolled Student',
+                studentEmail: currentOrder.studentEmail || req.user?.email || 'student@dkacademy.com',
+                amount: currentOrder.amount || 0,
+                status: 'SUCCESS',
+                timestamp: Date.now()
+            });
+            if (targetCourseId) {
+                broadcastCMSUpdated('courses', targetCourseId);
+            }
         }
         res.status(200).json({
             success: true,
@@ -413,35 +644,58 @@ export const handleRazorpayWebhook = async (req, res) => {
                 const orderId = paymentEntity?.order_id;
                 const paymentId = paymentEntity?.id;
                 if (orderId) {
-                    const existingOrder = await Order.findOne({ orderId }).lean();
-                    if (existingOrder) {
-                        const paidPaise = Number(paymentEntity?.amount);
-                        const expectedPaise = Math.round(Number(existingOrder.amount || 0) * 100);
-                        const paidCurrency = String(paymentEntity?.currency || 'INR').toUpperCase();
-                        const expectedCurrency = String(existingOrder.currency || 'INR').toUpperCase();
-                        if (expectedPaise > 0 &&
-                            Number.isFinite(paidPaise) &&
-                            paidPaise > 0 &&
-                            (paidPaise < expectedPaise - 100 || paidCurrency !== expectedCurrency)) {
-                            console.error(`[Webhook Security] Amount/currency mismatch for order ${orderId}: expected ${expectedPaise} ${expectedCurrency}, got ${paidPaise} ${paidCurrency}`);
-                            res.status(400).json({ success: false, message: 'Webhook payment amount or currency mismatch' });
-                            return;
-                        }
+                    const paymentStatus = String(paymentEntity?.status || '').toLowerCase();
+                    if (paymentStatus && paymentStatus !== 'captured') {
+                        res.status(200).json({
+                            success: true,
+                            message: `Ignored non-captured payment status (${paymentStatus}) for order ${orderId}`
+                        });
+                        return;
                     }
-                    const transitionResult = await Order.findOneAndUpdate({ orderId, status: { $ne: 'SUCCESS' } }, {
+                    const existingOrder = await Order.findOne({ orderId }).lean();
+                    if (!existingOrder) {
+                        res.status(200).json({ success: true, message: 'Webhook acknowledged: unknown order ignored' });
+                        return;
+                    }
+                    if (existingOrder.status === 'REFUNDED') {
+                        res.status(200).json({ success: true, message: 'Order already refunded; ignoring captured event' });
+                        return;
+                    }
+                    const paidPaise = Number(paymentEntity?.amount);
+                    const expectedPaise = Math.round(Number(existingOrder.amount || 0) * 100);
+                    const paidCurrency = String(paymentEntity?.currency || '').toUpperCase();
+                    const expectedCurrency = String(existingOrder.currency || 'INR').toUpperCase();
+                    if (expectedPaise > 0 &&
+                        (!Number.isFinite(paidPaise) ||
+                            paidPaise <= 0 ||
+                            paidPaise < expectedPaise - 100 ||
+                            paidCurrency !== expectedCurrency)) {
+                        console.error(`[Webhook Security] Amount/currency mismatch for order ${orderId}: expected ${expectedPaise} ${expectedCurrency}, got ${paidPaise} ${paidCurrency}`);
+                        res.status(400).json({ success: false, message: 'Webhook payment amount or currency mismatch' });
+                        return;
+                    }
+                    const transitionResult = await Order.findOneAndUpdate({ orderId, status: { $in: ['PENDING', 'FAILED'] } }, {
                         $set: {
                             status: 'SUCCESS',
                             ...(paymentId ? { paymentId } : {})
                         }
                     }, { returnDocument: 'after' });
                     const order = transitionResult || (await Order.findOne({ orderId }));
-                    // Only increment enrolment count if this webhook call successfully transitioned the order to SUCCESS
+                    // Only finalize coupon redemption if this webhook call successfully transitioned the order to SUCCESS
                     if (transitionResult && order?.notes?.couponCode) {
-                        await Coupon.findOneAndUpdate({
-                            code: String(order.notes.couponCode).trim().toUpperCase(),
-                            isActive: true,
-                            $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }]
-                        }, { $inc: { usedCount: 1 } }).catch(() => { });
+                        const codeUpper = String(order.notes.couponCode).trim().toUpperCase();
+                        const updatedRedemption = await CouponRedemption.findOneAndUpdate({ orderId, couponCode: codeUpper }, { $set: { status: 'REDEEMED' } }, { returnDocument: 'after' }).catch(() => null);
+                        if (!updatedRedemption) {
+                            const now = new Date();
+                            await Coupon.findOneAndUpdate({
+                                code: codeUpper,
+                                isActive: true,
+                                $and: [
+                                    { $or: [{ expiryDate: { $exists: false } }, { expiryDate: null }, { expiryDate: { $gt: now } }] },
+                                    { $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }] }
+                                ]
+                            }, { $inc: { usedCount: 1 } }).catch(() => { });
+                        }
                     }
                     if (transitionResult && order?.userId && order?.courseId) {
                         await User.findByIdAndUpdate(order.userId, {
@@ -463,6 +717,10 @@ export const handleRazorpayWebhook = async (req, res) => {
                 const orderId = paymentEntity?.order_id;
                 if (orderId) {
                     await Order.findOneAndUpdate({ orderId, status: { $ne: 'SUCCESS' } }, { $set: { status: 'FAILED' } });
+                    const released = await CouponRedemption.findOneAndUpdate({ orderId, status: 'RESERVED' }, { $set: { status: 'RELEASED' } }).catch(() => null);
+                    if (released?.couponId) {
+                        await Coupon.findOneAndUpdate({ _id: released.couponId, usedCount: { $gt: 0 } }, { $inc: { usedCount: -1 } }).catch(() => { });
+                    }
                 }
             }
             else if ((payload.event === 'refund.processed' || payload.event === 'refund.created') && mongoose.connection.readyState === 1) {
@@ -675,12 +933,52 @@ export const updateOrderStatus = async (req, res) => {
     try {
         const { id } = req.params;
         const { status, refundAmount } = req.body;
+        const existingOrder = await Order.findById(id);
+        if (!existingOrder) {
+            res.status(404).json({ success: false, message: 'Order not found' });
+            return;
+        }
         const updateData = {};
-        if (status)
+        if (status) {
             updateData.status = status;
-        if (refundAmount !== undefined)
-            updateData.refundAmount = Number(refundAmount);
-        const order = await Order.findByIdAndUpdate(id, updateData, { new: true });
+        }
+        if (refundAmount !== undefined) {
+            const parsedRefund = Number(refundAmount);
+            if (!Number.isFinite(parsedRefund) || parsedRefund < 0) {
+                res.status(400).json({ success: false, message: 'Refund amount must be a valid non-negative number.' });
+                return;
+            }
+            if (parsedRefund > 0 && !['SUCCESS', 'REFUNDED'].includes(existingOrder.status)) {
+                res.status(400).json({
+                    success: false,
+                    message: `Cannot issue a refund for an order in "${existingOrder.status}" status.`
+                });
+                return;
+            }
+            if (parsedRefund > Number(existingOrder.amount || 0)) {
+                res.status(400).json({
+                    success: false,
+                    message: `Refund amount (₹${parsedRefund}) cannot exceed original order amount (₹${existingOrder.amount}).`
+                });
+                return;
+            }
+            updateData.refundAmount = Math.round(parsedRefund * 100) / 100;
+        }
+        if (status === 'REFUNDED') {
+            if (!['SUCCESS', 'REFUNDED'].includes(existingOrder.status)) {
+                res.status(400).json({
+                    success: false,
+                    message: `Cannot mark a "${existingOrder.status}" order as REFUNDED.`
+                });
+                return;
+            }
+            if (updateData.refundAmount === undefined) {
+                updateData.refundAmount = existingOrder.refundAmount && existingOrder.refundAmount > 0
+                    ? existingOrder.refundAmount
+                    : existingOrder.amount;
+            }
+        }
+        const order = await Order.findByIdAndUpdate(id, updateData, { new: true, runValidators: true });
         if (!order) {
             res.status(404).json({ success: false, message: 'Order not found' });
             return;

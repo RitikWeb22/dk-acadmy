@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDoubts, createDoubt, answerDoubt, updateDoubtStatus, deleteDoubt, toggleLikeDoubt } from '../controllers/doubtController.js';
-import { protect, authorize, optionalProtect } from '../middlewares/authMiddleware.js';
+import { protect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idParamSchema } from '../middlewares/validateMiddleware.js';
 const router = Router();
 const createDoubtSchema = z
@@ -36,10 +36,10 @@ const answerDoubtSchema = z
     message: 'Answer text is required',
     path: ['answerText']
 });
-// Retrieve doubts (admin & student view)
-router.get('/', optionalProtect, getDoubts);
-// Student submits doubt (rate-limited)
-router.post('/', optionalProtect, validate({ body: createDoubtSchema }), createDoubt);
+// Retrieve doubts (authenticated student & staff view)
+router.get('/', protect, getDoubts);
+// Student submits doubt (authenticated, rate-limited)
+router.post('/', protect, validate({ body: createDoubtSchema }), createDoubt);
 // Like doubt (M-08: requires authentication to prevent spoofed userId / unbounded likedBy DoS)
 router.put('/:id/like', protect, validate({ params: idParamSchema }), toggleLikeDoubt);
 // Admin & Faculty answers doubt (broadcasts real-time Socket.IO notification to student)

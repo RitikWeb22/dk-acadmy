@@ -13,6 +13,7 @@ process.env.RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || 'rzp_test_s
 process.env.RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || 'rzp_webhook_secret_dummy';
 
 const { app } = await import('../src/app.js');
+const { signAccessToken, signHlsPlaybackToken } = await import('../src/utils/jwt.js');
 
 const startEphemeralServer = async () => {
   const server = http.createServer(app);
@@ -22,7 +23,7 @@ const startEphemeralServer = async () => {
 };
 
 const signRoleToken = (role: string, id = 'test_mock_user_1') =>
-  jwt.sign({ id, role, tv: 0 }, process.env.JWT_SECRET!, { algorithm: 'HS256', expiresIn: '1h' });
+  signAccessToken(id, role, 0);
 
 describe('Phase 2 Security Hardening — Business Logic, Paywalls, Answer Keys & RBAC', () => {
   it('C-03: LMS HLS streaming rejects regular student login JWT and cross-video playback tokens', async () => {
@@ -34,11 +35,13 @@ describe('Phase 2 Security Hardening — Business Logic, Paywalls, Answer Keys &
       assert.equal(res1.status, 403);
 
       // 2. Scoped playback token minted for video-A used against video-B
-      const wrongVideoToken = jwt.sign(
-        { purpose: 'hls_playback', studentId: 's1', videoId: 'free-video-A', sessionId: 'sess-1' },
-        process.env.JWT_SECRET!,
-        { algorithm: 'HS256', expiresIn: '15m' }
-      );
+      const wrongVideoToken = signHlsPlaybackToken({
+        studentId: 's1',
+        courseId: 'c1',
+        lectureId: 'l1',
+        videoId: 'free-video-A',
+        sessionId: 'sess-1',
+      });
       const res2 = await fetch(`${baseUrl}/api/v1/lms/stream/paid-video-B/master.m3u8?token=${encodeURIComponent(wrongVideoToken)}`);
       assert.equal(res2.status, 403);
     } finally {

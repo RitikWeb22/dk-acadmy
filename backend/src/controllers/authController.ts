@@ -1,10 +1,16 @@
 import type { Request, Response } from 'express';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import { env } from '../config/env.js';
+import {
+  signAccessToken,
+  verifyAccessToken,
+  signRefreshToken,
+  verifyRefreshToken,
+  type RefreshTokenPayload
+} from '../utils/jwt.js';
 import { User } from '../models/User.js';
 import { PhoneOtp } from '../models/PhoneOtp.js';
 import { Course } from '../models/Course.js';
@@ -12,7 +18,8 @@ import { Order } from '../models/Order.js';
 import type { AuthRequest } from '../middlewares/authMiddleware.js';
 import { broadcastStudentRegistered } from '../sockets/socket.js';
 import { generateStudentId, generateTeacherId } from '../utils/uuid.js';
-import { sendPasswordResetOtpEmail } from '../services/emailService.js';
+import { sendPasswordResetOtpEmail, sendSignupOtpEmail } from '../services/emailService.js';
+import { cacheGet, cacheSet, cacheDel } from '../config/redis.js';
 import {
   sendFast2SmsOtp,
   sendFast2SmsManagedOtp,
@@ -23,26 +30,49 @@ import {
 import { verifyFirebaseIdToken } from '../utils/firebaseVerify.js';
 import { logger } from '../config/logger.js';
 
-const generateToken = (id: string, role: string, tokenVersion = 0): string => {
-  return jwt.sign({ id, role, tv: tokenVersion, jti: uuidv4() }, env.JWT_SECRET, {
-    algorithm: 'HS256',
-    expiresIn: '7d'
-  });
+const MAX_USED_REFRESH_JTIS = 10000;
+const usedRefreshJtis = new Set<string>();
+const revokedTokenVersionFloors = new Map<string, number>();
+
+const isRefreshJtiConsumed = async (jti: string): Promise<boolean> => {
+  if (usedRefreshJtis.has(jti)) return true;
+  const cached = await cacheGet(`auth:refresh:used:${jti}`).catch(() => null);
+  return cached !== null;
 };
 
-const getAuthCookieOptions = () => {
+const consumeRefreshJti = async (jti: string): Promise<void> => {
+  if (usedRefreshJtis.size >= MAX_USED_REFRESH_JTIS) {
+    const oldest = usedRefreshJtis.values().next().value;
+    if (oldest) usedRefreshJtis.delete(oldest);
+  }
+  usedRefreshJtis.add(jti);
+  await cacheSet(`auth:refresh:used:${jti}`, '1', 7 * 24 * 60 * 60).catch(() => {});
+};
+
+const generateToken = (id: string, role: string, tokenVersion = 0): string => {
+  return signAccessToken(id, role, tokenVersion);
+};
+
+const getAuthCookieOptions = (maxAgeMs = 24 * 60 * 60 * 1000) => {
   const isProd = env.NODE_ENV === 'production';
   return {
     httpOnly: true,
     secure: isProd,
     sameSite: 'lax' as const,
     path: '/',
-    maxAge: 7 * 24 * 60 * 60 * 1000
+    maxAge: maxAgeMs
   };
 };
 
 const setSessionCookie = (res: Response, token: string, isAdmin = false): void => {
-  res.cookie(isAdmin ? 'adminToken' : 'token', token, getAuthCookieOptions());
+  res.cookie(isAdmin ? 'adminToken' : 'token', token, getAuthCookieOptions(24 * 60 * 60 * 1000));
+  try {
+    const decoded = verifyAccessToken(token);
+    const { token: refreshToken } = signRefreshToken(decoded.id, decoded.role, decoded.tv ?? 0);
+    res.cookie('refreshToken', refreshToken, getAuthCookieOptions(7 * 24 * 60 * 60 * 1000));
+  } catch {
+    // Non-fatal: access cookie already set
+  }
 };
 
 export const register = async (req: Request, res: Response): Promise<void> => {
@@ -570,13 +600,83 @@ export const logout = async (req: AuthRequest, res: Response): Promise<void> => 
 
 export const refreshSession = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    if (!req.user) {
+    const rawRefreshToken =
+      (typeof req.cookies?.refreshToken === 'string' && req.cookies.refreshToken.trim()) ||
+      (typeof req.body?.refreshToken === 'string' && req.body.refreshToken.trim()) ||
+      undefined;
+
+    let activeUser: any = req.user;
+
+    if (rawRefreshToken) {
+      let decodedRefresh: RefreshTokenPayload;
+      try {
+        decodedRefresh = verifyRefreshToken(rawRefreshToken);
+      } catch {
+        res.status(401).json({ success: false, message: 'Invalid or expired refresh token.' });
+        return;
+      }
+
+      if (await isRefreshJtiConsumed(decodedRefresh.jti)) {
+        // Refresh token replay detected: revoke all active sessions for this user
+        if (mongoose.connection.readyState === 1) {
+          await User.updateOne({ _id: decodedRefresh.id }, { $inc: { tokenVersion: 1 } }).catch(() => {});
+        }
+        const currentFloor = revokedTokenVersionFloors.get(decodedRefresh.id) ?? 0;
+        revokedTokenVersionFloors.set(decodedRefresh.id, Math.max(currentFloor, (decodedRefresh.tv ?? 0) + 1));
+
+        const clearOpts = {
+          httpOnly: true,
+          secure: env.NODE_ENV === 'production',
+          sameSite: 'lax' as const,
+          path: '/'
+        };
+        res.clearCookie('token', clearOpts);
+        res.clearCookie('adminToken', clearOpts);
+        res.clearCookie('refreshToken', clearOpts);
+
+        res.status(401).json({ success: false, message: 'Refresh token reuse detected. Session revoked.' });
+        return;
+      }
+
+      await consumeRefreshJti(decodedRefresh.jti);
+
+      if (mongoose.connection.readyState === 1) {
+        const dbUser = await User.findById(decodedRefresh.id).select('-password');
+        if (!dbUser) {
+          res.status(401).json({ success: false, message: 'Account not found.' });
+          return;
+        }
+        if ((dbUser.tokenVersion || 0) !== (decodedRefresh.tv ?? 0)) {
+          res.status(401).json({ success: false, message: 'Session has been revoked. Please log in again.' });
+          return;
+        }
+        activeUser = dbUser;
+      } else {
+        if (env.NODE_ENV !== 'test') {
+          res.status(503).json({ success: false, message: 'Authentication service unavailable.' });
+          return;
+        }
+        const minTv = revokedTokenVersionFloors.get(decodedRefresh.id) ?? 0;
+        if ((decodedRefresh.tv ?? 0) < minTv) {
+          res.status(401).json({ success: false, message: 'Session has been revoked. Please log in again.' });
+          return;
+        }
+        activeUser = req.user || {
+          _id: decodedRefresh.id,
+          id: decodedRefresh.id,
+          role: decodedRefresh.role,
+          tokenVersion: decodedRefresh.tv ?? 0,
+          name: 'Test User',
+          email: ''
+        };
+      }
+    } else if (!activeUser) {
       res.status(401).json({ success: false, message: 'Not authorized to refresh session.' });
       return;
     }
 
-    const isAdminUser = String(req.user.role || '').toUpperCase() !== 'STUDENT';
-    const token = generateToken(req.user._id.toString(), req.user.role, req.user.tokenVersion || 0);
+    const isAdminUser = String(activeUser.role || '').toUpperCase() !== 'STUDENT';
+    const token = generateToken(activeUser._id.toString(), activeUser.role, activeUser.tokenVersion || 0);
     setSessionCookie(res, token, isAdminUser);
 
     res.status(200).json({
@@ -585,14 +685,14 @@ export const refreshSession = async (req: AuthRequest, res: Response): Promise<v
       data: {
         token,
         user: {
-          id: req.user._id.toString(),
-          name: req.user.name,
-          email: req.user.email,
-          role: req.user.role,
-          phone: req.user.phone,
-          avatarUrl: req.user.avatarUrl,
-          designation: req.user.designation,
-          department: req.user.department
+          id: activeUser._id.toString(),
+          name: activeUser.name,
+          email: activeUser.email,
+          role: activeUser.role,
+          phone: activeUser.phone,
+          avatarUrl: activeUser.avatarUrl,
+          designation: activeUser.designation,
+          department: activeUser.department
         }
       }
     });
@@ -662,14 +762,14 @@ export const updateProfile = async (req: AuthRequest, res: Response): Promise<vo
       }
     }
 
+    const isStaffUser = String(req.user.role || '').toUpperCase() !== 'STUDENT';
     const allowedUpdates = [
       'name',
       'targetExam',
       'targetClass',
       'targetYear',
       'avatarUrl',
-      'designation',
-      'department',
+      ...(isStaffUser ? ['designation', 'department'] : []),
       'dob',
       'preferredLanguage',
       'city',
@@ -1038,7 +1138,14 @@ export const createStaffByAdmin = async (req: Request, res: Response): Promise<v
         : crypto.randomBytes(9).toString('base64url');
 
     const requestedRole = String(role || 'TEACHER').toUpperCase().replace(/[\s-]+/g, '_');
-    const normalizedRole = VALID_STAFF_ROLES.has(requestedRole) ? requestedRole : 'TEACHER';
+    if (!VALID_STAFF_ROLES.has(requestedRole)) {
+      res.status(400).json({
+        success: false,
+        message: `Invalid staff role "${role}"`
+      });
+      return;
+    }
+    const normalizedRole = requestedRole;
 
     const callerRole = String((req as AuthRequest).user?.role || '').toUpperCase();
     if ((normalizedRole === 'ADMIN' || normalizedRole === 'SUPER_ADMIN') && callerRole !== 'SUPER_ADMIN' && callerRole !== 'DIRECTOR') {
@@ -1105,11 +1212,16 @@ export const updateStaffPasswordByAdmin = async (req: AuthRequest, res: Response
       return;
     }
 
-    // Hierarchy check: Non-superadmins cannot modify a Super Admin's password
-    if (staff.role === 'SUPER_ADMIN' && !isSuperAdmin) {
+    // Hierarchy check: Non-superadmins cannot modify a Super Admin, Director, or another Admin's password
+    const targetRoleUpper = String(staff.role || '').toUpperCase();
+    if (
+      ['SUPER_ADMIN', 'DIRECTOR', 'ADMIN'].includes(targetRoleUpper) &&
+      !isSuperAdmin &&
+      staff._id.toString() !== req.user?._id?.toString()
+    ) {
       res.status(403).json({
         success: false,
-        message: 'Forbidden: Only a Super Admin can change another Super Admin\'s password'
+        message: 'Forbidden: Only a Super Admin can change another Admin or Super Admin password'
       });
       return;
     }
@@ -1209,11 +1321,16 @@ export const updateStaffByAdmin = async (req: AuthRequest, res: Response): Promi
       return;
     }
 
-    // Hierarchy check: Cannot edit a Super Admin unless you are a Super Admin
-    if (staff.role === 'SUPER_ADMIN' && !isSuperAdmin) {
+    // Hierarchy check: Cannot edit a Super Admin, Director, or another Admin unless you are a Super Admin
+    const targetRoleUpper = String(staff.role || '').toUpperCase();
+    if (
+      ['SUPER_ADMIN', 'DIRECTOR', 'ADMIN'].includes(targetRoleUpper) &&
+      !isSuperAdmin &&
+      staff._id.toString() !== req.user?._id?.toString()
+    ) {
       res.status(403).json({
         success: false,
-        message: 'Forbidden: Only a Super Admin can modify a Super Admin profile'
+        message: 'Forbidden: Only a Super Admin can modify an Admin or Super Admin profile'
       });
       return;
     }
@@ -1222,6 +1339,13 @@ export const updateStaffByAdmin = async (req: AuthRequest, res: Response): Promi
     if (phone) staff.phone = phone.trim();
     if (role) {
       const targetRole = String(role).toUpperCase().replace(/[\s-]+/g, '_');
+      if (!VALID_STAFF_ROLES.has(targetRole)) {
+        res.status(400).json({
+          success: false,
+          message: `Invalid staff role "${role}"`
+        });
+        return;
+      }
       if ((targetRole === 'SUPER_ADMIN' || targetRole === 'ADMIN') && !isSuperAdmin) {
         res.status(403).json({
           success: false,
@@ -1229,12 +1353,15 @@ export const updateStaffByAdmin = async (req: AuthRequest, res: Response): Promi
         });
         return;
       }
-      if (!VALID_STAFF_ROLES.has(targetRole)) {
+      if (req.user && staff._id.toString() === req.user._id.toString() && targetRole !== String(staff.role || '').toUpperCase()) {
         res.status(400).json({
           success: false,
-          message: `Invalid staff role "${role}"`
+          message: 'Operation not permitted: You cannot change your own role'
         });
         return;
+      }
+      if (targetRole !== String(staff.role || '').toUpperCase()) {
+        staff.tokenVersion = (staff.tokenVersion || 0) + 1;
       }
       staff.role = targetRole as any;
     }
@@ -1257,11 +1384,12 @@ export const deleteUserByAdmin = async (req: AuthRequest, res: Response): Promis
     const idStr = String(id || '').trim();
     const requesterRole = String(req.user?.role || '').toUpperCase();
     const isSuperAdmin = requesterRole === 'SUPER_ADMIN' || requesterRole === 'DIRECTOR';
+    const isAdminOrSuper = isSuperAdmin || requesterRole === 'ADMIN';
 
-    if (!isSuperAdmin) {
+    if (!isAdminOrSuper) {
       res.status(403).json({
         success: false,
-        message: 'Forbidden: Only a Super Admin can delete user or staff accounts'
+        message: 'Forbidden: Only an Admin or Super Admin can delete student accounts'
       });
       return;
     }
@@ -1275,6 +1403,14 @@ export const deleteUserByAdmin = async (req: AuthRequest, res: Response): Promis
 
     if (!targetUser) {
       res.status(404).json({ success: false, message: 'User not found' });
+      return;
+    }
+
+    if (String(targetUser.role || '').toUpperCase() !== 'STUDENT' && !isSuperAdmin) {
+      res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only a Super Admin can delete staff or admin accounts'
+      });
       return;
     }
 
@@ -1370,12 +1506,12 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
           : value.replace(/^(.)(.*)(@.*)$/, (_m: string, a: string, b: string, c: string) => `${a}${'*'.repeat(Math.min(b.length, 5))}${c}`);
       res.status(200).json({
         success: true,
-        message: `If an account exists for ${maskedFallback}, a 6-digit recovery OTP has been sent. Valid for 10 minutes.`,
+        message: `If an account exists for ${maskedFallback}, a 6-digit recovery OTP has been sent. Valid for 5 minutes.`,
         data: {
           channel,
           maskedTarget: maskedFallback,
           ...(channel === 'sms' ? { maskedPhone: maskedFallback } : { maskedEmail: maskedFallback }),
-          expiresInSeconds: 600
+          expiresInSeconds: 300
         }
       });
       return;
@@ -1392,7 +1528,7 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
     // Cooldown check: prevent requesting more than once every 45 seconds
     if (
       user.resetPasswordExpires &&
-      user.resetPasswordExpires.getTime() - Date.now() > 9 * 60 * 1000 + 15 * 1000
+      user.resetPasswordExpires.getTime() - Date.now() > 4 * 60 * 1000 + 15 * 1000
     ) {
       res.status(429).json({
         success: false,
@@ -1407,7 +1543,7 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
     // Hash OTP before storing in database
     const salt = await bcrypt.genSalt(10);
     const hashedOtp = await bcrypt.hash(rawOtp, salt);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes expiry
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes short-lived expiry
 
     if (channel === 'sms') {
       const managedRes = await sendFast2SmsManagedOtp(value);
@@ -1473,12 +1609,12 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
       const maskedPhone = maskIndianPhone(value);
       res.status(200).json({
         success: true,
-        message: `A 6-digit recovery OTP has been sent via SMS to ${maskedPhone}. Valid for 10 minutes.`,
+        message: `A 6-digit recovery OTP has been sent via SMS to ${maskedPhone}. Valid for 5 minutes.`,
         data: {
           channel: 'sms',
           maskedTarget: maskedPhone,
           maskedPhone,
-          expiresInSeconds: 600
+          expiresInSeconds: 300
         }
       });
       return;
@@ -1502,12 +1638,12 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
 
     res.status(200).json({
       success: true,
-      message: `A 6-digit recovery OTP has been sent to your registered email (${maskedEmail}). Valid for 10 minutes.`,
+      message: `A 6-digit recovery OTP has been sent to your registered email (${maskedEmail}). Valid for 5 minutes.`,
       data: {
         channel: 'email',
         maskedTarget: maskedEmail,
         maskedEmail,
-        expiresInSeconds: 600
+        expiresInSeconds: 300
       }
     });
   } catch (error: any) {
@@ -1594,9 +1730,24 @@ export const verifyResetOtp = async (req: Request, res: Response): Promise<void>
     } else {
       const isOtpValid = await bcrypt.compare(cleanOtp, user.resetPasswordOtp);
       if (!isOtpValid) {
-        user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
-        await user.save();
-        const remainingAttempts = 5 - user.resetPasswordAttempts;
+        const updatedUser = await User.findByIdAndUpdate(
+          user._id,
+          { $inc: { resetPasswordAttempts: 1 } },
+          { returnDocument: 'after', select: '+resetPasswordAttempts' }
+        );
+        const attempts = updatedUser?.resetPasswordAttempts || (user.resetPasswordAttempts || 0) + 1;
+        if (attempts >= 5) {
+          await User.findByIdAndUpdate(user._id, {
+            $unset: { resetPasswordOtp: 1, resetPasswordExpires: 1 },
+            $set: { resetPasswordAttempts: 0 }
+          });
+          res.status(429).json({
+            success: false,
+            message: 'Too many incorrect attempts. Recovery session cancelled. Please request a new code.'
+          });
+          return;
+        }
+        const remainingAttempts = Math.max(0, 5 - attempts);
         res.status(400).json({
           success: false,
           message: `Incorrect recovery code. ${remainingAttempts} attempt${remainingAttempts === 1 ? '' : 's'} remaining.`
@@ -1810,6 +1961,18 @@ export const resetPasswordWithFirebase = async (req: Request, res: Response): Pr
       return;
     }
 
+    const tokenDigest = crypto.createHash('sha256').update(firebaseToken).digest('hex');
+    const replayCacheKey = `fb_recovery_used:${tokenDigest}`;
+    const existingReplay =
+      usedFirebaseRecoveryTokens.has(tokenDigest) || Boolean(await cacheGet(replayCacheKey));
+    if (existingReplay) {
+      res.status(401).json({
+        success: false,
+        message: 'This verification token has already been used. Please verify your OTP again.'
+      });
+      return;
+    }
+
     let verifiedFirebase;
     try {
       verifiedFirebase = await verifyFirebaseIdToken(firebaseToken, { maxAuthAgeSeconds: 900 });
@@ -1856,6 +2019,17 @@ export const resetPasswordWithFirebase = async (req: Request, res: Response): Pr
       return;
     }
 
+    // Mark Firebase token as consumed BEFORE updating password to block concurrent replays
+    if (usedFirebaseRecoveryTokens.size >= 5000) {
+      const nowMs = Date.now();
+      for (const [k, exp] of usedFirebaseRecoveryTokens.entries()) {
+        if (exp <= nowMs) usedFirebaseRecoveryTokens.delete(k);
+        if (usedFirebaseRecoveryTokens.size < 4500) break;
+      }
+    }
+    usedFirebaseRecoveryTokens.set(tokenDigest, Date.now() + 15 * 60 * 1000);
+    await cacheSet(replayCacheKey, true, 900);
+
     user.password = finalPassword;
     user.resetPasswordOtp = undefined;
     user.resetPasswordExpires = undefined;
@@ -1864,8 +2038,10 @@ export const resetPasswordWithFirebase = async (req: Request, res: Response): Pr
     user.lockUntil = undefined;
     await user.save();
 
+    const staffRoles = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER', 'LEAD_MANAGER', 'COUNSELOR'];
+    const isStaff = staffRoles.includes(user.role);
     const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
-    setSessionCookie(res, token, false);
+    setSessionCookie(res, token, isStaff);
 
     res.status(200).json({
       success: true,
@@ -1882,6 +2058,135 @@ export const resetPasswordWithFirebase = async (req: Request, res: Response): Pr
     });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// In-memory fallback store for signup email OTPs and Firebase recovery replay protection
+const signupOtpMemoryStore = new Map<string, { hash: string; expiresAt: number; attempts: number }>();
+const usedFirebaseRecoveryTokens = new Map<string, number>();
+
+const hashSignupOtp = (otp: string): string =>
+  crypto.createHash('sha256').update(`${otp}:${env.JWT_SECRET}`).digest('hex');
+
+export const sendSignupOtp = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { name, email, phone } = req.body;
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const rawPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const emailExists = await User.findOne({ email: cleanEmail }).select('_id').lean();
+    if (emailExists) {
+      res.status(400).json({ success: false, message: 'An account already exists with this email address.' });
+      return;
+    }
+
+    if (rawPhone && rawPhone.length === 10) {
+      const phoneExists = await User.findOne({ phone: rawPhone }).select('_id').lean();
+      if (phoneExists) {
+        res.status(400).json({ success: false, message: 'An account is already registered with this phone number.' });
+        return;
+      }
+    }
+
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const payload = {
+      hash: hashSignupOtp(otp),
+      expiresAt: Date.now() + 5 * 60 * 1000,
+      attempts: 0
+    };
+
+    if (signupOtpMemoryStore.size >= 5000) {
+      const nowMs = Date.now();
+      for (const [k, v] of signupOtpMemoryStore.entries()) {
+        if (v.expiresAt <= nowMs) signupOtpMemoryStore.delete(k);
+        if (signupOtpMemoryStore.size < 4500) break;
+      }
+    }
+
+    const cacheKey = `signup_otp:${cleanEmail}`;
+    await cacheSet(cacheKey, payload, 300);
+    signupOtpMemoryStore.set(cleanEmail, payload);
+
+    const mailRes = await sendSignupOtpEmail(cleanEmail, String(name || 'Aspirant'), otp);
+    if (!mailRes.success) {
+      res.status(500).json({
+        success: false,
+        message: mailRes.error || 'Failed to send OTP email. Please try again.'
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'OTP sent to your email!',
+      deliveredVia: mailRes.deliveredVia
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message || 'Unable to send OTP.' });
+  }
+};
+
+export const verifySignupOtp = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { email, otp } = req.body;
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanOtp = String(otp || '').trim();
+
+    if (!cleanEmail || !/^\d{6}$/.test(cleanOtp)) {
+      res.status(400).json({ success: false, message: 'Please enter the 6-digit OTP sent to your email.' });
+      return;
+    }
+
+    const cacheKey = `signup_otp:${cleanEmail}`;
+    const stored = (await cacheGet(cacheKey)) || signupOtpMemoryStore.get(cleanEmail) || null;
+
+    if (!stored || Date.now() > stored.expiresAt) {
+      await cacheDel(cacheKey);
+      signupOtpMemoryStore.delete(cleanEmail);
+      res.status(400).json({ success: false, message: 'OTP has expired. Please request a new OTP.' });
+      return;
+    }
+
+    if (stored.attempts >= 5) {
+      await cacheDel(cacheKey);
+      signupOtpMemoryStore.delete(cleanEmail);
+      res.status(429).json({ success: false, message: 'Too many invalid attempts. Please request a new OTP.' });
+      return;
+    }
+
+    const expectedHash = hashSignupOtp(cleanOtp);
+    const storedBuf = Buffer.from(String(stored.hash || ''), 'hex');
+    const expectedBuf = Buffer.from(expectedHash, 'hex');
+    const isMatch = storedBuf.length === expectedBuf.length && crypto.timingSafeEqual(storedBuf, expectedBuf);
+    if (!isMatch) {
+      const updated = { ...stored, attempts: stored.attempts + 1 };
+      if (updated.attempts >= 5) {
+        await cacheDel(cacheKey);
+        signupOtpMemoryStore.delete(cleanEmail);
+        res.status(429).json({ success: false, message: 'Too many invalid attempts. Please request a new OTP.' });
+        return;
+      }
+      const ttlSec = Math.max(30, Math.ceil((stored.expiresAt - Date.now()) / 1000));
+      await cacheSet(cacheKey, updated, ttlSec);
+      signupOtpMemoryStore.set(cleanEmail, updated);
+      res.status(400).json({ success: false, message: 'Invalid OTP. Please check your email and try again.' });
+      return;
+    }
+
+    await cacheDel(cacheKey);
+    signupOtpMemoryStore.delete(cleanEmail);
+
+    res.status(200).json({
+      success: true,
+      message: 'Email OTP verified successfully!'
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message || 'OTP verification failed.' });
   }
 };
 

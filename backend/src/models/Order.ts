@@ -28,6 +28,7 @@ export interface IOrder extends Document {
   address?: IOrderAddress;
   courseId: string;
   courseTitle: string;
+  quantity: number;
   amount: number;
   currency: string;
   status: 'SUCCESS' | 'PENDING' | 'FAILED' | 'REFUNDED';
@@ -63,6 +64,17 @@ const orderSchema = new Schema<IOrder>(
     },
     courseId: { type: String, required: true, index: true },
     courseTitle: { type: String, required: true },
+    quantity: {
+      type: Number,
+      required: true,
+      default: 1,
+      min: [1, 'Quantity must be at least 1'],
+      max: [1, 'Quantity cannot exceed 1 per enrollment order'],
+      validate: {
+        validator: Number.isInteger,
+        message: 'Quantity must be a positive integer'
+      }
+    },
     amount: { type: Number, required: true, min: 0 },
     currency: { type: String, default: 'INR' },
     status: {
@@ -71,7 +83,22 @@ const orderSchema = new Schema<IOrder>(
       default: 'PENDING',
       index: true
     },
-    refundAmount: { type: Number, default: 0 },
+    refundAmount: {
+      type: Number,
+      default: 0,
+      min: [0, 'Refund amount cannot be negative'],
+      validate: {
+        validator: function (this: any, val: number) {
+          if (val === undefined || val === null) return true;
+          if (!Number.isFinite(val) || val < 0) return false;
+          if (typeof this.amount === 'number') {
+            return val <= this.amount;
+          }
+          return true;
+        },
+        message: 'Refund amount cannot exceed the original order amount'
+      }
+    },
     paymentGateway: { type: String, enum: ['Razorpay', 'Direct', 'Manual'], default: 'Razorpay' },
     notes: { type: Schema.Types.Mixed }
   },

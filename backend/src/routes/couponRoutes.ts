@@ -33,6 +33,7 @@ const validateCouponSchema = z
   .object({
     code: z.string().trim().min(1),
     coursePrice: z.number().min(0).optional(),
+    courseId: z.string().trim().optional(),
     apply: z.boolean().optional()
   })
   .strict();

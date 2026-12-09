@@ -1,6 +1,5 @@
 import rateLimit from 'express-rate-limit';
-import jwt from 'jsonwebtoken';
-import { env } from '../config/env.js';
+import { verifyAccessToken } from '../utils/jwt.js';
 /**
  * Global API Rate Limiter
  * Restricts excessive automated traffic, API scanning, and brute force flooding.
@@ -16,7 +15,7 @@ export const globalApiLimiter = rateLimit({
         if (auth && auth.startsWith('Bearer ')) {
             try {
                 const token = auth.split(' ')[1];
-                const decoded = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] });
+                const decoded = verifyAccessToken(token);
                 const role = String(decoded?.role || '').toUpperCase();
                 if (['SUPER_ADMIN', 'ADMIN', 'DIRECTOR'].includes(role)) {
                     return true;

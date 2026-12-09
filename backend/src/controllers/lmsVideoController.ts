@@ -7,14 +7,11 @@ import { WatchProgress } from '../models/WatchProgress.js';
 import { PlaybackSession } from '../models/PlaybackSession.js';
 import { User } from '../models/User.js';
 import { videoTranscodeService } from '../services/videoTranscodeService.js';
-import jwt from 'jsonwebtoken';
 import path from 'path';
 import fs from 'fs';
 import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
-import { env } from '../config/env.js';
-
-const JWT_SECRET = env.JWT_SECRET;
+import { signHlsPlaybackToken, verifyHlsPlaybackToken } from '../utils/jwt.js';
 
 // Input validation schemas using zod
 export const uploadMetadataSchema = z.object({
@@ -40,6 +37,12 @@ export const watchProgressSchema = z.object({
   videoId: z.string().optional(),
   positionSeconds: z.number().min(0),
   durationSeconds: z.number().min(0)
+});
+
+export const lectureNotesSchema = z.object({
+  courseId: z.string().min(1),
+  lectureId: z.string().min(1),
+  notes: z.string().max(50000, 'Notes exceed maximum length')
 });
 
 
@@ -359,17 +362,14 @@ export const lmsVideoController = {
       });
 
       // Feature B: Short-lived Playback Token (15 minutes expiry, scoped to videoId & PlaybackSession)
-      const tokenPayload = {
-        purpose: 'hls_playback',
+      const playbackToken = signHlsPlaybackToken({
         studentId: user._id.toString(),
         email: user.email,
         courseId,
         lectureId,
         videoId: videoId || '',
         sessionId
-      };
-
-      const playbackToken = jwt.sign(tokenPayload, JWT_SECRET, { algorithm: 'HS256', expiresIn: '15m' });
+      });
 
       // Unmasked user email for forensic anti-piracy dynamic watermark (Feature C)
       const watermarkEmail = user.email || user.phone || 'student@dkacademyjee.com';
@@ -401,9 +401,9 @@ export const lmsVideoController = {
         return;
       }
 
-      let decoded: any;
+      let decoded: ReturnType<typeof verifyHlsPlaybackToken>;
       try {
-        decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+        decoded = verifyHlsPlaybackToken(token);
       } catch {
         res.status(403).json({ success: false, message: 'Forbidden: Playback token expired or invalid' });
         return;
@@ -411,7 +411,6 @@ export const lmsVideoController = {
 
       // Security (C-03): Enforce scoped HLS playback token bound to requested videoId and active PlaybackSession
       if (
-        decoded?.purpose !== 'hls_playback' ||
         !decoded?.sessionId ||
         !decoded?.videoId ||
         String(decoded.videoId) !== vId
@@ -469,16 +468,15 @@ export const lmsVideoController = {
         return;
       }
 
-      let decoded: any;
+      let decoded: ReturnType<typeof verifyHlsPlaybackToken>;
       try {
-        decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+        decoded = verifyHlsPlaybackToken(token);
       } catch {
         res.status(403).json({ success: false, message: 'Forbidden: Playback token expired or invalid' });
         return;
       }
 
       if (
-        decoded?.purpose !== 'hls_playback' ||
         !decoded?.sessionId ||
         !decoded?.videoId ||
         String(decoded.videoId) !== vId
@@ -534,16 +532,15 @@ export const lmsVideoController = {
         return;
       }
 
-      let decoded: any;
+      let decoded: ReturnType<typeof verifyHlsPlaybackToken>;
       try {
-        decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+        decoded = verifyHlsPlaybackToken(token);
       } catch {
         res.status(403).json({ success: false, message: 'Forbidden: Segment authorization expired' });
         return;
       }
 
       if (
-        decoded?.purpose !== 'hls_playback' ||
         !decoded?.sessionId ||
         !decoded?.videoId ||
         String(decoded.videoId) !== vId
@@ -639,6 +636,26 @@ export const lmsVideoController = {
       }
 
       const { courseId, lectureId, videoId, positionSeconds, durationSeconds } = parseResult.data;
+      const roleUpper = String(user.role || '').toUpperCase();
+      const isStaff = ['ADMIN', 'SUPER_ADMIN', 'CMS_MANAGER', 'LEAD_MANAGER', 'TEACHER', 'DIRECTOR'].includes(roleUpper);
+      if (!isStaff) {
+        const cQuery = mongoose.Types.ObjectId.isValid(courseId)
+          ? { $or: [{ _id: courseId }, { slug: courseId }] }
+          : { slug: courseId };
+        const course = await Course.findOne(cQuery).lean().catch(() => null);
+        if (course && Number(course.price) > 0 && !(course as any).isFree) {
+          const enrolled = (user.enrolledCourses || []).some(
+            (cId: any) => String(cId) === courseId || String(cId) === String(course._id) || String(cId) === course.slug || String(cId) === 'all-access'
+          );
+          const isFreeLec = (course.curriculumSections || []).some((sec: any) =>
+            (sec.lectures || []).some((l: any) => l.id === lectureId && (l.isFreePreview || l.isFree || l.isPreview))
+          );
+          if (!enrolled && !isFreeLec) {
+            res.status(403).json({ success: false, message: 'Enrollment required to update progress for this course' });
+            return;
+          }
+        }
+      }
       const percentage = durationSeconds > 0 ? Math.min(100, Math.round((positionSeconds / durationSeconds) * 100)) : 0;
       const isCompleted = percentage >= 90;
 
@@ -675,6 +692,25 @@ export const lmsVideoController = {
       if (!user) {
         res.status(401).json({ success: false, message: 'Unauthorized' });
         return;
+      }
+
+      const roleUpper = String(user.role || '').toUpperCase();
+      const isStaff = ['ADMIN', 'SUPER_ADMIN', 'CMS_MANAGER', 'LEAD_MANAGER', 'TEACHER', 'DIRECTOR'].includes(roleUpper);
+      if (!isStaff) {
+        const cIdStr = String(courseId);
+        const cQuery = mongoose.Types.ObjectId.isValid(cIdStr)
+          ? { $or: [{ _id: cIdStr }, { slug: cIdStr }] }
+          : { slug: cIdStr };
+        const course = await Course.findOne(cQuery).select('_id slug price isFree').lean().catch(() => null);
+        if (course && Number(course.price) > 0 && !(course as any).isFree) {
+          const enrolled = (user.enrolledCourses || []).some(
+            (cId: any) => String(cId) === cIdStr || String(cId) === String(course._id) || String(cId) === course.slug || String(cId) === 'all-access'
+          );
+          if (!enrolled) {
+            res.status(403).json({ success: false, message: 'Enrollment required to access progress for this course' });
+            return;
+          }
+        }
       }
 
       const progressRecords = await WatchProgress.find({ studentId: user._id, courseId });
@@ -740,6 +776,97 @@ export const lmsVideoController = {
       res.status(200).json({ success: true, message: 'Playback session revoked successfully' });
     } catch (error: any) {
       res.status(500).json({ success: false, message: error.message });
+    }
+  },
+
+  // 13. Get Student Lecture Notes (MongoDB Persistence)
+  getLectureNotes: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ success: false, message: 'Authentication required' });
+        return;
+      }
+      const courseId = String(req.params.courseId || '');
+      const lectureId = String(req.params.lectureId || '');
+      if (!courseId || !lectureId) {
+        res.status(400).json({ success: false, message: 'Course ID and Lecture ID are required' });
+        return;
+      }
+      const doc = await WatchProgress.findOne({
+        studentId: req.user._id,
+        courseId,
+        lectureId
+      }).select('notes notesUpdatedAt');
+
+      res.status(200).json({
+        success: true,
+        data: {
+          notes: doc?.notes || '',
+          notesUpdatedAt: doc?.notesUpdatedAt || null
+        }
+      });
+    } catch (error: any) {
+      res.status(500).json({ success: false, message: error.message || 'Failed to load lecture notes' });
+    }
+  },
+
+  // 14. Save Student Lecture Notes (MongoDB Persistence)
+  saveLectureNotes: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ success: false, message: 'Authentication required' });
+        return;
+      }
+      const parseResult = lectureNotesSchema.safeParse(req.body);
+      if (!parseResult.success) {
+        res.status(400).json({ success: false, message: parseResult.error.issues[0].message });
+        return;
+      }
+      const { courseId, lectureId, notes } = parseResult.data;
+      const roleUpper = String(req.user.role || '').toUpperCase();
+      const isStaff = ['ADMIN', 'SUPER_ADMIN', 'CMS_MANAGER', 'LEAD_MANAGER', 'TEACHER', 'DIRECTOR'].includes(roleUpper);
+      if (!isStaff) {
+        const cQuery = mongoose.Types.ObjectId.isValid(courseId)
+          ? { $or: [{ _id: courseId }, { slug: courseId }] }
+          : { slug: courseId };
+        const course = await Course.findOne(cQuery).lean().catch(() => null);
+        if (course && Number(course.price) > 0 && !(course as any).isFree) {
+          const enrolled = (req.user.enrolledCourses || []).some(
+            (cId: any) => String(cId) === courseId || String(cId) === String(course._id) || String(cId) === course.slug || String(cId) === 'all-access'
+          );
+          const isFreeLec = (course.curriculumSections || []).some((sec: any) =>
+            (sec.lectures || []).some((l: any) => l.id === lectureId && (l.isFreePreview || l.isFree || l.isPreview))
+          );
+          if (!enrolled && !isFreeLec) {
+            res.status(403).json({ success: false, message: 'Enrollment required to save notes for this course' });
+            return;
+          }
+        }
+      }
+      const now = new Date();
+
+      await WatchProgress.findOneAndUpdate(
+        { studentId: req.user._id, courseId, lectureId },
+        {
+          $set: { notes, notesUpdatedAt: now },
+          $setOnInsert: {
+            lastPositionSeconds: 0,
+            totalDurationSeconds: 0,
+            percentageWatched: 0,
+            isCompleted: false,
+            lastWatchedAt: now,
+            watchHistoryCount: 0
+          }
+        },
+        { upsert: true, new: true }
+      );
+
+      res.status(200).json({
+        success: true,
+        data: { notes, notesUpdatedAt: now }
+      });
+    } catch (error: any) {
+      res.status(500).json({ success: false, message: error.message || 'Failed to save lecture notes' });
     }
   }
 };

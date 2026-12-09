@@ -89,14 +89,14 @@ export const getAllLeads = async (req, res) => {
     try {
         const { search, status, priority, source, page = 1, limit = 50 } = req.query;
         const queryFilter = {};
-        if (status && status !== 'All') {
-            queryFilter.status = status;
+        if (typeof status === 'string' && status && status !== 'All') {
+            queryFilter.status = status.trim();
         }
-        if (priority && priority !== 'All') {
-            queryFilter.priority = priority;
+        if (typeof priority === 'string' && priority && priority !== 'All') {
+            queryFilter.priority = priority.trim();
         }
-        if (source && source !== 'All') {
-            queryFilter.source = source;
+        if (typeof source === 'string' && source && source !== 'All') {
+            queryFilter.source = source.trim();
         }
         if (search && typeof search === 'string' && search.trim()) {
             const s = escapeRegex(search.trim());

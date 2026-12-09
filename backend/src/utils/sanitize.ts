@@ -2,8 +2,10 @@
  * Sanitize utilities for input handling, regex escaping, and bounded pagination.
  */
 
-export const escapeRegex = (str: string): string => {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const escapeRegex = (str: string, maxLen = 120): string => {
+  return String(str || '')
+    .slice(0, maxLen)
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 };
 
 export const getPagination = (page?: any, limit?: any, defaultLimit = 20, maxLimit = 100) => {

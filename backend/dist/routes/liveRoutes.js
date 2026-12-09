@@ -26,10 +26,10 @@ const createSessionSchema = z
     .strict();
 // 1. Role-based LiveKit Token Generator
 router.post('/token', aiActionLimiter, optionalProtect, validate({ body: tokenSchema }), getLiveToken);
-// 2. Live Session Management
-router.get('/sessions', getLiveSessions);
+// 2. Live Session Management (Protected)
+router.get('/sessions', protect, getLiveSessions);
 router.post('/sessions', protect, authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER'), validate({ body: createSessionSchema }), startLiveSession);
-router.get('/sessions/:roomId', getLiveSessionById);
+router.get('/sessions/:roomId', protect, getLiveSessionById);
 router.post('/sessions/:roomId/end', protect, authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER'), endLiveSession);
 router.put('/sessions/:roomId/end', protect, authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER'), endLiveSession);
 // 3. Course Lecture Live Class Controls

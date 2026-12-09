@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 540" fill="none" role="img" aria-label="DK Academy">
+  <defs>
+    <linearGradient id="dkGoldArc" x1="120" y1="20" x2="480" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="50%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#FBBF24" />
+    </linearGradient>
+    <linearGradient id="dkBookBlue" x1="0" y1="220" x2="600" y2="410" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="50%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+  </defs>
+
+  <!-- Golden Top Arch -->
+  <path
+    d="M 114 216 A 186 186 0 1 1 486 216"
+    stroke="url(#dkGoldArc)"
+    stroke-width="32"
+    stroke-linecap="butt"
+    fill="none"
+  />
+
+  <!-- DK Serif Monogram -->
+  <text
+    x="300"
+    y="214"
+    text-anchor="middle"
+    font-family="Georgia, 'Times New Roman', serif"
+    font-weight="700"
+    font-size="148"
+    letter-spacing="6"
+    fill="#F8FAFC"
+    stroke="#0F172A"
+    stroke-width="4"
+    paint-order="stroke fill"
+  >DK</text>
+
+  <!-- Open Book Left Wings (3 layers) -->
+  <path d="M 96 222 C 165 224, 224 244, 266 286 L 246 300 C 204 282, 162 280, 118 286 Z" fill="url(#dkBookBlue)" />
+  <path d="M 24 306 C 110 296, 185 300, 240 318 L 260 344 C 194 330, 126 328, 56 334 Z" fill="url(#dkBookBlue)" />
+  <path d="M 2 354 C 116 350, 220 352, 286 388 L 282 418 L 100 418 Z" fill="url(#dkBookBlue)" />
+
+  <!-- Open Book Right Wings (3 layers) -->
+  <path d="M 504 222 C 435 224, 376 244, 334 286 L 354 300 C 396 282, 438 280, 482 286 Z" fill="url(#dkBookBlue)" />
+  <path d="M 576 306 C 490 296, 415 300, 360 318 L 340 344 C 406 330, 474 328, 544 334 Z" fill="url(#dkBookBlue)" />
+  <path d="M 598 354 C 484 350, 380 352, 314 388 L 318 418 L 500 418 Z" fill="url(#dkBookBlue)" />
+
+  <!-- Center Fountain Pen Nib -->
+  <path
+    d="M 274 232 L 300 256 L 326 232 C 326 274, 334 304, 348 326 L 308 394 A 8 8 0 0 1 292 394 L 252 326 C 266 304, 274 274, 274 232 Z"
+    fill="#F8FAFC"
+    stroke="#090D16"
+    stroke-width="6"
+    stroke-linejoin="round"
+  />
+  <!-- Pen Nib Slit & Gold Breather Hole -->
+  <line x1="300" y1="326" x2="300" y2="394" stroke="#090D16" stroke-width="3.5" stroke-linecap="round" />
+  <circle cx="300" cy="316" r="10" fill="#FBBF24" />
+
+  <!-- ACADEMY Wordmark -->
+  <text
+    x="300"
+    y="482"
+    text-anchor="middle"
+    font-family="Georgia, 'Times New Roman', serif"
+    font-weight="700"
+    font-size="68"
+    letter-spacing="12"
+    fill="#F8FAFC"
+  >ACADEMY</text>
+</svg>

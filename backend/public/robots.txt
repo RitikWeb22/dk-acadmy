@@ -1,0 +1,14 @@
+User-agent: *
+Allow: /
+
+Disallow: /admin
+Disallow: /admin-login
+Disallow: /dashboard
+Disallow: /profile
+Disallow: /payment
+Disallow: /learn
+Disallow: /live
+Disallow: /notifications
+Disallow: /api/
+
+Sitemap: https://dkacademyjee.com/sitemap.xml

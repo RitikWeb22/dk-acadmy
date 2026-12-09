@@ -20,8 +20,10 @@ import { getGeminiConfig, updateGeminiConfig } from '../controllers/aiFormatCont
 import mongoose from 'mongoose';
 import os from 'os';
 import { getMongoPoolMetrics } from '../config/db.js';
-import { optionalProtect, protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, authorize, denyByDefaultApiGate } from '../middlewares/authMiddleware.js';
 const router = Router();
+// Deny-by-default access control gate: every endpoint not in PUBLIC_API_ALLOWLIST requires valid authentication
+router.use(denyByDefaultApiGate);
 // Standard Health Check
 router.get('/health', (req, res) => {
     res.status(200).json({
@@ -58,8 +60,8 @@ router.get('/health/readiness', (req, res) => {
         });
     }
 });
-// Operational & Cluster Metrics Endpoint (Sanitized for public; full diagnostics for admins)
-router.get('/health/metrics', optionalProtect, (req, res) => {
+// Operational & Cluster Metrics Endpoint (Restricted to verified administrators)
+router.get('/health/metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', 'DIRECTOR'), (req, res) => {
     const mem = process.memoryUsage();
     const pool = getMongoPoolMetrics();
     const rawRole = String(req.user?.role || '').toUpperCase();

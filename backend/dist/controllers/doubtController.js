@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { Doubt } from '../models/Doubt.js';
+import { Course } from '../models/Course.js';
 import { broadcastDoubtAnswered, broadcastNewDoubt } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
 /**
@@ -9,14 +10,14 @@ export const getDoubts = async (req, res) => {
     try {
         const { status, subject, courseId, search, page = 1, limit = 50 } = req.query;
         const filter = {};
-        if (status && status !== 'ALL') {
-            filter.status = status;
+        if (typeof status === 'string' && status && status !== 'ALL') {
+            filter.status = status.trim();
         }
-        if (subject && subject !== 'ALL') {
-            filter.subject = subject;
+        if (typeof subject === 'string' && subject && subject !== 'ALL') {
+            filter.subject = subject.trim();
         }
-        if (courseId && courseId !== 'ALL') {
-            filter.courseId = courseId;
+        if (typeof courseId === 'string' && courseId && courseId !== 'ALL') {
+            filter.courseId = courseId.trim();
         }
         if (search) {
             const q = escapeRegex(String(search).trim());
@@ -30,7 +31,31 @@ export const getDoubts = async (req, res) => {
         }
         const { page: safePage, limit: safeLimit, skip } = getPagination(page, limit, 50, 100);
         const requesterRole = String(req.user?.role || '').toUpperCase();
-        const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'COUNSELOR', 'CMS_MANAGER', 'LEAD_MANAGER'].includes(requesterRole);
+        const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'COUNSELOR', 'CMS_MANAGER', 'LEAD_MANAGER', 'DIRECTOR'].includes(requesterRole);
+        if (!req.user) {
+            res.status(401).json({ success: false, message: 'Authentication required to view doubts.' });
+            return;
+        }
+        if (!isStaff) {
+            const enrolledIds = (req.user.enrolledCourses || []).map((c) => typeof c === 'string' ? c : c?.courseId || c?.id || String(c)).filter(Boolean);
+            // Object-level authorization: students can only read their own doubts or doubts in courses they are enrolled in (or free courses)
+            const freeCourses = await Course.find({ $or: [{ price: 0 }, { isFree: true }] })
+                .select('_id slug')
+                .lean()
+                .catch(() => []);
+            const allowedCourseIds = new Set(enrolledIds);
+            for (const fc of freeCourses) {
+                if (fc._id)
+                    allowedCourseIds.add(String(fc._id));
+                if (fc.slug)
+                    allowedCourseIds.add(String(fc.slug));
+            }
+            const ownerClauses = [{ studentId: req.user._id }];
+            if (allowedCourseIds.size > 0) {
+                ownerClauses.push({ courseId: { $in: Array.from(allowedCourseIds) } });
+            }
+            filter.$and = filter.$and ? [...filter.$and, { $or: ownerClauses }] : [{ $or: ownerClauses }];
+        }
         const query = Doubt.find(filter)
             .sort({ createdAt: -1 })
             .skip(skip)
@@ -65,12 +90,20 @@ export const createDoubt = async (req, res) => {
             res.status(400).json({ success: false, message: 'Course and question are required' });
             return;
         }
+        if (!req.user) {
+            res.status(401).json({ success: false, message: 'Authentication required to submit a doubt' });
+            return;
+        }
+        const requesterRole = String(req.user.role || '').toUpperCase();
+        const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'COUNSELOR', 'CMS_MANAGER', 'LEAD_MANAGER', 'DIRECTOR'].includes(requesterRole);
         const resolvedTopic = (doubtTitle || topic || 'Concept Query').trim();
         const doubt = await Doubt.create({
-            studentId: req.user?._id,
-            studentName: studentName || req.user?.name || 'JEE Aspirant',
-            studentEmail: studentEmail || req.user?.email || '',
-            studentPhone: (studentPhone && !studentPhone.includes('8287384970')) ? studentPhone : (req.user?.phone && !req.user.phone.includes('8287384970') ? req.user.phone : ''),
+            studentId: req.user._id,
+            studentName: isStaff ? (studentName || req.user.name || 'JEE Aspirant') : (req.user.name || studentName || 'JEE Aspirant'),
+            studentEmail: isStaff ? (studentEmail || req.user.email || '') : (req.user.email || ''),
+            studentPhone: isStaff
+                ? ((studentPhone && !studentPhone.includes('8287384970')) ? studentPhone : (req.user.phone && !req.user.phone.includes('8287384970') ? req.user.phone : ''))
+                : (req.user.phone && !req.user.phone.includes('8287384970') ? req.user.phone : ''),
             courseId,
             courseTitle: courseTitle || 'JEE Ultimate Pinnacle',
             subject: ['Physics', 'Chemistry', 'Mathematics', 'General'].includes(subject) ? subject : 'Mathematics',
@@ -188,6 +221,25 @@ export const toggleLikeDoubt = async (req, res) => {
         if (!doubt) {
             res.status(404).json({ success: false, message: 'Doubt not found' });
             return;
+        }
+        const requesterRole = String(req.user?.role || '').toUpperCase();
+        const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'COUNSELOR', 'CMS_MANAGER', 'LEAD_MANAGER', 'DIRECTOR'].includes(requesterRole);
+        if (!isStaff && doubt.studentId?.toString() !== userId) {
+            const enrolledSet = new Set((req.user?.enrolledCourses || []).map((c) => typeof c === 'string' ? c : c?.courseId || c?.id || String(c)));
+            let hasCourseAccess = enrolledSet.has('all-access') || (doubt.courseId ? enrolledSet.has(String(doubt.courseId)) : false);
+            if (!hasCourseAccess && doubt.courseId) {
+                const courseQuery = mongoose.Types.ObjectId.isValid(String(doubt.courseId))
+                    ? { $or: [{ _id: doubt.courseId }, { slug: doubt.courseId }] }
+                    : { slug: doubt.courseId };
+                const course = await Course.findOne(courseQuery).select('price isFree').lean().catch(() => null);
+                if (course && (Number(course.price) === 0 || course.isFree === true)) {
+                    hasCourseAccess = true;
+                }
+            }
+            if (!hasCourseAccess) {
+                res.status(403).json({ success: false, message: 'Forbidden: Enrollment required to interact with this course doubt.' });
+                return;
+            }
         }
         if (!doubt.likedBy) {
             doubt.likedBy = [];

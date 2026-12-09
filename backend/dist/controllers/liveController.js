@@ -254,29 +254,36 @@ export const getLiveSessions = async (req, res) => {
         if (batchId && batchId !== 'all') {
             query.$or = [{ batchId }, { batchId: 'all' }];
         }
-        let sessions = await LiveSession.find(query).sort({ status: -1, startedAt: -1, createdAt: -1 });
-        // If no session exists in database yet, auto-seed a default active DK Sir Live Session
-        if (sessions.length === 0) {
-            const defaultSession = await LiveSession.create({
-                roomId: 'dk-jee-math-mastery-live',
-                title: 'JEE 2027 Advanced Math & Calculus Mastery: 20-30s Inspection Tricks',
-                subject: 'Mathematics',
-                topic: 'Definite Integrals & Straight Lines Speed Shortcuts',
-                batchId: 'jee-main-advanced-2yr-ultimate',
-                batchName: 'JEE Main & Advanced 2-Year Ultimate Batch (2026–2028)',
-                teacherId: 'teacher_dk_sir',
-                teacherName: 'Dharmendra Kumar (DK Sir)',
-                status: 'LIVE',
-                startedAt: new Date(),
-                participantCount: 42,
-                description: 'Interactive classroom broadcast with direct 1080p stream, audio analysis, and live real-time student doubt resolution queue.'
-            });
-            sessions = [defaultSession];
+        const authUser = req.user;
+        if (!authUser) {
+            res.status(401).json({ success: false, message: 'Authentication required to view live sessions' });
+            return;
         }
+        const authRole = String(authUser.role || '').toUpperCase();
+        const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER', 'FACULTY', 'DIRECTOR'].includes(authRole);
+        const sessions = await LiveSession.find(query).sort({ status: -1, startedAt: -1, createdAt: -1 }).lean();
+        const enrolledSet = new Set((authUser.enrolledCourses || []).map((c) => typeof c === 'string' ? c : c?.courseId || c?.id || String(c)));
+        const safeSessions = isStaff
+            ? sessions
+            : sessions.map((sess) => {
+                const isFreeOrPublic = sess.batchId === 'all' || sess.batchId === 'free-demo' || sess.batchId === 'public';
+                const isEnrolled = enrolledSet.has('all-access') ||
+                    (sess.batchId && enrolledSet.has(String(sess.batchId))) ||
+                    (sess.courseId && enrolledSet.has(String(sess.courseId))) ||
+                    (sess.courseSlug && enrolledSet.has(String(sess.courseSlug)));
+                const sanitized = { ...sess };
+                delete sanitized.bannedChatUserIds;
+                if (!isFreeOrPublic && !isEnrolled) {
+                    delete sanitized.streamUrl;
+                    delete sanitized.recordingUrl;
+                    sanitized.isLocked = true;
+                }
+                return sanitized;
+            });
         res.status(200).json({
             success: true,
-            count: sessions.length,
-            data: sessions
+            count: safeSessions.length,
+            data: safeSessions
         });
     }
     catch (error) {
@@ -383,10 +390,36 @@ export const endLiveSession = async (req, res) => {
  */
 export const getLiveSessionById = async (req, res) => {
     try {
+        const authUser = req.user;
+        if (!authUser) {
+            res.status(401).json({ success: false, message: 'Authentication required to view live session details' });
+            return;
+        }
         const roomId = String(req.params.roomId || '').trim();
-        const session = await LiveSession.findOne({ roomId });
+        const session = await LiveSession.findOne({ roomId }).lean();
         if (!session) {
             res.status(404).json({ success: false, message: 'Session not found' });
+            return;
+        }
+        const authRole = String(authUser.role || '').toUpperCase();
+        const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER', 'FACULTY', 'DIRECTOR'].includes(authRole);
+        if (!isStaff) {
+            const isFreeOrPublic = session.batchId === 'all' || session.batchId === 'free-demo' || session.batchId === 'public';
+            const enrolledSet = new Set((authUser.enrolledCourses || []).map((c) => typeof c === 'string' ? c : c?.courseId || c?.id || String(c)));
+            const isEnrolled = enrolledSet.has('all-access') ||
+                (session.batchId && enrolledSet.has(String(session.batchId))) ||
+                (session.courseId && enrolledSet.has(String(session.courseId))) ||
+                (session.courseSlug && enrolledSet.has(String(session.courseSlug)));
+            if (!isFreeOrPublic && !isEnrolled) {
+                res.status(403).json({
+                    success: false,
+                    message: 'Access denied: Enrollment required to access this live session.'
+                });
+                return;
+            }
+            const safeSession = { ...session };
+            delete safeSession.bannedChatUserIds;
+            res.status(200).json({ success: true, data: safeSession });
             return;
         }
         res.status(200).json({ success: true, data: session });
@@ -691,17 +724,31 @@ export const getCourseLiveStatuses = async (req, res) => {
             ],
             status: 'LIVE'
         }).lean();
+        const authUser = req.user;
+        const authRole = String(authUser?.role || '').toUpperCase();
+        const isStaff = Boolean(authUser && ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER', 'FACULTY', 'DIRECTOR'].includes(authRole));
+        const isFreeCourse = Boolean(course && (Number(course.price) === 0 || course.isFree === true));
+        const enrolledSet = new Set((authUser?.enrolledCourses || []).map((c) => typeof c === 'string' ? c : c?.courseId || c?.id || String(c)));
+        const isEnrolled = Boolean(authUser &&
+            (isFreeCourse ||
+                enrolledSet.has('all-access') ||
+                candidateIds.some((cid) => enrolledSet.has(String(cid)))));
         const statusMap = {};
+        const freeLectureIds = new Set();
         if (course) {
             const collectLectures = (lecs = []) => {
                 lecs.forEach((lec) => {
                     if (lec && (lec.lessonType === 'live_class' || lec.isLiveClass)) {
+                        const isFreeLec = Boolean((lec.isFree || lec.isFreePreview || lec.isPreview) && lec.isLocked !== true);
+                        if (isFreeLec)
+                            freeLectureIds.add(String(lec.id));
+                        const canViewStream = isStaff || isEnrolled || isFreeLec;
                         statusMap[lec.id] = {
                             lectureId: lec.id,
                             roomId: lec.liveRoomId || '',
                             liveStatus: lec.liveStatus || 'scheduled',
                             liveMode: lec.liveMode || 'livekit',
-                            streamUrl: lec.liveStreamUrl || '',
+                            streamUrl: canViewStream ? (lec.liveStreamUrl || '') : '',
                             liveScheduledAt: lec.liveScheduledAt || '',
                             startedAt: lec.liveStartedAt || ''
                         };
@@ -711,23 +758,34 @@ export const getCourseLiveStatuses = async (req, res) => {
             (course.curriculumSections || []).forEach((s) => collectLectures(s.lectures));
             (course.curriculumSubjects || []).forEach((subj) => (subj.units || []).forEach((u) => (u.chapters || []).forEach((c) => collectLectures(c.lectures))));
         }
-        activeSessions.forEach((sess) => {
+        const sanitizedActiveSessions = activeSessions.map((sess) => {
+            const isFreeLec = Boolean(sess.lectureId && freeLectureIds.has(String(sess.lectureId)));
+            const canViewStream = isStaff || isEnrolled || isFreeLec;
             if (sess.lectureId) {
                 statusMap[sess.lectureId] = {
                     lectureId: sess.lectureId,
                     roomId: sess.roomId,
                     liveStatus: 'live',
                     liveMode: sess.liveMode || 'livekit',
-                    streamUrl: sess.streamUrl || '',
+                    streamUrl: canViewStream ? (sess.streamUrl || '') : '',
                     title: sess.title,
                     teacherName: sess.teacherName,
                     allowChat: sess.allowChat !== false,
                     chatDelaySeconds: Number(sess.chatDelaySeconds) || 0,
-                    bannedChatUserIds: Array.isArray(sess.bannedChatUserIds) ? sess.bannedChatUserIds : [],
+                    ...(isStaff ? { bannedChatUserIds: Array.isArray(sess.bannedChatUserIds) ? sess.bannedChatUserIds : [] } : {}),
                     startedAt: sess.startedAt,
                     participantCount: sess.participantCount || 0
                 };
             }
+            if (isStaff)
+                return sess;
+            const safeSess = { ...sess };
+            delete safeSess.bannedChatUserIds;
+            if (!canViewStream) {
+                delete safeSess.streamUrl;
+                delete safeSess.recordingUrl;
+            }
+            return safeSess;
         });
         res.status(200).json({
             success: true,
@@ -735,7 +793,7 @@ export const getCourseLiveStatuses = async (req, res) => {
                 courseId: course ? String(course._id) : courseId,
                 courseSlug: course?.slug || courseId,
                 lectures: statusMap,
-                activeSessions
+                activeSessions: sanitizedActiveSessions
             }
         });
     }

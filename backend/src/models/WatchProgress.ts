@@ -12,6 +12,8 @@ export interface IWatchProgress extends Document {
   completedAt?: Date;
   lastWatchedAt: Date;
   watchHistoryCount: number;
+  notes?: string;
+  notesUpdatedAt?: Date;
 }
 
 const watchProgressSchema = new Schema<IWatchProgress>(
@@ -66,6 +68,13 @@ const watchProgressSchema = new Schema<IWatchProgress>(
     watchHistoryCount: {
       type: Number,
       default: 1
+    },
+    notes: {
+      type: String,
+      default: ''
+    },
+    notesUpdatedAt: {
+      type: Date
     }
   },
   {

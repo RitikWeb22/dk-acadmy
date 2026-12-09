@@ -50,6 +50,13 @@ const watchProgressSchema = new Schema({
     watchHistoryCount: {
         type: Number,
         default: 1
+    },
+    notes: {
+        type: String,
+        default: ''
+    },
+    notesUpdatedAt: {
+        type: Date
     }
 }, {
     timestamps: true

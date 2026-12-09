@@ -49,9 +49,11 @@ router.get('/stream/:videoId/:assetName', (req, res, next) => {
 // 5. Session and Device Controls (Feature D)
 router.post('/session/heartbeat', protect, lmsVideoController.sessionHeartbeat);
 router.post('/session/revoke', protect, authorize('ADMIN', 'SUPER_ADMIN'), lmsVideoController.revokeSession);
-// 6. Learning Progress Tracking (Feature E)
+// 6. Learning Progress & Notes Tracking (Feature E)
 router.post('/progress/update', protect, lmsVideoController.updateProgress);
 router.get('/progress/:courseId', protect, lmsVideoController.getCourseProgress);
+router.get('/notes/:courseId/:lectureId', protect, lmsVideoController.getLectureNotes);
+router.post('/notes/save', protect, lmsVideoController.saveLectureNotes);
 // 7. Video Management (Super Admin & Teacher Dashboard)
 router.get('/videos', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.getVideos);
 router.get('/videos/:id/status', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.getVideoStatus);
