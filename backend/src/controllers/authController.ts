@@ -194,7 +194,9 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
     } | null = null;
 
     const expectedGoogleClientId =
-      process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim();
+      process.env.GOOGLE_CLIENT_ID?.trim() ||
+      process.env.VITE_GOOGLE_CLIENT_ID?.trim() ||
+      process.env.CLIENT_ID?.trim();
 
     if (!expectedGoogleClientId && env.NODE_ENV === 'production') {
       res.status(503).json({ success: false, message: 'Google Sign-In is not configured on the server.' });
