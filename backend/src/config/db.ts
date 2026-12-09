@@ -3,8 +3,9 @@ import mongoose from 'mongoose';
 import { env } from './env.js';
 import { logger } from './logger.js';
 
-// Enforce Mongoose ORM-level query filter sanitization globally (defense-in-depth against NoSQL operator injection)
-mongoose.set('sanitizeFilter', true);
+// Note: Do NOT enable global mongoose.set('sanitizeFilter', true) — in Mongoose 9 it wraps
+// trusted server-side operators ($nin, $ne, $in, $gt, $regex) inside $eq and triggers CastError.
+// NoSQL operator injection is blocked at the Express boundary via sanitizeInputs, Zod schemas, and escapeRegex().
 
 // Prioritize IPv4 DNS lookups on Windows (prevents getaddrinfo ENOTFOUND with MongoDB Atlas replica sets)
 try {

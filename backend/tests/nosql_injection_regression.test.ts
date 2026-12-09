@@ -18,6 +18,8 @@ const { Lead } = await import('../src/models/Lead.js');
 const { getAllLeads } = await import('../src/controllers/leadController.js');
 const { Doubt } = await import('../src/models/Doubt.js');
 const { getDoubts } = await import('../src/controllers/doubtController.js');
+const { TestSeries } = await import('../src/models/TestSeries.js');
+const { Course } = await import('../src/models/Course.js');
 
 const startEphemeralServer = async () => {
   const server = http.createServer(app);
@@ -42,8 +44,14 @@ const makeMockRes = () => {
 };
 
 describe('NoSQL Injection & Database Query Safety Regression Suite', () => {
-  it('Mongoose global sanitizeFilter is enabled and escapeRegex bounds & escapes ReDoS payloads', () => {
-    assert.equal(mongoose.get('sanitizeFilter'), true);
+  it('Server-side Mongoose operator queries ($nin, $ne) cast cleanly and escapeRegex bounds ReDoS payloads', () => {
+    const tsQuery = TestSeries.find({ status: { $nin: ['Draft', 'Scheduled'] } });
+    const castTsFilter = tsQuery.cast(TestSeries);
+    assert.deepEqual(castTsFilter.status, { $nin: ['Draft', 'Scheduled'] });
+
+    const courseQuery = Course.find({ isPublished: { $ne: false } });
+    const castCourseFilter = courseQuery.cast(Course);
+    assert.deepEqual(castCourseFilter.isPublished, { $ne: false });
 
     const redos = '(a+)+$'.repeat(50);
     const escaped = escapeRegex(redos);
