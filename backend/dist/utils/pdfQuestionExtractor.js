@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { normalizeMathematicalText } from './universalMathEngine/index.js';
 import { extractDocxMath, extractQuestionsFromDocxNative } from './docxMathExtractor.js';
 import { extractQuestionsFromPdfPipeline, cleanPdfMathArtifacts } from './pdfExtractor/pdfPipeline.js';
+import { logger } from '../config/logger.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 /**
@@ -210,7 +211,7 @@ function runPythonOcrPipeline(tempPdfPath, subject, targetExam) {
         ];
         const scriptPath = candidatePaths.find((p) => fs.existsSync(p));
         if (!scriptPath) {
-            console.warn('pdf_math_ocr_pipeline.py not found on disk, skipping Python OCR');
+            logger.warn('pdf_math_ocr_pipeline.py not found on disk, skipping Python OCR');
             resolve(null);
             return;
         }
@@ -243,16 +244,16 @@ function runPythonOcrPipeline(tempPdfPath, subject, targetExam) {
                     return;
                 }
                 catch (jsonErr) {
-                    console.warn('Failed to parse Python OCR JSON output:', jsonErr);
+                    logger.warn({ err: jsonErr?.message || jsonErr }, 'Failed to parse Python OCR JSON output');
                 }
             }
             else {
-                console.warn(`Python OCR exited with code ${code}. Stderr: ${stderr.slice(0, 300)}`);
+                logger.warn({ code, stderr: stderr.slice(0, 300) }, 'Python OCR exited with non-zero code');
             }
             resolve(null);
         });
         pyProcess.on('error', (err) => {
-            console.warn('Failed to spawn Python process:', err.message);
+            logger.warn({ err: err.message }, 'Failed to spawn Python process');
             resolve(null);
         });
         // 45 second timeout for multi-page documents
@@ -313,7 +314,7 @@ export async function extractQuestionsFromPdfBuffer(buffer, subject = 'Mathemati
         }
     }
     catch (err) {
-        console.warn('[PDF Pipeline Notice]: Falling back to standard parser:', err?.message);
+        logger.warn({ err: err?.message }, '[PDF Pipeline Notice] Falling back to standard parser');
     }
     // Fallback to printable text parser
     const str = buffer.toString('utf-8');
@@ -365,7 +366,7 @@ export async function extractQuestionsFromDocxBuffer(buffer, subject = 'Mathemat
         }
     }
     catch (err) {
-        console.warn('[DOCX Native Notice]: Falling back to legacy docx parser:', err?.message);
+        logger.warn({ err: err?.message }, '[DOCX Native Notice] Falling back to legacy docx parser');
     }
     // Fallback to extractDocxMath + parseQuestionsFromText
     const warnings = [];

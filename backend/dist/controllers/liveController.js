@@ -3,7 +3,8 @@ import { env } from '../config/env.js';
 import { LiveSession } from '../models/LiveSession.js';
 import { Course } from '../models/Course.js';
 import { cacheDel } from '../config/redis.js';
-import { broadcastCourseUpdated, broadcastLiveLectureStatus, syncLiveRoomModeration } from '../sockets/socket.js';
+import { broadcastCourseUpdated, broadcastLiveLectureStatus, syncLiveRoomModeration, cleanupLiveRoomState } from '../sockets/socket.js';
+import { logger } from '../config/logger.js';
 const findCourseByIdentifier = async (identifier) => {
     const clean = String(identifier || '').trim();
     if (!clean)
@@ -229,7 +230,7 @@ export const getLiveToken = async (req, res) => {
         });
     }
     catch (error) {
-        console.error('[LiveKit Token Error]:', error);
+        logger.error({ err: error?.message || error }, '[LiveKit Token Error]');
         res.status(500).json({
             success: false,
             message: error?.message || 'Failed to generate LiveKit access token'
@@ -371,7 +372,7 @@ export const endLiveSession = async (req, res) => {
                 await roomService.deleteRoom(roomId);
             }
             catch (err) {
-                console.warn('[LiveKit RoomService Delete Warning]:', err);
+                logger.warn({ err: err?.message || err }, '[LiveKit RoomService Delete Warning]');
             }
         }
         res.status(200).json({
@@ -506,7 +507,7 @@ export const connectLectureLive = async (req, res) => {
             endedAt: undefined,
             description: description || `Live lecture for ${course.title}`
         }, { upsert: true, new: true });
-        syncLiveRoomModeration(roomId, {
+        await syncLiveRoomModeration(roomId, {
             allowChat: Boolean(allowChat),
             chatDelaySeconds: cleanDelaySeconds,
             bannedChatUserIds: Array.isArray(session?.bannedChatUserIds) ? session.bannedChatUserIds : []
@@ -546,6 +547,7 @@ export const connectLectureLive = async (req, res) => {
             startedAt: nowIso
         });
         broadcastCourseUpdated(course);
+        await cleanupLiveRoomState(roomId);
         res.status(200).json({
             success: true,
             message: 'Live lecture connected and activated for students',
@@ -560,7 +562,7 @@ export const connectLectureLive = async (req, res) => {
         });
     }
     catch (error) {
-        console.error('[connectLectureLive Error]:', error);
+        logger.error({ err: error?.message || error }, '[connectLectureLive Error]');
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -623,6 +625,7 @@ export const disconnectLectureLive = async (req, res) => {
             recordingUrl: cleanRecordingUrl || undefined
         });
         broadcastCourseUpdated(course);
+        await cleanupLiveRoomState(roomId);
         res.status(200).json({
             success: true,
             message: 'Live lecture disconnected',
@@ -630,7 +633,7 @@ export const disconnectLectureLive = async (req, res) => {
         });
     }
     catch (error) {
-        console.error('[disconnectLectureLive Error]:', error);
+        logger.error({ err: error?.message || error }, '[disconnectLectureLive Error]');
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -683,6 +686,7 @@ export const publishLiveRecording = async (req, res) => {
             recordingUrl: cleanRecordingUrl
         });
         broadcastCourseUpdated(course);
+        await cleanupLiveRoomState(roomId);
         res.status(200).json({
             success: true,
             message: 'Live class recording published to lecture',
@@ -696,7 +700,7 @@ export const publishLiveRecording = async (req, res) => {
         });
     }
     catch (error) {
-        console.error('[publishLiveRecording Error]:', error);
+        logger.error({ err: error?.message || error }, '[publishLiveRecording Error]');
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -836,7 +840,7 @@ export const updateLiveModeration = async (req, res) => {
         const savedSession = session
             ? await LiveSession.findOneAndUpdate({ roomId: cleanRoomId }, updatePatch, { new: true })
             : null;
-        syncLiveRoomModeration(cleanRoomId, {
+        await syncLiveRoomModeration(cleanRoomId, {
             allowChat: typeof allowChat === 'boolean' ? allowChat : savedSession?.allowChat,
             chatDelaySeconds: typeof updatePatch.chatDelaySeconds === 'number'
                 ? updatePatch.chatDelaySeconds

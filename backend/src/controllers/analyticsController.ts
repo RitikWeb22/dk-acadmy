@@ -8,12 +8,13 @@ import { TestSeries } from '../models/TestSeries.js';
 import { DppPyq } from '../models/DppPyq.js';
 import { FreeLecture } from '../models/FreeLecture.js';
 
-// High-speed cache for executive dashboard analytics (TTL: 20 seconds)
-let cachedDashboardAnalytics: { key: string; time: number; data: any } | null = null;
-const ANALYTICS_CACHE_TTL = 20000;
+import { cacheDel, cacheDelPattern, cacheCoalescedFetch } from '../config/redis.js';
 
-export const invalidateAnalyticsCache = () => {
-  cachedDashboardAnalytics = null;
+const ANALYTICS_CACHE_PREFIX = 'analytics:dashboard:';
+const ANALYTICS_CACHE_TTL_SECONDS = 30;
+
+export const invalidateAnalyticsCache = async (): Promise<void> => {
+  await cacheDelPattern(`${ANALYTICS_CACHE_PREFIX}*`);
 };
 
 export const getDashboardAnalytics = async (req: Request, res: Response): Promise<void> => {
@@ -21,11 +22,14 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
     const { timeRange = '30d', courseId = 'ALL', category = 'ALL', status = 'ALL', startDate, endDate, force } = req.query;
     const isForce = force === 'true' || force === '1';
 
-    const cacheKey = `${timeRange}-${courseId}-${category}-${status}-${startDate || ''}-${endDate || ''}`;
-    if (!isForce && cachedDashboardAnalytics && cachedDashboardAnalytics.key === cacheKey && (Date.now() - cachedDashboardAnalytics.time < ANALYTICS_CACHE_TTL)) {
-      res.status(200).json({ ...cachedDashboardAnalytics.data, fromCache: true });
-      return;
+    const safePart = (v: unknown, maxLen = 48) => String(v ?? '').replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, maxLen);
+    const cacheKey = `${ANALYTICS_CACHE_PREFIX}${safePart(timeRange, 20)}:${safePart(courseId)}:${safePart(category, 24)}:${safePart(status, 24)}:${safePart(startDate, 24)}:${safePart(endDate, 24)}`;
+
+    if (isForce) {
+      await cacheDel(cacheKey);
     }
+
+    const computeAnalytics = async () => {
 
     // 1. Date Range Filter calculation (M-06: bounded to max 366 days to prevent event-loop DoS)
     const now = new Date();
@@ -64,8 +68,8 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
     const orderQuery: Record<string, any> = {
       createdAt: { $gte: fromDate, $lte: toDate }
     };
-    if (courseId !== 'ALL') orderQuery.courseId = courseId;
-    if (status !== 'ALL') orderQuery.status = status;
+    if (typeof courseId === 'string' && courseId && courseId !== 'ALL') orderQuery.courseId = courseId;
+    if (typeof status === 'string' && status && status !== 'ALL') orderQuery.status = status;
 
     const [
       totalStudents,
@@ -263,13 +267,20 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
       }
     };
 
-    cachedDashboardAnalytics = {
-      key: cacheKey,
-      time: Date.now(),
-      data: responsePayload
+      return responsePayload;
     };
 
-    res.status(200).json(responsePayload);
+    const { data: resultPayload, fromCache } = await cacheCoalescedFetch(
+      cacheKey,
+      ANALYTICS_CACHE_TTL_SECONDS,
+      computeAnalytics,
+      { useClusterLock: true, lockTtlMs: 4000, bypassRead: isForce }
+    );
+
+    res.status(200).json({
+      ...resultPayload,
+      ...(fromCache ? { fromCache: true } : {})
+    });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
   }

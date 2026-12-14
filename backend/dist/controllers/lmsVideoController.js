@@ -9,6 +9,8 @@ import fs from 'fs';
 import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
 import { signHlsPlaybackToken, verifyHlsPlaybackToken } from '../utils/jwt.js';
+import { logger } from '../config/logger.js';
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
 // Input validation schemas using zod
 export const uploadMetadataSchema = z.object({
     courseId: z.string().min(1, 'Course ID is required'),
@@ -18,6 +20,32 @@ export const uploadMetadataSchema = z.object({
     description: z.string().optional(),
     isFreePreview: z.preprocess((val) => val === 'true' || val === true, z.boolean()).optional(),
     notesPdfUrl: z.string().optional()
+});
+export const uploadChunkBodySchema = z
+    .object({
+    uploadId: z
+        .string()
+        .trim()
+        .min(3, 'uploadId is required')
+        .max(128, 'uploadId exceeds maximum length')
+        .regex(/^[a-zA-Z0-9_-]+$/, 'Invalid uploadId format'),
+    chunkIndex: z.coerce.number().int().min(0, 'chunkIndex must be >= 0'),
+    totalChunks: z.coerce.number().int().min(1, 'totalChunks must be >= 1').max(10000, 'totalChunks exceeds limit'),
+    originalName: z.string().trim().min(1).max(255).optional(),
+    metadataStr: z.string().max(16384, 'metadataStr exceeds 16KB limit').optional()
+})
+    .refine((val) => val.chunkIndex < val.totalChunks, {
+    message: 'chunkIndex must be strictly less than totalChunks',
+    path: ['chunkIndex']
+});
+export const uploadChunkMetadataSchema = z.object({
+    courseId: z.string().trim().min(1, 'Course ID is required').max(128),
+    sectionId: z.string().trim().max(128).optional(),
+    lectureId: z.string().trim().max(128).optional(),
+    title: z.string().trim().min(2, 'Title must be at least 2 characters').max(240).optional(),
+    description: z.string().max(5000).optional(),
+    isFreePreview: z.preprocess((val) => val === 'true' || val === true, z.boolean()).optional(),
+    notesPdfUrl: z.string().trim().max(1024).optional()
 });
 export const playbackTokenSchema = z.object({
     courseId: z.string().min(1, 'Course ID is required'),
@@ -97,53 +125,110 @@ export const lmsVideoController = {
             });
         }
         catch (error) {
-            console.error('[Upload Video Error]:', error);
+            logger.error({ err: error?.message || error }, '[Upload Video Error]');
             res.status(500).json({ success: false, message: error.message || 'Video upload failed' });
         }
     },
     // 2. Resumable Chunked Upload (Tus / Multipart Chunk handler)
     uploadChunk: async (req, res) => {
+        const cleanupUploadedChunk = () => {
+            if (req.file?.path && fs.existsSync(req.file.path)) {
+                try {
+                    fs.unlinkSync(req.file.path);
+                }
+                catch (_) { }
+            }
+        };
         try {
-            const { uploadId, chunkIndex, totalChunks, originalName, metadataStr } = req.body;
             const file = req.file;
-            if (!uploadId || chunkIndex === undefined || !totalChunks || !file) {
-                res.status(400).json({ success: false, message: 'Missing chunk upload parameters' });
+            if (!file) {
+                res.status(400).json({ success: false, message: 'Missing chunk file' });
                 return;
             }
-            const index = parseInt(chunkIndex, 10);
-            const total = parseInt(totalChunks, 10);
-            const safeUploadId = path.basename(String(uploadId)).replace(/[^a-zA-Z0-9_-]/g, '');
-            if (!safeUploadId || isNaN(index) || isNaN(total) || index < 0 || total < 1 || index >= total) {
-                if (file.path && fs.existsSync(file.path))
-                    fs.unlinkSync(file.path);
-                res.status(400).json({ success: false, message: 'Invalid chunk uploadId or indices' });
+            const bodyParsed = uploadChunkBodySchema.safeParse(req.body || {});
+            if (!bodyParsed.success) {
+                cleanupUploadedChunk();
+                res.status(400).json({
+                    success: false,
+                    message: 'Invalid chunk upload parameters',
+                    errors: bodyParsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message }))
+                });
                 return;
             }
+            const { uploadId, chunkIndex: index, totalChunks: total, originalName, metadataStr } = bodyParsed.data;
+            const cleanOriginalName = path.basename(originalName || 'video.mp4');
+            const requestedExt = path.extname(cleanOriginalName).toLowerCase() || '.mp4';
+            if (!ALLOWED_VIDEO_EXTENSIONS.has(requestedExt)) {
+                cleanupUploadedChunk();
+                res.status(400).json({
+                    success: false,
+                    message: `Unsupported video file extension: ${requestedExt}`
+                });
+                return;
+            }
+            const safeUploadId = uploadId;
             const baseChunkDir = path.resolve(process.cwd(), 'storage', 'private', 'chunks');
             const tempDir = path.join(baseChunkDir, safeUploadId);
             if (!path.resolve(tempDir).startsWith(baseChunkDir + path.sep)) {
-                if (file.path && fs.existsSync(file.path))
-                    fs.unlinkSync(file.path);
+                cleanupUploadedChunk();
                 res.status(400).json({ success: false, message: 'Invalid chunk directory' });
+                return;
+            }
+            const metaPath = path.join(tempDir, 'meta.json');
+            let uploadMetadata = null;
+            if (metadataStr !== undefined && metadataStr.trim() !== '') {
+                let parsedJson;
+                try {
+                    parsedJson = JSON.parse(metadataStr);
+                }
+                catch {
+                    cleanupUploadedChunk();
+                    res.status(400).json({ success: false, message: 'Invalid metadataStr JSON' });
+                    return;
+                }
+                const metaParsed = uploadChunkMetadataSchema.safeParse(parsedJson);
+                if (!metaParsed.success) {
+                    cleanupUploadedChunk();
+                    res.status(400).json({
+                        success: false,
+                        message: 'Invalid chunk metadata',
+                        errors: metaParsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message }))
+                    });
+                    return;
+                }
+                uploadMetadata = metaParsed.data;
+            }
+            else if (!fs.existsSync(metaPath)) {
+                cleanupUploadedChunk();
+                res.status(400).json({
+                    success: false,
+                    message: 'Chunk upload metadata (courseId) is required on initial upload'
+                });
                 return;
             }
             if (!fs.existsSync(tempDir))
                 fs.mkdirSync(tempDir, { recursive: true });
             const chunkFilePath = path.join(tempDir, `chunk_${index}`);
-            fs.renameSync(file.path, chunkFilePath);
-            const metaPath = path.join(tempDir, 'meta.json');
-            let uploadMetadata = {};
-            if (metadataStr) {
-                try {
-                    uploadMetadata = JSON.parse(metadataStr);
-                }
-                catch (_) { }
+            try {
+                fs.renameSync(file.path, chunkFilePath);
             }
-            if (!fs.existsSync(metaPath)) {
+            catch (renameErr) {
+                if (renameErr?.code === 'EXDEV') {
+                    fs.copyFileSync(file.path, chunkFilePath);
+                    try {
+                        fs.unlinkSync(file.path);
+                    }
+                    catch (_) { }
+                }
+                else {
+                    throw renameErr;
+                }
+            }
+            if (!fs.existsSync(metaPath) && uploadMetadata) {
                 try {
                     fs.writeFileSync(metaPath, JSON.stringify({
                         totalChunks: total,
-                        originalName: originalName || 'video.mp4',
+                        originalName: cleanOriginalName,
                         metadata: uploadMetadata
                     }), 'utf8');
                 }
@@ -153,24 +238,38 @@ export const lmsVideoController = {
             const existingChunks = fs.readdirSync(tempDir).filter((f) => f.startsWith('chunk_'));
             // Check if all chunks have arrived
             if (existingChunks.length >= total) {
-                let metaJson = { totalChunks: total, originalName: originalName || 'video.mp4', metadata: uploadMetadata };
+                let metaJson = {
+                    totalChunks: total,
+                    originalName: cleanOriginalName,
+                    metadata: uploadMetadata || {}
+                };
                 try {
                     if (fs.existsSync(metaPath)) {
                         metaJson = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
                     }
                 }
                 catch (_) { }
+                const assembledMetaParsed = uploadChunkMetadataSchema.safeParse(metaJson.metadata || {});
+                if (!assembledMetaParsed.success) {
+                    res.status(400).json({
+                        success: false,
+                        message: 'Persisted chunk metadata is invalid',
+                        errors: assembledMetaParsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message }))
+                    });
+                    return;
+                }
                 const uploadState = {
                     totalChunks: total,
-                    originalName: metaJson.originalName,
-                    metadata: metaJson.metadata || {}
+                    originalName: path.basename(metaJson.originalName || cleanOriginalName || 'video.mp4'),
+                    metadata: assembledMetaParsed.data
                 };
                 // Reassemble chunks and wait for writeStream flush before transcoding
                 const rawDir = path.join(process.cwd(), 'storage', 'private', 'raw-videos');
                 if (!fs.existsSync(rawDir))
                     fs.mkdirSync(rawDir, { recursive: true });
                 const videoId = new (await import('mongoose')).default.Types.ObjectId().toString();
-                const extension = path.extname(path.basename(metaJson.originalName || 'video.mp4')) || '.mp4';
+                const rawExtension = path.extname(path.basename(uploadState.originalName || 'video.mp4')).toLowerCase() || '.mp4';
+                const extension = ALLOWED_VIDEO_EXTENSIONS.has(rawExtension) ? rawExtension : '.mp4';
                 const finalFilePath = path.join(rawDir, `${videoId}${extension}`);
                 const writeStream = fs.createWriteStream(finalFilePath);
                 await new Promise((resolve, reject) => {
@@ -242,7 +341,7 @@ export const lmsVideoController = {
             });
         }
         catch (error) {
-            console.error('[Resumable Chunk Upload Error]:', error);
+            logger.error({ err: error?.message || error }, '[Resumable Chunk Upload Error]');
             res.status(500).json({ success: false, message: error.message || 'Chunk upload failed' });
         }
     },
@@ -350,7 +449,7 @@ export const lmsVideoController = {
             });
         }
         catch (error) {
-            console.error('[Playback Token Error]:', error);
+            logger.error({ err: error?.message || error }, '[Playback Token Error]');
             res.status(500).json({ success: false, message: error.message || 'Failed to generate playback token' });
         }
     },
@@ -406,7 +505,7 @@ export const lmsVideoController = {
             res.send(rewritten);
         }
         catch (error) {
-            console.error('[Stream Master Error]:', error);
+            logger.error({ err: error?.message || error }, '[Stream Master Error]');
             res.status(500).json({ success: false, message: 'Streaming failed' });
         }
     },
@@ -462,7 +561,7 @@ export const lmsVideoController = {
             res.send(rewritten);
         }
         catch (error) {
-            console.error('[Stream Variant Error]:', error);
+            logger.error({ err: error?.message || error }, '[Stream Variant Error]');
             res.status(500).json({ success: false, message: 'Streaming variant failed' });
         }
     },
@@ -507,7 +606,7 @@ export const lmsVideoController = {
             fileStream.pipe(res);
         }
         catch (error) {
-            console.error('[Stream Segment Error]:', error);
+            logger.error({ err: error?.message || error }, '[Stream Segment Error]');
             res.status(500).json({ success: false, message: 'Failed to stream segment' });
         }
     },
@@ -598,7 +697,7 @@ export const lmsVideoController = {
             res.status(200).json({ success: true, data: progress });
         }
         catch (error) {
-            console.error('[Progress Update Error]:', error);
+            logger.error({ err: error?.message || error }, '[Progress Update Error]');
             res.status(500).json({ success: false, message: error.message });
         }
     },
@@ -648,7 +747,7 @@ export const lmsVideoController = {
         try {
             const { courseId } = req.query;
             const filter = {};
-            if (courseId)
+            if (typeof courseId === 'string' && courseId)
                 filter.courseId = courseId;
             const videos = await Video.find(filter).sort({ createdAt: -1 });
             res.status(200).json({ success: true, count: videos.length, data: videos });

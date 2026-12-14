@@ -2,24 +2,30 @@ import { Router } from 'express';
 import { lmsVideoController } from '../controllers/lmsVideoController.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
 import { uploadRawVideo, uploadVideoChunk } from '../middlewares/videoUploadMiddleware.js';
-import rateLimit from 'express-rate-limit';
+import { createDistributedRateLimiter } from '../middlewares/securityMiddleware.js';
 const router = Router();
-// Rate limiter for upload endpoint (prevent abuse)
-const uploadLimiter = rateLimit({
+// Distributed Redis rate limiter for upload endpoint (fail-closed)
+const uploadLimiter = createDistributedRateLimiter({
+    prefix: 'rl:lms_upload:',
     windowMs: 15 * 60 * 1000, // 15 minutes
     max: 30, // 30 video upload initiations per 15 min
+    failurePolicy: 'fail-closed',
     message: { success: false, message: 'Too many upload attempts, please try again later.' }
 });
 // Higher ceiling for resumable chunked uploads (a 2GB video at 5MB/chunk = ~400 chunks)
-const chunkUploadLimiter = rateLimit({
+const chunkUploadLimiter = createDistributedRateLimiter({
+    prefix: 'rl:lms_chunk:',
     windowMs: 15 * 60 * 1000,
     max: 600,
+    failurePolicy: 'degraded-pass',
     message: { success: false, message: 'Too many video chunk upload requests, please retry shortly.' }
 });
-// Rate limiter for playback tokens
-const tokenLimiter = rateLimit({
+// Distributed Redis rate limiter for playback tokens (fail-closed)
+const tokenLimiter = createDistributedRateLimiter({
+    prefix: 'rl:lms_token:',
     windowMs: 1 * 60 * 1000, // 1 minute
     max: 60, // 60 token generation requests per min
+    failurePolicy: 'fail-closed',
     message: { success: false, message: 'Too many playback token requests. Rate limit exceeded.' }
 });
 // 1. Video Upload (Admin / Teacher / Super Admin / CMS Manager)

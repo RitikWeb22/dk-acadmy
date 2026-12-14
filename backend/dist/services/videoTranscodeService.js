@@ -3,11 +3,28 @@ import path from 'path';
 import fs from 'fs';
 import { Video } from '../models/Video.js';
 import { Course } from '../models/Course.js';
+import { logger } from '../config/logger.js';
 class VideoTranscodeService {
     queue = [];
     isProcessing = false;
+    isShuttingDown = false;
+    activeProcesses = new Set();
     constructor() {
         this.ensureDirectories();
+    }
+    stopAll() {
+        this.isShuttingDown = true;
+        this.queue.length = 0;
+        for (const proc of this.activeProcesses) {
+            try {
+                proc.kill('SIGTERM');
+            }
+            catch { }
+        }
+        this.activeProcesses.clear();
+    }
+    getActiveProcessCount() {
+        return this.activeProcesses.size;
     }
     ensureDirectories() {
         const rawDir = path.join(process.cwd(), 'storage', 'private', 'raw-videos');
@@ -18,13 +35,17 @@ class VideoTranscodeService {
             fs.mkdirSync(hlsDir, { recursive: true });
     }
     async queueTranscode(job) {
+        if (this.isShuttingDown) {
+            logger.warn({ videoId: job.videoId }, '[Transcode] Ignoring transcode enqueue during server shutdown');
+            return;
+        }
         this.queue.push(job);
         if (!this.isProcessing) {
             this.processNext();
         }
     }
     async processNext() {
-        if (this.queue.length === 0) {
+        if (this.isShuttingDown || this.queue.length === 0) {
             this.isProcessing = false;
             return;
         }
@@ -38,11 +59,13 @@ class VideoTranscodeService {
             await this.transcodeToHLS(currentJob);
         }
         catch (err) {
-            console.error(`[Transcode Error] Job failed for videoId ${currentJob.videoId}:`, err);
-            await Video.findByIdAndUpdate(currentJob.videoId, {
-                status: 'failed',
-                errorMessage: err.message || 'FFmpeg transcoding failed'
-            });
+            logger.error({ videoId: currentJob.videoId, err: err?.message || err }, '[Transcode Error] Job failed');
+            if (!this.isShuttingDown) {
+                await Video.findByIdAndUpdate(currentJob.videoId, {
+                    status: 'failed',
+                    errorMessage: err.message || 'FFmpeg transcoding failed'
+                }).catch(() => { });
+            }
         }
         finally {
             this.processNext();
@@ -128,7 +151,7 @@ class VideoTranscodeService {
         if (rawFilePath && fs.existsSync(rawFilePath)) {
             fs.promises.unlink(rawFilePath).catch(() => { });
         }
-        console.log(`[Transcode Complete] Video ${videoId} HLS conversion ready!`);
+        logger.info({ videoId }, '[Transcode Complete] HLS conversion ready');
     }
     async updateCourseLectureVideo(courseId, lectureId, streamUrl, durationSec) {
         try {
@@ -149,12 +172,13 @@ class VideoTranscodeService {
             });
         }
         catch (err) {
-            console.warn(`[Course Sync Warning] Could not automatically sync lecture in Course ${courseId}:`, err);
+            logger.warn({ courseId, err: err?.message || err }, '[Course Sync Warning] Could not sync lecture video');
         }
     }
     getVideoDuration(filePath) {
         return new Promise((resolve) => {
             const proc = spawn('ffmpeg', ['-protocol_whitelist', 'file', '-i', filePath]);
+            this.activeProcesses.add(proc);
             const timer = setTimeout(() => {
                 try {
                     proc.kill('SIGKILL');
@@ -168,6 +192,7 @@ class VideoTranscodeService {
             });
             proc.on('close', () => {
                 clearTimeout(timer);
+                this.activeProcesses.delete(proc);
                 // Parse "Duration: 00:01:23.45"
                 const match = output.match(/Duration:\s*(\d+):(\d+):(\d+\.?\d*)/);
                 if (match) {
@@ -183,6 +208,7 @@ class VideoTranscodeService {
             });
             proc.on('error', () => {
                 clearTimeout(timer);
+                this.activeProcesses.delete(proc);
                 resolve(60);
             });
         });
@@ -192,6 +218,7 @@ class VideoTranscodeService {
             // Security (M-15): Restrict FFmpeg to local file protocol only and enforce max transcoding timeout (30 min)
             const safeArgs = ['-protocol_whitelist', 'file', ...args];
             const proc = spawn('ffmpeg', safeArgs);
+            this.activeProcesses.add(proc);
             const timeoutTimer = setTimeout(() => {
                 try {
                     proc.kill('SIGKILL');
@@ -217,6 +244,7 @@ class VideoTranscodeService {
             });
             proc.on('close', (code) => {
                 clearTimeout(timeoutTimer);
+                this.activeProcesses.delete(proc);
                 if (code === 0) {
                     resolve();
                 }
@@ -226,6 +254,7 @@ class VideoTranscodeService {
             });
             proc.on('error', (err) => {
                 clearTimeout(timeoutTimer);
+                this.activeProcesses.delete(proc);
                 reject(err);
             });
         });

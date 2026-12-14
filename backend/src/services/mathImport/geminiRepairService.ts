@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { normalizeCanonicalMath } from './mathNormalizer.js';
 import { validateQuestion } from './mathValidator.js';
 import type { QuestionValidationSummary } from './types.js';
+import { logger } from '../../config/logger.js';
 
 const ALLOWED_REPAIR_MODELS = new Set([
   'gemini-2.5-flash',
@@ -186,7 +187,7 @@ export async function repairMathWithGemini(
 
       if (!response.ok) {
         const errText = await response.text();
-        console.warn(`[Gemini Repair Model ${model} HTTP ${response.status}]:`, errText.slice(0, 160));
+        logger.warn({ model, status: response.status, preview: errText.slice(0, 160) }, '[Gemini Repair] HTTP error');
         lastErrorMsg = `HTTP ${response.status}: ${errText.slice(0, 100)}`;
         continue;
       }
@@ -232,7 +233,7 @@ export async function repairMathWithGemini(
       };
     } catch (err: any) {
       const isAbort = err.name === 'AbortError' || err.message?.includes('aborted');
-      console.warn(`[Gemini Repair Model ${model} Failed]:`, isAbort ? 'Timed out after 7s' : err.message);
+      logger.warn({ model, reason: isAbort ? 'Timed out after 7s' : err.message }, '[Gemini Repair] Attempt failed');
       lastErrorMsg = isAbort ? 'Request timed out' : err.message;
     } finally {
       clearTimeout(timeoutId);

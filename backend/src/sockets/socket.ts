@@ -1,159 +1,110 @@
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import type { Server as HTTPServer } from 'http';
+import type { Redis } from 'ioredis';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { env } from '../config/env.js';
-import { createRedisClient } from '../config/redis.js';
+import { createRedisClient, sanitizeRedisError } from '../config/redis.js';
+import { logger } from '../config/logger.js';
 import { verifyAccessToken } from '../utils/jwt.js';
 import { LiveSession } from '../models/LiveSession.js';
 import { User } from '../models/User.js';
 import { Course } from '../models/Course.js';
+import { LiveRoomRedisStore, liveRoomStore } from '../services/liveRoomRedisStore.js';
 
 let io: SocketIOServer | null = null;
+let activeSocketHandle: SocketServerHandle | null = null;
+let socketPubClient: ReturnType<typeof createRedisClient> = null;
+let socketSubClient: ReturnType<typeof createRedisClient> = null;
 
-interface LiveRoomParticipant {
-  participantKey: string;
-  userId: string;
-  name: string;
-  role: 'teacher' | 'student';
-  socketIds: Set<string>;
-  joinedAt: number;
-}
-
-interface LiveRoomPollOption {
-  id: string;
-  label: string;
-  votes: number;
-}
-
-interface LiveRoomPoll {
-  id: string;
-  roomId: string;
-  question: string;
-  options: LiveRoomPollOption[];
-  status: 'open' | 'closed';
-  createdAt: number;
-  closedAt?: number;
-  voters: Map<string, string>;
-}
-
-interface LiveRoomModerationState {
-  allowChat: boolean;
-  chatDelaySeconds: number;
-  bannedUsers: Set<string>;
-  lastSentAtByUser: Map<string, number>;
-  participants: Map<string, LiveRoomParticipant>;
-  activePoll: LiveRoomPoll | null;
-  hydrated: boolean;
-}
-
-const liveRoomsState = new Map<string, LiveRoomModerationState>();
-
-const serializeLivePoll = (poll: LiveRoomPoll | null) => {
-  if (!poll) return null;
-  return {
-    id: poll.id,
-    roomId: poll.roomId,
-    question: poll.question,
-    options: poll.options.map((o) => ({ id: o.id, label: o.label, votes: o.votes })),
-    totalVotes: poll.voters.size,
-    status: poll.status,
-    createdAt: poll.createdAt,
-    closedAt: poll.closedAt
-  };
-};
-
-const getOrCreateLiveRoomState = (roomId: string): LiveRoomModerationState => {
-  let st = liveRoomsState.get(roomId);
-  if (!st) {
-    st = {
-      allowChat: true,
-      chatDelaySeconds: 0,
-      bannedUsers: new Set<string>(),
-      lastSentAtByUser: new Map<string, number>(),
-      participants: new Map<string, LiveRoomParticipant>(),
-      activePoll: null,
-      hydrated: false
-    };
-    liveRoomsState.set(roomId, st);
+export const closeSocketServer = async (): Promise<void> => {
+  if (activeSocketHandle) {
+    const h = activeSocketHandle;
+    activeSocketHandle = null;
+    io = null;
+    socketPubClient = null;
+    socketSubClient = null;
+    await h.close();
+    return;
   }
-  return st;
-};
-
-const hydrateLiveRoomState = async (roomId: string): Promise<LiveRoomModerationState> => {
-  const st = getOrCreateLiveRoomState(roomId);
-  if (st.hydrated) return st;
-  try {
-    const sess = await LiveSession.findOne({ roomId })
-      .select('allowChat chatDelaySeconds bannedChatUserIds')
-      .lean();
-    if (sess) {
-      st.allowChat = sess.allowChat !== false;
-      st.chatDelaySeconds = Math.max(0, Math.min(300, Number(sess.chatDelaySeconds) || 0));
-      st.bannedUsers = new Set(Array.isArray(sess.bannedChatUserIds) ? sess.bannedChatUserIds.map(String) : []);
-    }
-    st.hydrated = true;
-  } catch {
-    st.hydrated = true;
+  if (io) {
+    await new Promise<void>((resolve) => {
+      io!.close(() => resolve());
+    }).catch(() => {});
+    io = null;
   }
-  return st;
+  const clients = [socketPubClient, socketSubClient];
+  socketPubClient = null;
+  socketSubClient = null;
+  await Promise.allSettled(
+    clients.map(async (client) => {
+      if (!client) return;
+      try {
+        await client.quit();
+      } catch {
+        try {
+          client.disconnect();
+        } catch {}
+      }
+    })
+  );
 };
 
-const serializeRoomParticipants = (roomId: string, st: LiveRoomModerationState) => {
-  const students = Array.from(st.participants.values())
-    .filter((p) => p.role === 'student' && p.socketIds.size > 0)
-    .sort((a, b) => a.joinedAt - b.joinedAt)
-    .map((p) => ({
-      userId: p.participantKey,
-      name: p.name,
-      joinedAt: p.joinedAt,
-      isBanned: st.bannedUsers.has(p.participantKey)
-    }));
-
-  const count = io?.sockets.adapter.rooms.get(`live_room:${roomId}`)?.size || students.length;
-  return {
-    roomId,
-    participants: students,
-    viewerCount: students.length,
-    count
-  };
-};
-
-export const syncLiveRoomModeration = (
+export const syncLiveRoomModeration = async (
   roomId: string,
   updates: {
     allowChat?: boolean;
     chatDelaySeconds?: number;
     bannedChatUserIds?: string[];
   }
-): void => {
-  if (!roomId) return;
-  const st = getOrCreateLiveRoomState(roomId);
-  if (typeof updates.allowChat === 'boolean') {
-    st.allowChat = updates.allowChat;
+): Promise<void> => {
+  if (!roomId || !liveRoomStore.isAvailable()) return;
+  try {
+    const updated = await liveRoomStore.updateModerationSettings(roomId, updates);
+    const rosterPayload = await liveRoomStore.getRoomParticipants(roomId);
+    if (io) {
+      io.to(`live_room:${roomId}`).emit('live_chat:settings_updated', {
+        roomId,
+        allowChat: updated.allowChat,
+        chatDelaySeconds: updated.chatDelaySeconds,
+        bannedUserIds: updated.bannedUserIds
+      });
+      io.to(`live_room:${roomId}`).emit('live_room:participants', rosterPayload);
+    }
+  } catch (err: any) {
+    logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] Failed syncing live room moderation to Redis');
   }
-  if (typeof updates.chatDelaySeconds === 'number' && Number.isFinite(updates.chatDelaySeconds)) {
-    st.chatDelaySeconds = Math.max(0, Math.min(300, Math.round(updates.chatDelaySeconds)));
-  }
-  if (Array.isArray(updates.bannedChatUserIds)) {
-    st.bannedUsers = new Set(updates.bannedChatUserIds.map(String));
-  }
-  st.hydrated = true;
+};
 
-  if (io) {
-    io.to(`live_room:${roomId}`).emit('live_chat:settings_updated', {
-      roomId,
-      allowChat: st.allowChat,
-      chatDelaySeconds: st.chatDelaySeconds,
-      bannedUserIds: Array.from(st.bannedUsers)
-    });
-    io.to(`live_room:${roomId}`).emit('live_room:participants', serializeRoomParticipants(roomId, st));
-  }
+export const cleanupLiveRoomState = async (roomId: string): Promise<void> => {
+  if (!roomId) return;
+  await liveRoomStore.cleanupRoom(roomId);
 };
 
 const allowedOrigins = env.ALLOWED_ORIGINS_ARRAY;
 
-export const initSocket = (server: HTTPServer): SocketIOServer => {
-  io = new SocketIOServer(server, {
+export interface CreateSocketServerOptions {
+  redisClient?: Redis | null;
+  requireRedisAdapter?: boolean;
+}
+
+export interface SocketServerHandle {
+  io: SocketIOServer;
+  pubClient: Redis | null;
+  subClient: Redis | null;
+  redisAdapterAttached: boolean;
+  close: () => Promise<void>;
+}
+
+/**
+ * Creates a standalone Socket.IO server wired with `@socket.io/redis-adapter` and
+ * Redis-backed live classroom state (`LiveRoomRedisStore`) so multiple independent
+ * worker instances share identical room state, moderation, slow-mode, polls, and presence.
+ */
+export const createSocketServer = async (
+  server: HTTPServer,
+  options: CreateSocketServerOptions = {}
+): Promise<SocketServerHandle> => {
+  const targetIo = new SocketIOServer(server, {
     cors: {
       origin: (origin, callback) => {
         // Allow requests with no origin (like mobile apps, curl, or same-origin)
@@ -189,36 +140,62 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
     pingInterval: 25000
   });
 
-  // Attach Redis adapter if REDIS_URL is provided (enables cross-worker event broadcasting)
+  // Attach Redis adapter synchronously/awaited BEFORE accepting live connections
+  let pubClient: Redis | null = null;
+  let subClient: Redis | null = null;
+  let redisAdapterAttached = false;
+  let isClosing = false;
+  const pendingCleanups = new Set<Promise<void>>();
+  const trackCleanup = (p: Promise<void>) => {
+    pendingCleanups.add(p);
+    void p.finally(() => pendingCleanups.delete(p));
+  };
+  const canBroadcastViaAdapter = (): boolean =>
+    !isClosing && (!redisAdapterAttached || (Boolean(pubClient) && pubClient!.status === 'ready'));
+  const requireAdapter = options.requireRedisAdapter ?? Boolean(env.REDIS_URL && env.REDIS_URL.trim() !== '');
+  const roomStore = options.redisClient ? new LiveRoomRedisStore(options.redisClient) : liveRoomStore;
+
   if (env.REDIS_URL && env.REDIS_URL.trim() !== '') {
-    try {
-      const pubClient = createRedisClient();
-      const subClient = pubClient ? pubClient.duplicate() : null;
+    pubClient = createRedisClient();
+    subClient = pubClient ? pubClient.duplicate() : null;
 
-      if (pubClient && subClient) {
-        pubClient.on('error', (err: any) => {
-          console.warn('[Socket.io Redis pubClient] Warning:', err.message);
-        });
-        subClient.on('error', (err: any) => {
-          console.warn('[Socket.io Redis subClient] Warning:', err.message);
-        });
-
-        Promise.all([pubClient.connect(), subClient.connect()])
-          .then(() => {
-            io!.adapter(createAdapter(pubClient, subClient));
-            console.log('[Socket.io] Redis adapter attached for multi-worker scaling.');
-          })
-          .catch((err: any) => {
-            console.warn('[Socket.io] Redis adapter failed to connect, continuing with in-memory adapter:', err.message);
-          });
-      }
-    } catch (err: any) {
-      console.warn('[Socket.io] Could not initialize Redis adapter:', err.message);
+    if (!pubClient || !subClient) {
+      throw new Error('Failed to instantiate Socket.IO Redis adapter clients');
     }
+
+    pubClient.on('error', (err: any) => {
+      logger.warn({ err: sanitizeRedisError(err) }, '[Socket.io Redis pubClient] Warning');
+    });
+    subClient.on('error', (err: any) => {
+      logger.warn({ err: sanitizeRedisError(err) }, '[Socket.io Redis subClient] Warning');
+    });
+
+    try {
+      await Promise.all([pubClient.connect(), subClient.connect()]);
+      targetIo.adapter(createAdapter(pubClient, subClient));
+      redisAdapterAttached = true;
+      logger.info('[Socket.io] Redis adapter attached for multi-worker scaling.');
+    } catch (err: any) {
+      const sanitizedErr = sanitizeRedisError(err);
+      logger.error({ err: sanitizedErr }, '[Socket.io] Redis adapter initialization failed');
+      await Promise.allSettled([
+        pubClient.quit().catch(() => pubClient?.disconnect()),
+        subClient.quit().catch(() => subClient?.disconnect())
+      ]);
+      pubClient = null;
+      subClient = null;
+      if (requireAdapter) {
+        await new Promise<void>((resolve) => targetIo.close(() => resolve())).catch(() => {});
+        throw new Error(`Socket.IO Redis adapter initialization failed: ${sanitizedErr}`);
+      }
+    }
+  } else if (requireAdapter) {
+    await new Promise<void>((resolve) => targetIo.close(() => resolve())).catch(() => {});
+    throw new Error('Socket.IO requires REDIS_URL for distributed adapter initialization');
   }
 
   // Optional handshake authentication middleware
-  io.use((socket, next) => {
+  targetIo.use((socket, next) => {
     try {
       const rawToken =
         socket.handshake.auth?.token ||
@@ -236,7 +213,7 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
 
   const ADMIN_SOCKET_ROLES = new Set(['SUPER_ADMIN', 'ADMIN', 'COUNSELOR', 'FACULTY', 'TEACHER', 'CMS_MANAGER', 'LEAD_MANAGER', 'DIRECTOR']);
 
-  io.on('connection', (socket: Socket) => {
+  targetIo.on('connection', (socket: Socket) => {
     // Auto-join user & admin rooms if handshake already carried a verified JWT
     if (socket.data?.user?.id) {
       socket.join(`user:${socket.data.user.id}`);
@@ -326,7 +303,33 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       socket.join(room);
     });
 
-    // Live Classroom Room Chat, Roster & Moderation
+    // Live Classroom Room Chat, Roster & Moderation (Redis-backed across all cluster workers)
+    const ensureLiveRedisReady = (eventName: string, roomId?: string): boolean => {
+      if (roomStore.isAvailable()) return true;
+      socket.emit(eventName, {
+        ...(roomId ? { roomId } : {}),
+        code: 'REDIS_UNAVAILABLE',
+        message: 'Live classroom distributed state is temporarily unavailable. Please retry shortly.'
+      });
+      return false;
+    };
+
+    // Keep Sorted-Set presence fresh for passive viewers on Engine.IO heartbeats
+    let lastPresenceRefreshAt = 0;
+    const rawConn = socket.conn as any;
+    if (rawConn && typeof rawConn.on === 'function') {
+      rawConn.on('heartbeat', () => {
+        const liveMetaMap = socket.data?.liveRoomMeta as Record<string, any> | undefined;
+        if (!liveMetaMap) return;
+        const roomIds = Object.keys(liveMetaMap);
+        if (roomIds.length === 0) return;
+        const now = Date.now();
+        if (now - lastPresenceRefreshAt < 45000) return;
+        lastPresenceRefreshAt = now;
+        void roomStore.touchPresence(roomIds, socket.id);
+      });
+    }
+
     socket.on(
       'live_chat:join',
       async (
@@ -344,18 +347,12 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           return;
         }
 
-        // Guard against unbounded liveRoomsState memory growth via synthetic room floods
-        if (!liveRoomsState.has(roomId) && liveRoomsState.size >= 500) {
-          for (const [k, v] of liveRoomsState.entries()) {
-            if (v.participants.size === 0) {
-              liveRoomsState.delete(k);
-            }
-            if (liveRoomsState.size < 500) break;
-          }
-          if (liveRoomsState.size >= 500) {
-            socket.emit('error', { message: 'Live room capacity reached' });
-            return;
-          }
+        if (!ensureLiveRedisReady('live_chat:error', roomId)) {
+          socket.emit('unauthorized_room', {
+            room: roomId,
+            message: 'Live classroom state infrastructure is unavailable.'
+          });
+          return;
         }
 
         const authUser = socket.data?.user;
@@ -406,10 +403,6 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           }
         }
 
-        const roomKey = `live_room:${roomId}`;
-        socket.join(roomKey);
-
-        const st = await hydrateLiveRoomState(roomId);
         const requestedRole = typeof payload === 'object' ? String(payload?.role || '').toLowerCase() : '';
         const sessionRole: 'teacher' | 'student' =
           isStaffToken && requestedRole === 'teacher' ? 'teacher' : 'student';
@@ -424,95 +417,98 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           (typeof payload === 'object' && payload?.name ? String(payload.name).trim() : '') ||
           String(authUser?.name || (sessionRole === 'teacher' ? 'Instructor' : 'Student')).trim();
 
-        const liveMetaMap = (socket.data.liveRoomMeta ||= {}) as Record<
-          string,
-          { participantKey: string; role: 'teacher' | 'student'; name: string }
-        >;
-        liveMetaMap[roomId] = {
-          participantKey,
-          role: sessionRole,
-          name: participantName.slice(0, 60)
-        };
+        const roomKey = `live_room:${roomId}`;
+        socket.join(roomKey);
 
-        const mapKey = `${sessionRole}:${participantKey}`;
-        const existing = st.participants.get(mapKey);
-        if (existing) {
-          existing.socketIds.add(socket.id);
-          existing.name = participantName.slice(0, 60);
-        } else {
-          st.participants.set(mapKey, {
+        try {
+          await roomStore.joinParticipant(roomId, socket.id, {
             participantKey,
             userId: participantKey,
             name: participantName.slice(0, 60),
+            role: sessionRole
+          });
+
+          const liveMetaMap = (socket.data.liveRoomMeta ||= {}) as Record<
+            string,
+            { participantKey: string; role: 'teacher' | 'student'; name: string }
+          >;
+          liveMetaMap[roomId] = {
+            participantKey,
             role: sessionRole,
-            socketIds: new Set([socket.id]),
-            joinedAt: Date.now()
+            name: participantName.slice(0, 60)
+          };
+
+          const [settings, bannedUserIds, isBanned, activePollState, rosterPayload] = await Promise.all([
+            roomStore.getSettings(roomId),
+            sessionRole === 'teacher' ? roomStore.getBannedUsers(roomId) : Promise.resolve([]),
+            sessionRole === 'student' ? roomStore.isUserBanned(roomId, participantKey) : Promise.resolve(false),
+            roomStore.getActivePoll(roomId, participantKey),
+            roomStore.getRoomParticipants(roomId)
+          ]);
+
+          // Send authoritative cluster-wide moderation state directly to joining client
+          socket.emit('live_chat:state', {
+            roomId,
+            allowChat: settings.allowChat,
+            chatDelaySeconds: settings.chatDelaySeconds,
+            isBanned,
+            bannedUserIds: sessionRole === 'teacher' ? bannedUserIds : undefined,
+            activePoll: activePollState.poll,
+            myVoteOptionId: activePollState.myVoteOptionId
+          });
+
+          targetIo.to(roomKey).emit('live_room:viewers', {
+            roomId,
+            count: rosterPayload.count,
+            viewerCount: rosterPayload.viewerCount
+          });
+          targetIo.to(roomKey).emit('live_room:participants', rosterPayload);
+        } catch (err: any) {
+          logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_chat:join Redis error');
+          socket.leave(roomKey);
+          socket.emit('live_chat:error', {
+            roomId,
+            code: 'REDIS_UNAVAILABLE',
+            message: 'Unable to join live room right now.'
           });
         }
-
-        // Send authoritative moderation state directly to joining client
-        socket.emit('live_chat:state', {
-          roomId,
-          allowChat: st.allowChat,
-          chatDelaySeconds: st.chatDelaySeconds,
-          isBanned: sessionRole === 'student' && st.bannedUsers.has(participantKey),
-          bannedUserIds: sessionRole === 'teacher' ? Array.from(st.bannedUsers) : undefined,
-          activePoll: serializeLivePoll(st.activePoll),
-          myVoteOptionId: st.activePoll?.voters.get(participantKey) || null
-        });
-
-        const rosterPayload = serializeRoomParticipants(roomId, st);
-        io?.to(roomKey).emit('live_room:viewers', {
-          roomId,
-          count: rosterPayload.count,
-          viewerCount: rosterPayload.viewerCount
-        });
-        io?.to(roomKey).emit('live_room:participants', rosterPayload);
       }
     );
 
-    const removeSocketFromLiveRoom = (roomId: string) => {
-      const st = liveRoomsState.get(roomId);
+    const removeSocketFromLiveRoom = async (roomId: string): Promise<void> => {
       const roomKey = `live_room:${roomId}`;
       const liveMetaMap = socket.data?.liveRoomMeta as
         | Record<string, { participantKey: string; role: 'teacher' | 'student'; name: string }>
         | undefined;
       const meta = liveMetaMap?.[roomId];
-      if (st && meta) {
-        const mapKey = `${meta.role}:${meta.participantKey}`;
-        const entry = st.participants.get(mapKey);
-        if (entry) {
-          entry.socketIds.delete(socket.id);
-          if (entry.socketIds.size === 0) {
-            st.participants.delete(mapKey);
-          }
-        }
-        delete liveMetaMap![roomId];
+      const mapKeyHint = meta ? `${meta.role}:${meta.participantKey}` : undefined;
+      if (liveMetaMap && meta) {
+        delete liveMetaMap[roomId];
       }
-      if (st) {
-        const rosterPayload = serializeRoomParticipants(roomId, st);
-        io?.to(roomKey).emit('live_room:viewers', {
+
+      if (!roomStore.isAvailable()) return;
+
+      try {
+        await roomStore.leaveParticipant(roomId, socket.id, mapKeyHint);
+        if (!canBroadcastViaAdapter()) return;
+        const rosterPayload = await roomStore.getRoomParticipants(roomId);
+        if (!canBroadcastViaAdapter()) return;
+        targetIo.to(roomKey).emit('live_room:viewers', {
           roomId,
           count: rosterPayload.count,
           viewerCount: rosterPayload.viewerCount
         });
-        io?.to(roomKey).emit('live_room:participants', rosterPayload);
-
-        // Evict empty rooms from RAM to prevent unbounded memory leak across ended classes
-        if (st.participants.size === 0 && !st.activePoll) {
-          liveRoomsState.delete(roomId);
-        }
-      } else {
-        const count = Math.max(0, (io?.sockets.adapter.rooms.get(roomKey)?.size || 1) - 1);
-        io?.to(roomKey).emit('live_room:viewers', { roomId, count, viewerCount: count });
+        targetIo.to(roomKey).emit('live_room:participants', rosterPayload);
+      } catch (err: any) {
+        logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_chat:leave Redis cleanup error');
       }
     };
 
-    socket.on('live_chat:leave', (roomId: string) => {
+    socket.on('live_chat:leave', async (roomId: string) => {
       if (!roomId || typeof roomId !== 'string') return;
       const roomKey = `live_room:${roomId}`;
       socket.leave(roomKey);
-      removeSocketFromLiveRoom(roomId);
+      await removeSocketFromLiveRoom(roomId);
     });
 
     socket.on(
@@ -526,28 +522,32 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
         }
         const roomId = String(payload?.roomId || '').trim();
         if (!roomId || !/^[a-zA-Z0-9_\-:]+$/.test(roomId)) return;
+        if (!ensureLiveRedisReady('live_chat:error', roomId)) return;
 
-        const st = await hydrateLiveRoomState(roomId);
-        const dbPatch: Record<string, any> = {};
-        if (typeof payload.allowChat === 'boolean') {
-          st.allowChat = payload.allowChat;
-          dbPatch.allowChat = payload.allowChat;
-        }
-        if (typeof payload.chatDelaySeconds === 'number' && Number.isFinite(payload.chatDelaySeconds)) {
-          const cleanDelay = Math.max(0, Math.min(300, Math.round(payload.chatDelaySeconds)));
-          st.chatDelaySeconds = cleanDelay;
-          dbPatch.chatDelaySeconds = cleanDelay;
-        }
+        try {
+          const updated = await roomStore.updateModerationSettings(roomId, {
+            allowChat: payload.allowChat,
+            chatDelaySeconds: payload.chatDelaySeconds
+          });
 
-        if (Object.keys(dbPatch).length > 0) {
-          LiveSession.findOneAndUpdate({ roomId }, dbPatch).catch(() => {});
-        }
+          const dbPatch: Record<string, any> = {};
+          if (typeof payload.allowChat === 'boolean') dbPatch.allowChat = updated.allowChat;
+          if (typeof payload.chatDelaySeconds === 'number' && Number.isFinite(payload.chatDelaySeconds)) {
+            dbPatch.chatDelaySeconds = updated.chatDelaySeconds;
+          }
+          if (Object.keys(dbPatch).length > 0) {
+            LiveSession.findOneAndUpdate({ roomId }, dbPatch).catch(() => {});
+          }
 
-        io?.to(`live_room:${roomId}`).emit('live_chat:settings_updated', {
-          roomId,
-          allowChat: st.allowChat,
-          chatDelaySeconds: st.chatDelaySeconds
-        });
+          targetIo.to(`live_room:${roomId}`).emit('live_chat:settings_updated', {
+            roomId,
+            allowChat: updated.allowChat,
+            chatDelaySeconds: updated.chatDelaySeconds
+          });
+        } catch (err: any) {
+          logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] update_settings Redis error');
+          socket.emit('live_chat:error', { roomId, code: 'REDIS_UNAVAILABLE', message: 'Failed updating room settings.' });
+        }
       }
     );
 
@@ -563,24 +563,24 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
         const roomId = String(payload?.roomId || '').trim();
         const targetUserId = String(payload?.targetUserId || '').trim();
         if (!roomId || !targetUserId) return;
+        if (!ensureLiveRedisReady('live_chat:error', roomId)) return;
 
-        const st = await hydrateLiveRoomState(roomId);
-        const shouldBan = payload.ban !== false;
-        if (shouldBan) {
-          st.bannedUsers.add(targetUserId);
-        } else {
-          st.bannedUsers.delete(targetUserId);
+        try {
+          const shouldBan = payload.ban !== false;
+          const bannedList = await roomStore.setUserBanStatus(roomId, targetUserId, shouldBan);
+          LiveSession.findOneAndUpdate({ roomId }, { bannedChatUserIds: bannedList }).catch(() => {});
+
+          const rosterPayload = await roomStore.getRoomParticipants(roomId);
+          targetIo.to(`live_room:${roomId}`).emit('live_chat:ban_status', {
+            roomId,
+            targetUserId,
+            isBanned: shouldBan
+          });
+          targetIo.to(`live_room:${roomId}`).emit('live_room:participants', rosterPayload);
+        } catch (err: any) {
+          logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] ban_user Redis error');
+          socket.emit('live_chat:error', { roomId, code: 'REDIS_UNAVAILABLE', message: 'Failed updating user moderation.' });
         }
-
-        const bannedList = Array.from(st.bannedUsers);
-        LiveSession.findOneAndUpdate({ roomId }, { bannedChatUserIds: bannedList }).catch(() => {});
-
-        io?.to(`live_room:${roomId}`).emit('live_chat:ban_status', {
-          roomId,
-          targetUserId,
-          isBanned: shouldBan
-        });
-        io?.to(`live_room:${roomId}`).emit('live_room:participants', serializeRoomParticipants(roomId, st));
       }
     );
 
@@ -595,7 +595,6 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
         const message = String(payload?.message || '').trim().slice(0, 600);
         if (!roomId || !message || !/^[a-zA-Z0-9_\-:]+$/.test(roomId)) return;
 
-        const st = await hydrateLiveRoomState(roomId);
         const user = socket.data?.user;
         if (!user?.id) {
           socket.emit('live_chat:error', {
@@ -605,6 +604,8 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           });
           return;
         }
+        if (!ensureLiveRedisReady('live_chat:error', roomId)) return;
+
         const userRole = String(user?.role || '').toUpperCase();
         const liveMeta = (socket.data?.liveRoomMeta as Record<string, any> | undefined)?.[roomId];
 
@@ -616,46 +617,56 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
 
         const senderKey =
           liveMeta?.participantKey ||
-          String(payload?.userId || '').trim() ||
           (user?.id ? String(user.id) : '') ||
+          String(payload?.userId || '').trim() ||
           socket.id;
 
-        if (!isActingTeacher) {
-          if (!st.allowChat) {
-            socket.emit('live_chat:error', {
-              roomId,
-              code: 'CHAT_DISABLED',
-              message: 'Live chat is disabled by the instructor.'
-            });
-            return;
-          }
+        try {
+          if (!isActingTeacher) {
+            const [settings, isBanned] = await Promise.all([
+              roomStore.getSettings(roomId),
+              roomStore.isUserBanned(roomId, senderKey)
+            ]);
 
-          if (st.bannedUsers.has(senderKey)) {
-            socket.emit('live_chat:error', {
-              roomId,
-              code: 'CHAT_BANNED',
-              message: 'You are restricted from sending messages in this live chat.'
-            });
-            return;
-          }
-
-          if (st.chatDelaySeconds > 0) {
-            const now = Date.now();
-            const lastSent = st.lastSentAtByUser.get(senderKey) || 0;
-            const elapsedMs = now - lastSent;
-            const waitMs = st.chatDelaySeconds * 1000 - elapsedMs;
-            if (waitMs > 0) {
-              const retryAfterSeconds = Math.ceil(waitMs / 1000);
+            if (!settings.allowChat) {
               socket.emit('live_chat:error', {
                 roomId,
-                code: 'CHAT_SLOW_MODE',
-                retryAfterSeconds,
-                message: `Slow mode active. Wait ${retryAfterSeconds}s before sending another message.`
+                code: 'CHAT_DISABLED',
+                message: 'Live chat is disabled by the instructor.'
               });
               return;
             }
-            st.lastSentAtByUser.set(senderKey, now);
+
+            if (isBanned) {
+              socket.emit('live_chat:error', {
+                roomId,
+                code: 'CHAT_BANNED',
+                message: 'You are restricted from sending messages in this live chat.'
+              });
+              return;
+            }
+
+            if (settings.chatDelaySeconds > 0) {
+              const slowCheck = await roomStore.checkAndRecordSlowMode(roomId, senderKey, settings.chatDelaySeconds);
+              if (!slowCheck.allowed) {
+                socket.emit('live_chat:error', {
+                  roomId,
+                  code: 'CHAT_SLOW_MODE',
+                  retryAfterSeconds: slowCheck.retryAfterSeconds,
+                  message: `Slow mode active. Wait ${slowCheck.retryAfterSeconds}s before sending another message.`
+                });
+                return;
+              }
+            }
           }
+        } catch (err: any) {
+          logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_chat:send Redis error');
+          socket.emit('live_chat:error', {
+            roomId,
+            code: 'REDIS_UNAVAILABLE',
+            message: 'Unable to validate chat rules right now.'
+          });
+          return;
         }
 
         const senderName = String(
@@ -665,7 +676,7 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           .trim()
           .slice(0, 60);
 
-        io?.to(`live_room:${roomId}`).emit('live_chat:message', {
+        targetIo.to(`live_room:${roomId}`).emit('live_chat:message', {
           id: `lmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           roomId,
           senderId: senderKey,
@@ -695,26 +706,18 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           socket.emit('live_poll:error', { message: 'Provide a poll question and at least 2 options.' });
           return;
         }
+        if (!ensureLiveRedisReady('live_poll:error', roomId)) return;
 
-        const st = await hydrateLiveRoomState(roomId);
-        st.activePoll = {
-          id: `lpoll_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          roomId,
-          question,
-          options: rawOptions.slice(0, 6).map((label, idx) => ({
-            id: `opt_${idx + 1}`,
-            label,
-            votes: 0
-          })),
-          status: 'open',
-          createdAt: Date.now(),
-          voters: new Map<string, string>()
-        };
-
-        io?.to(`live_room:${roomId}`).emit('live_poll:updated', {
-          roomId,
-          poll: serializeLivePoll(st.activePoll)
-        });
+        try {
+          const poll = await roomStore.createPoll(roomId, question, rawOptions);
+          targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+            roomId,
+            poll
+          });
+        } catch (err: any) {
+          logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_poll:create Redis error');
+          socket.emit('live_poll:error', { roomId, message: 'Failed creating live poll.' });
+        }
       }
     );
 
@@ -731,41 +734,40 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
           socket.emit('live_poll:error', { roomId, message: 'Please sign in to vote in live polls.' });
           return;
         }
-
-        const st = await hydrateLiveRoomState(roomId);
-        const poll = st.activePoll;
-        if (!poll || poll.id !== pollId) {
-          socket.emit('live_poll:error', { roomId, message: 'Poll is no longer active.' });
-          return;
-        }
-        if (poll.status !== 'open') {
-          socket.emit('live_poll:error', { roomId, message: 'This poll has been closed.' });
-          return;
-        }
+        if (!ensureLiveRedisReady('live_poll:error', roomId)) return;
 
         const liveMeta = (socket.data?.liveRoomMeta as Record<string, any> | undefined)?.[roomId];
         const voterKey =
           liveMeta?.participantKey ||
-          String(payload?.userId || '').trim() ||
           (socket.data?.user?.id ? String(socket.data.user.id) : '') ||
+          String(payload?.userId || '').trim() ||
           socket.id;
 
-        if (poll.voters.has(voterKey)) {
-          socket.emit('live_poll:error', { roomId, message: 'You have already voted in this poll.' });
-          return;
+        try {
+          const result = await roomStore.votePoll(roomId, pollId, voterKey, optionId);
+          if (!result.ok) {
+            const msgMap: Record<string, string> = {
+              POLL_NOT_FOUND: 'Poll is no longer active.',
+              POLL_CLOSED: 'This poll has been closed.',
+              ALREADY_VOTED: 'You have already voted in this poll.',
+              INVALID_OPTION: 'Invalid poll option selected.'
+            };
+            socket.emit('live_poll:error', {
+              roomId,
+              message: msgMap[result.errorCode || ''] || 'Unable to record vote.'
+            });
+            return;
+          }
+
+          socket.emit('live_poll:vote_ack', { roomId, pollId, optionId });
+          targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+            roomId,
+            poll: result.poll
+          });
+        } catch (err: any) {
+          logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_poll:vote Redis error');
+          socket.emit('live_poll:error', { roomId, message: 'Failed submitting vote.' });
         }
-
-        const targetOpt = poll.options.find((o) => o.id === optionId);
-        if (!targetOpt) return;
-
-        targetOpt.votes += 1;
-        poll.voters.set(voterKey, optionId);
-
-        socket.emit('live_poll:vote_ack', { roomId, pollId, optionId });
-        io?.to(`live_room:${roomId}`).emit('live_poll:updated', {
-          roomId,
-          poll: serializeLivePoll(poll)
-        });
       }
     );
 
@@ -778,18 +780,18 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       }
       const roomId = String(payload?.roomId || '').trim();
       if (!roomId) return;
+      if (!ensureLiveRedisReady('live_poll:error', roomId)) return;
 
-      const st = await hydrateLiveRoomState(roomId);
-      if (!st.activePoll) return;
-      if (payload?.pollId && st.activePoll.id !== payload.pollId) return;
-
-      st.activePoll.status = 'closed';
-      st.activePoll.closedAt = Date.now();
-
-      io?.to(`live_room:${roomId}`).emit('live_poll:updated', {
-        roomId,
-        poll: serializeLivePoll(st.activePoll)
-      });
+      try {
+        const poll = await roomStore.closePoll(roomId, payload?.pollId);
+        if (!poll) return;
+        targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+          roomId,
+          poll
+        });
+      } catch (err: any) {
+        logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_poll:close Redis error');
+      }
     });
 
     socket.on('live_poll:clear', async (payload: { roomId?: string }) => {
@@ -797,29 +799,73 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       const userRole = String(authUser?.role || '').toUpperCase();
       if (!ADMIN_SOCKET_ROLES.has(userRole)) return;
       const roomId = String(payload?.roomId || '').trim();
-      if (!roomId) return;
-      const st = await hydrateLiveRoomState(roomId);
-      st.activePoll = null;
-      io?.to(`live_room:${roomId}`).emit('live_poll:updated', {
-        roomId,
-        poll: null
-      });
+      if (!roomId || !roomStore.isAvailable()) return;
+
+      try {
+        await roomStore.clearPoll(roomId);
+        targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+          roomId,
+          poll: null
+        });
+      } catch (err: any) {
+        logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_poll:clear Redis error');
+      }
     });
 
     socket.on('disconnecting', () => {
       for (const r of socket.rooms) {
         if (r.startsWith('live_room:')) {
           const roomId = r.slice(10);
-          removeSocketFromLiveRoom(roomId);
+          trackCleanup(removeSocketFromLiveRoom(roomId));
         }
       }
     });
 
     socket.on('disconnect', () => {
-      // No per-socket timer to clean up; sliding window is stateless
+      // No per-socket timer to clean up; presence cleanup runs in `disconnecting` and Redis TTL
     });
   });
 
+  const close = async (): Promise<void> => {
+    isClosing = true;
+    await new Promise<void>((resolve) => {
+      targetIo.close(() => resolve());
+    }).catch(() => {});
+    if (pendingCleanups.size > 0) {
+      await Promise.allSettled(Array.from(pendingCleanups));
+    }
+    await Promise.allSettled(
+      [pubClient, subClient].map(async (client) => {
+        if (!client) return;
+        try {
+          await client.quit();
+        } catch {
+          try {
+            client.disconnect();
+          } catch {}
+        }
+      })
+    );
+  };
+
+  return {
+    io: targetIo,
+    pubClient,
+    subClient,
+    redisAdapterAttached,
+    close
+  };
+};
+
+export const initSocket = async (
+  server: HTTPServer,
+  options: CreateSocketServerOptions = {}
+): Promise<SocketIOServer> => {
+  const handle = await createSocketServer(server, options);
+  activeSocketHandle = handle;
+  io = handle.io;
+  socketPubClient = handle.pubClient;
+  socketSubClient = handle.subClient;
   return io;
 };
 
@@ -1065,7 +1111,7 @@ export const broadcastFreeLectureUpdated = (item: any): void => {
 
 export const broadcastFreeLectureDeleted = (itemId: string, extra?: Record<string, any>): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting free_lecture:deleted for: ${itemId}`);
+    logger.debug({ itemId }, '[Socket.IO] Emitting free_lecture:deleted');
     const payload = { id: itemId, ...extra };
     io.emit('free_lecture:deleted', payload);
     io.emit('cms_updated', { type: 'free_lecture', action: 'delete', ...payload, timestamp: Date.now() });
@@ -1140,7 +1186,7 @@ export const broadcastReviewUpdated = (review: any): void => {
 
 export const broadcastReviewDeleted = (reviewId: string): void => {
   if (io) {
-    console.log(`[Socket.IO] Emitting review:deleted: ${reviewId}`);
+    logger.debug({ reviewId }, '[Socket.IO] Emitting review:deleted');
     io.emit('review:deleted', { id: reviewId });
     io.emit('cms_updated', { type: 'reviews', action: 'delete', id: reviewId, timestamp: Date.now() });
   }

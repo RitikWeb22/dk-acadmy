@@ -64,11 +64,7 @@ export const sendPasswordResetOtpEmail = async (toEmail, studentName, otp) => {
             logger.error('[EmailService] Refusing console OTP fallback in production (SMTP_PASS not configured)');
             return { success: false, deliveredVia: 'console', error: 'Email delivery service is not configured.' };
         }
-        console.log('\n======================================================');
-        console.log(`[DEV OTP DISPATCH] DK Academy JEE Account Recovery`);
-        console.log(`Recipient : ${cleanEmail} (${displayName})`);
-        console.log(`OTP Code  : >>> ${otp} <<< (Valid for 10 minutes)`);
-        console.log('======================================================\n');
+        logger.debug({ recipientDomain: cleanEmail.split('@')[1] || 'unknown', otp }, '[EmailService] DEV password reset OTP fallback (SMTP_PASS not configured)');
         return { success: true, deliveredVia: 'console' };
     }
     try {
@@ -180,11 +176,7 @@ export const sendSignupOtpEmail = async (toEmail, studentName, otp) => {
             logger.error('[EmailService] Refusing console signup OTP fallback in production (SMTP_PASS not configured)');
             return { success: false, deliveredVia: 'console', error: 'Email delivery service is not configured.' };
         }
-        console.log('\n======================================================');
-        console.log(`[DEV SIGNUP OTP DISPATCH] DK Academy JEE Registration`);
-        console.log(`Recipient : ${cleanEmail} (${displayName})`);
-        console.log(`OTP Code  : >>> ${otp} <<< (Valid for 10 minutes)`);
-        console.log('======================================================\n');
+        logger.debug({ recipientDomain: cleanEmail.split('@')[1] || 'unknown', otp }, '[EmailService] DEV signup OTP fallback (SMTP_PASS not configured)');
         return { success: true, deliveredVia: 'console' };
     }
     try {

@@ -93,15 +93,17 @@ function parseSingleQuestionChunk(chunk, indexFallback, options) {
         shift = (examTagMatch[3] ? `${examTagMatch[3]} ` : '') + (examTagMatch[4] || '').trim();
     }
     // Marks tag: e.g. "+4 / -1 Marks" or "+3 / -0"
-    const marksMatch = chunk.match(/\+?\s*(\d+)\s*\/\s*[-−]?\s*(\d+)\s*Marks?/i);
+    const marksMatch = chunk.match(/\+?\s*(\d+(?:\.\d+)?)\s*\/\s*[-−]?\s*(\d+(?:\.\d+)?)\s*Marks?/i);
     if (marksMatch) {
-        positiveMarks = parseInt(marksMatch[1], 10);
-        negativeMarks = parseInt(marksMatch[2], 10);
+        positiveMarks = parseFloat(marksMatch[1]);
+        negativeMarks = Math.abs(parseFloat(marksMatch[2]));
     }
     // Section detection: Section A or Section B / Numerical
     if (/\b(?:Section\s*B|Numerical\s*Answer|Integer\s*Type)\b/i.test(chunk)) {
         section = 'B';
-        negativeMarks = 0; // Section B JEE standard
+        if (!marksMatch && options.negativeMarks === undefined) {
+            negativeMarks = 0; // Section B fallback when no explicit marking scheme is provided
+        }
     }
     // Answer key detection: e.g. "Ans: B", "Answer: (2)", "Correct Option - C"
     let correctKey;

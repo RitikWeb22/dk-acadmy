@@ -20,7 +20,9 @@ import { getGeminiConfig, updateGeminiConfig } from '../controllers/aiFormatCont
 
 import mongoose from 'mongoose';
 import os from 'os';
-import { getMongoPoolMetrics } from '../config/db.js';
+import { getMongoPoolMetrics, getIsShuttingDown } from '../config/db.js';
+import { checkRedisHealth, getRedisHealthSummary } from '../config/redis.js';
+import { env } from '../config/env.js';
 import { optionalProtect, protect, authorize, denyByDefaultApiGate, AuthRequest } from '../middlewares/authMiddleware.js';
 
 const router = Router();
@@ -33,11 +35,12 @@ router.get('/health', (req, res) => {
   res.status(200).json({
     status: 'healthy',
     message: 'DK Academy JEE Backend API is operational',
+    redis: getRedisHealthSummary(),
     timestamp: new Date().toISOString()
   });
 });
 
-// Liveness probe (process is alive)
+// Liveness probe (process is alive — strictly independent of MongoDB & Redis availability)
 router.get('/health/liveness', (req, res) => {
   res.status(200).json({
     status: 'alive',
@@ -46,30 +49,66 @@ router.get('/health/liveness', (req, res) => {
   });
 });
 
-// Readiness probe (process + database ready to accept traffic)
-router.get('/health/readiness', (req, res) => {
+// Readiness probe (process + database + required distributed Redis ready to accept traffic; 503 during shutdown draining)
+router.get('/health/readiness', async (req, res) => {
+  if (getIsShuttingDown()) {
+    res.status(503).json({
+      status: 'shutting_down',
+      database: mongoose.connection.readyState === 1 ? 'draining' : 'disconnected',
+      dbReadyState: mongoose.connection.readyState,
+      redis: {
+        ...getRedisHealthSummary(),
+        status: 'draining',
+        ready: false
+      },
+      timestamp: new Date().toISOString()
+    });
+    return;
+  }
+
   const isDbReady = mongoose.connection.readyState === 1;
-  if (isDbReady) {
+  const redisHealth = await checkRedisHealth();
+  const isRedisRequired = redisHealth.configured || env.NODE_ENV === 'production';
+  const isRedisSatisfied = !isRedisRequired || redisHealth.ready;
+
+  if (isDbReady && isRedisSatisfied) {
     res.status(200).json({
       status: 'ready',
       database: 'connected',
       uptimeSeconds: Math.floor(process.uptime()),
+      redis: {
+        configured: redisHealth.configured,
+        status: redisHealth.status,
+        ready: redisHealth.ready,
+        latencyMs: redisHealth.latencyMs,
+        error: redisHealth.error,
+        lastCheckedAt: redisHealth.lastCheckedAt
+      },
       timestamp: new Date().toISOString()
     });
   } else {
     res.status(503).json({
       status: 'degraded',
-      database: 'disconnected',
+      database: isDbReady ? 'connected' : 'disconnected',
       dbReadyState: mongoose.connection.readyState,
+      redis: {
+        configured: redisHealth.configured,
+        status: redisHealth.status,
+        ready: redisHealth.ready,
+        latencyMs: redisHealth.latencyMs,
+        error: redisHealth.error,
+        lastCheckedAt: redisHealth.lastCheckedAt
+      },
       timestamp: new Date().toISOString()
     });
   }
 });
 
 // Operational & Cluster Metrics Endpoint (Restricted to verified administrators)
-router.get('/health/metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', 'DIRECTOR'), (req: AuthRequest, res) => {
+router.get('/health/metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', 'DIRECTOR'), async (req: AuthRequest, res) => {
   const mem = process.memoryUsage();
   const pool = getMongoPoolMetrics();
+  const redisHealth = await checkRedisHealth();
   const rawRole = String(req.user?.role || '').toUpperCase();
   const isAdmin = ['ADMIN', 'SUPER_ADMIN', 'DIRECTOR'].includes(rawRole);
 
@@ -110,14 +149,16 @@ router.get('/health/metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', 'DIRECT
       heapUsed: Math.round((mem.heapUsed / 1024 / 1024) * 100) / 100,
       ...(isAdmin ? { external: Math.round((mem.external / 1024 / 1024) * 100) / 100 } : {})
     },
-    databasePool: poolSanitized
+    databasePool: poolSanitized,
+    redis: redisHealth
   });
 });
 
 // Strict Admin-Only Metrics Route (Guaranteed 401/403 for unauthorized requests)
-router.get('/health/admin-metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', 'DIRECTOR'), (req: AuthRequest, res) => {
+router.get('/health/admin-metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', 'DIRECTOR'), async (req: AuthRequest, res) => {
   const mem = process.memoryUsage();
   const pool = getMongoPoolMetrics();
+  const redisHealth = await checkRedisHealth();
 
   res.status(200).json({
     status: 'ok',
@@ -139,7 +180,8 @@ router.get('/health/admin-metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', '
       heapUsed: Math.round((mem.heapUsed / 1024 / 1024) * 100) / 100,
       external: Math.round((mem.external / 1024 / 1024) * 100) / 100
     },
-    databasePool: pool
+    databasePool: pool,
+    redis: redisHealth
   });
 });
 

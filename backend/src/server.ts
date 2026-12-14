@@ -1,102 +1,220 @@
 import http from 'http';
 import { env } from './config/env.js';
 import { app } from './app.js';
-import { connectDB, disconnectDB } from './config/db.js';
-import { initSocket, getIO } from './sockets/socket.js';
+import { connectDB, disconnectDB, setShuttingDown } from './config/db.js';
+import { initSocket, closeSocketServer } from './sockets/socket.js';
 import { initRedis, disconnectRedis } from './config/redis.js';
+import { videoTranscodeService } from './services/videoTranscodeService.js';
 import { logger } from './config/logger.js';
 
 const PORT = env.PORT;
 
 // Create HTTP server with reverse-proxy-safe keep-alive and header timeouts
 // Prevents intermittent 502 Bad Gateway behind LiteSpeed / Nginx / Cloudflare (60s keep-alive)
-const server = http.createServer(app);
+export const server = http.createServer(app);
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 server.requestTimeout = 125000;
 
-// Initialize Socket.io
-initSocket(server);
+export interface StartServerDeps {
+  port?: number;
+  host?: string;
+  connectDb?: typeof connectDB;
+  initRedisFn?: typeof initRedis;
+  seedDb?: () => Promise<void>;
+  initSocketFn?: (srv: http.Server) => unknown | Promise<unknown>;
+  httpServer?: http.Server;
+  onReady?: () => void;
+}
 
-// Start Server and Connect DB
-const startServer = () => {
-  server.listen(PORT, '0.0.0.0', () => {
-    logger.info({ port: PORT, env: env.NODE_ENV }, `[Server] Running on http://0.0.0.0:${PORT} in ${env.NODE_ENV} mode`);
-    logger.info({ port: PORT }, `[Socket.io] Realtime gateway active on port ${PORT}`);
-    if (typeof process.send === 'function') {
-      process.send('ready');
-    }
-  });
+let isShuttingDown = false;
+let socketInitialized = false;
 
-  // Connect to Redis in background
-  initRedis().catch((err) => {
-    logger.warn({ err: err.message }, '[Redis] Initial connection failed');
-  });
+/**
+ * Connects required datastores (MongoDB + seed) BEFORE binding the HTTP listener,
+ * ensuring the application fails closed rather than accepting traffic while unready.
+ */
+export const startServer = async (deps: StartServerDeps = {}): Promise<http.Server> => {
+  isShuttingDown = false;
+  setShuttingDown(false);
 
-  // Connect to DB in background and seed initial data
-  connectDB()
-    .then(async () => {
+  const targetPort = deps.port ?? PORT;
+  const targetHost = deps.host ?? '0.0.0.0';
+  const connectDbFn = deps.connectDb ?? connectDB;
+  const initRedisFn = deps.initRedisFn ?? initRedis;
+  const targetServer = deps.httpServer ?? server;
+  const initSocketFn = deps.initSocketFn ?? initSocket;
+  const seedDbFn =
+    deps.seedDb ??
+    (async () => {
       const { seedInitialDatabase } = await import('./config/seedDB.js');
       await seedInitialDatabase();
-    })
-    .catch((err) => {
-      logger.error({ err: err.message }, '[MongoDB] Initial connection failed');
     });
+
+  // 1. Initialize Redis in best-effort mode concurrently while waiting for critical MongoDB startup
+  const redisPromise = initRedisFn().catch((err) => {
+    logger.warn({ err: err?.message || err }, '[Redis] Initial connection failed; continuing in fallback mode');
+    return null;
+  });
+
+  // 2. Fail closed if MongoDB cannot initialize at boot
+  const dbReady = await connectDbFn({ throwOnFailure: true, retryInBackground: false });
+  if (!dbReady) {
+    throw new Error('[Startup] MongoDB connection failed during initialization');
+  }
+
+  // Ensure Redis initialization attempt has settled before wiring Socket.IO adapter
+  await redisPromise;
+
+  // 3. Complete critical seed/initialization BEFORE opening HTTP port
+  await seedDbFn();
+
+  // 4. Initialize Socket.IO (awaits @socket.io/redis-adapter before accepting connections)
+  if (!socketInitialized || deps.httpServer) {
+    await initSocketFn(targetServer);
+    if (!deps.httpServer) {
+      socketInitialized = true;
+    }
+  }
+
+  // 5. Open HTTP listener ONLY after DB initialization & seeding succeed
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      targetServer.off('error', onError);
+      reject(err);
+    };
+    targetServer.once('error', onError);
+    targetServer.listen(targetPort, targetHost, () => {
+      targetServer.off('error', onError);
+      const addr = targetServer.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : targetPort;
+      logger.info({ port: boundPort, env: env.NODE_ENV }, `[Server] Running on http://${targetHost}:${boundPort} in ${env.NODE_ENV} mode`);
+      logger.info({ port: boundPort }, `[Socket.io] Realtime gateway active on port ${boundPort}`);
+      if (deps.onReady) {
+        deps.onReady();
+      } else if (typeof process.send === 'function') {
+        process.send('ready');
+      }
+      resolve();
+    });
+  });
+
+  return targetServer;
 };
 
+export interface ShutdownOptions {
+  exitProcess?: boolean;
+  httpServer?: http.Server;
+  disconnectDbFn?: typeof disconnectDB;
+  disconnectRedisFn?: typeof disconnectRedis;
+  closeSocketFn?: typeof closeSocketServer;
+  stopTranscodingFn?: () => void;
+  timeoutMs?: number;
+}
+
 // Idempotent graceful shutdown handling (aligned with PM2 kill_timeout: 12000)
-let isShuttingDown = false;
-const shutdown = async (signal: string, exitCode = 0) => {
+export const shutdown = async (
+  signal: string,
+  exitCode = 0,
+  options: ShutdownOptions = {}
+): Promise<void> => {
   if (isShuttingDown) return;
   isShuttingDown = true;
-  logger.info({ signal }, `[Server] Received ${signal}. Starting graceful shutdown...`);
+  setShuttingDown(true);
+
+  const exitProcess = options.exitProcess !== false;
+  const targetServer = options.httpServer ?? server;
+  const disconnectDbFn = options.disconnectDbFn ?? disconnectDB;
+  const disconnectRedisFn = options.disconnectRedisFn ?? disconnectRedis;
+  const closeSocketFn = options.closeSocketFn ?? closeSocketServer;
+  const stopTranscodingFn = options.stopTranscodingFn ?? (() => videoTranscodeService.stopAll());
+  const timeoutMs = options.timeoutMs ?? 10000;
+
+  logger.info({ signal }, `[Server] Received ${signal}. Readiness disabled; draining connections...`);
 
   const forceTimer = setTimeout(() => {
     logger.error('[Server] Graceful shutdown timeout exceeded. Forcing exit.');
-    process.exit(1);
-  }, 10000);
+    try {
+      (targetServer as any).closeAllConnections?.();
+    } catch {}
+    if (exitProcess) {
+      process.exit(1);
+    }
+  }, timeoutMs);
   forceTimer.unref();
 
+  // Stop enqueueing or running background FFmpeg child processes
   try {
-    const io = getIO();
-    if (io) {
-      await new Promise<void>((resolve) => {
-        io.close(() => resolve());
-      }).catch(() => {});
-    }
-  } catch {
-    // ignore socket close error
+    stopTranscodingFn();
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, '[Server] Warning stopping video transcoding service');
   }
 
-  server.close(async () => {
-    logger.info('[Server] HTTP server closed.');
-    try {
-      await Promise.allSettled([disconnectDB(), disconnectRedis()]);
-      clearTimeout(forceTimer);
-      process.exit(exitCode);
-    } catch (err) {
-      logger.error({ err }, '[Server] Error during database/redis disconnection');
-      process.exit(1);
+  // Close Socket.IO server and its dedicated Redis pub/sub clients
+  try {
+    await closeSocketFn();
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, '[Server] Warning closing Socket.IO server');
+  }
+
+  // Stop accepting new HTTP requests and drain active keep-alive sockets
+  await new Promise<void>((resolve) => {
+    if (!targetServer.listening) {
+      resolve();
+      return;
+    }
+    targetServer.close(() => {
+      logger.info('[Server] HTTP server closed.');
+      resolve();
+    });
+    if (typeof (targetServer as any).closeIdleConnections === 'function') {
+      (targetServer as any).closeIdleConnections();
     }
   });
 
-  // Close idle HTTP keep-alive sockets immediately so server.close() finishes promptly
-  if (typeof server.closeIdleConnections === 'function') {
-    server.closeIdleConnections();
+  try {
+    await Promise.allSettled([disconnectDbFn(), disconnectRedisFn()]);
+    clearTimeout(forceTimer);
+    if (exitProcess) {
+      process.exit(exitCode);
+    }
+  } catch (err: any) {
+    logger.error({ err: err?.message || err }, '[Server] Error during database/redis disconnection');
+    clearTimeout(forceTimer);
+    if (exitProcess) {
+      process.exit(1);
+    }
   }
 };
 
-// Global Crash Protection & Process Guards
-process.on('uncaughtException', (err: Error) => {
-  logger.fatal({ err: err.message, stack: err.stack }, '[FATAL] Uncaught Exception — initiating graceful restart');
-  shutdown('uncaughtException', 1);
-});
+export const registerProcessHandlers = (): void => {
+  process.on('uncaughtException', (err: Error) => {
+    logger.fatal({ err: err.message, stack: err.stack }, '[FATAL] Uncaught Exception — initiating graceful restart');
+    void shutdown('uncaughtException', 1);
+  });
 
-process.on('unhandledRejection', (reason: any) => {
-  logger.error({ reason: reason?.message || String(reason) }, '[UNHANDLED PROMISE REJECTION]');
-});
+  process.on('unhandledRejection', (reason: any) => {
+    logger.error(
+      {
+        reason: reason instanceof Error ? reason.message : String(reason),
+        stack: reason instanceof Error ? reason.stack : undefined
+      },
+      '[UNHANDLED PROMISE REJECTION]'
+    );
+  });
 
-process.on('SIGTERM', () => shutdown('SIGTERM', 0));
-process.on('SIGINT', () => shutdown('SIGINT', 0));
+  process.on('SIGTERM', () => void shutdown('SIGTERM', 0));
+  process.on('SIGINT', () => void shutdown('SIGINT', 0));
+};
 
-startServer();
+if (env.NODE_ENV !== 'test') {
+  registerProcessHandlers();
+  startServer().catch(async (err: any) => {
+    logger.fatal(
+      { err: err?.message || String(err), stack: err?.stack },
+      '[FATAL] Application startup failed — refusing to accept traffic'
+    );
+    await Promise.allSettled([disconnectRedis(), disconnectDB()]);
+    process.exit(1);
+  });
+}

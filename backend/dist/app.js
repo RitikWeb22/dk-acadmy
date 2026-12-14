@@ -231,7 +231,9 @@ app.use(cors((req, callback) => {
     return callback(null, { origin: false });
 }));
 // Razorpay Webhook endpoint mounted with raw body parser BEFORE global express.json()
-app.post(['/api/v1/payment/webhook', '/api/payment/webhook'], globalApiLimiter, express.raw({ type: 'application/json', limit: '1mb' }), handleRazorpayWebhook);
+// Exempted from globalApiLimiter per security architecture: authenticated strictly via
+// X-Razorpay-Signature HMAC-SHA256 verification and protected by WebhookEvent DB idempotency.
+app.post(['/api/v1/payment/webhook', '/api/payment/webhook'], express.raw({ type: 'application/json', limit: '1mb' }), handleRazorpayWebhook);
 // Request body parsers with generous limits for rich media & base64 attachments
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ limit: '15mb', extended: true }));

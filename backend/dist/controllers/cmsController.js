@@ -1,6 +1,7 @@
 import { CMSConfig } from '../models/CMS.js';
 import { broadcastCMSUpdated } from '../sockets/socket.js';
 import { cacheGet, cacheSet, cacheDel } from '../config/redis.js';
+import { invalidateSeoMetaCache } from '../utils/seoRenderer.js';
 const PUBLIC_CMS_KEYS = new Set([
     'navbar',
     'footer',
@@ -69,6 +70,9 @@ export const saveCMSConfig = async (req, res) => {
         const config = await CMSConfig.findOneAndUpdate({ key: type }, { key: type, data, updatedAt: new Date() }, { upsert: true, returnDocument: 'after' });
         // Invalidate Redis cache
         await cacheDel(`cms:${type}`);
+        if (type === 'pages') {
+            await invalidateSeoMetaCache();
+        }
         broadcastCMSUpdated(type);
         res.status(200).json({
             success: true,
@@ -86,6 +90,9 @@ export const resetCMSConfig = async (req, res) => {
         await CMSConfig.findOneAndDelete({ key: type });
         // Invalidate Redis cache
         await cacheDel(`cms:${type}`);
+        if (type === 'pages') {
+            await invalidateSeoMetaCache();
+        }
         broadcastCMSUpdated(type);
         res.status(200).json({
             success: true,

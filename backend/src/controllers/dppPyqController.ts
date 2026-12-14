@@ -11,6 +11,8 @@ import {
   broadcastDppPyqDeleted
 } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
+import { cacheDel, cacheDelPattern, cacheCoalescedFetch } from '../config/redis.js';
+import { logger } from '../config/logger.js';
 
 const SEED_QUESTIONS: any[] = [];
 
@@ -225,14 +227,16 @@ const SEED_DPP_PYQ_ITEMS = [
   }
 ];
 
-// High-speed in-memory cache for DPP & PYQ sets (TTL: 30 seconds)
-let cachedDppPyqList: any[] | null = null;
-let lastDppPyqCacheTime = 0;
-const DPP_CACHE_TTL = 30000;
+const DPP_LIST_PUBLIC_CACHE_KEY = 'dpp_pyq:list:public';
+const DPP_ITEM_CACHE_PREFIX = 'dpp_pyq:item:';
+const DPP_LIST_CACHE_TTL_SECONDS = 60;
+const DPP_ITEM_CACHE_TTL_SECONDS = 120;
 
-export const invalidateDppPyqCache = () => {
-  cachedDppPyqList = null;
-  lastDppPyqCacheTime = 0;
+export const invalidateDppPyqCache = async (): Promise<void> => {
+  await Promise.all([
+    cacheDel(DPP_LIST_PUBLIC_CACHE_KEY),
+    cacheDelPattern(`${DPP_ITEM_CACHE_PREFIX}*`)
+  ]);
 };
 
 const isDppAdmin = (req: Request): boolean => {
@@ -326,9 +330,30 @@ export const getAllDppPyq = async (req: Request, res: Response): Promise<void> =
     );
     const isAnonPublic = !admin && !(req as any).user;
 
-    // Fast memory cache path (only for unauthenticated public listing without query filters)
-    if (isAnonPublic && !hasFilters && !isForce && !page && !limit && cachedDppPyqList && (Date.now() - lastDppPyqCacheTime < DPP_CACHE_TTL)) {
-      res.status(200).json(cachedDppPyqList);
+    // Redis-backed cache path with stampede protection (strictly for unauthenticated public listing without query filters)
+    if (isAnonPublic && !hasFilters && !page && !limit) {
+      if (isForce) {
+        await cacheDel(DPP_LIST_PUBLIC_CACHE_KEY);
+      }
+      const { data: sanitizedItems } = await cacheCoalescedFetch(
+        DPP_LIST_PUBLIC_CACHE_KEY,
+        DPP_LIST_CACHE_TTL_SECONDS,
+        async () => {
+          const items = await DppPyq.find(filter).sort({ order: 1, createdAt: -1 }).lean().maxTimeMS(4000);
+          const sanitized = items.map((item: any) => sanitizeDppDocForRequester(item, req));
+          sanitized.sort((a: any, b: any) => {
+            const ordA = typeof a.order === 'number' && a.order > 0 ? a.order : 999999;
+            const ordB = typeof b.order === 'number' && b.order > 0 ? b.order : 999999;
+            if (ordA !== ordB) return ordA - ordB;
+            const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+            const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+            return timeB - timeA;
+          });
+          return sanitized;
+        },
+        { bypassRead: isForce }
+      );
+      res.status(200).json(sanitizedItems);
       return;
     }
 
@@ -380,14 +405,9 @@ export const getAllDppPyq = async (req: Request, res: Response): Promise<void> =
       return timeB - timeA;
     });
 
-    if (isAnonPublic && !hasFilters && !page && !limit) {
-      cachedDppPyqList = sanitizedItems;
-      lastDppPyqCacheTime = Date.now();
-    }
-
     res.status(200).json(sanitizedItems);
   } catch (error: any) {
-    console.error('Error fetching DPP/PYQ items:', error);
+    logger.error({ err: error?.message || error }, 'Error fetching DPP/PYQ items');
     res.status(500).json({ error: 'Failed to fetch DPP/PYQ items', details: error.message });
   }
 };
@@ -396,6 +416,33 @@ export const getDppPyqByIdOrSlug = async (req: Request, res: Response): Promise<
   try {
     const { id } = req.params;
     const idStr = String(id);
+    const isAnonPublic = !isDppAdmin(req) && !(req as any).user;
+    const detailCacheKey = `${DPP_ITEM_CACHE_PREFIX}${idStr.replace(/[^a-zA-Z0-9_.-]/g, '_')}:public`;
+
+    if (isAnonPublic) {
+      const { data: cachedDoc } = await cacheCoalescedFetch<any | null>(
+        detailCacheKey,
+        DPP_ITEM_CACHE_TTL_SECONDS,
+        async () => {
+          const isObjectId = mongoose.Types.ObjectId.isValid(idStr);
+          const filter = isObjectId
+            ? { $or: [{ _id: new mongoose.Types.ObjectId(idStr) }, { id: idStr }, { slug: idStr }] }
+            : { $or: [{ id: idStr }, { slug: idStr }] };
+          const item = await DppPyq.findOne(filter);
+          if (!item) return null;
+          const rawDoc = item.toObject ? item.toObject() : item;
+          if (rawDoc.status === 'Draft' || rawDoc.status === 'Scheduled') return null;
+          return sanitizeDppDocForRequester(rawDoc, req);
+        }
+      );
+      if (!cachedDoc) {
+        res.status(404).json({ error: 'DPP/PYQ item not found' });
+        return;
+      }
+      res.status(200).json(cachedDoc);
+      return;
+    }
+
     const isObjectId = mongoose.Types.ObjectId.isValid(idStr);
     const filter = isObjectId
       ? { $or: [{ _id: new mongoose.Types.ObjectId(idStr) }, { id: idStr }, { slug: idStr }] }
@@ -417,7 +464,7 @@ export const getDppPyqByIdOrSlug = async (req: Request, res: Response): Promise<
     const doc = sanitizeDppDocForRequester(rawDoc, req);
     res.status(200).json(doc);
   } catch (error: any) {
-    console.error('Error fetching DPP/PYQ item:', error);
+    logger.error({ err: error?.message || error }, 'Error fetching DPP/PYQ item');
     res.status(500).json({ error: 'Failed to fetch DPP/PYQ item', details: error.message });
   }
 };
@@ -550,11 +597,11 @@ export const createDppPyq = async (req: Request, res: Response): Promise<void> =
     });
 
     const saved = await newItem.save();
-    invalidateDppPyqCache();
+    await invalidateDppPyqCache();
     broadcastDppPyqCreated(saved);
     res.status(201).json(saved);
   } catch (error: any) {
-    console.error('Error creating DPP/PYQ item:', error);
+    logger.error({ err: error?.message || error }, 'Error creating DPP/PYQ item');
     res.status(500).json({ error: 'Failed to create DPP/PYQ item', details: error.message });
   }
 };
@@ -590,11 +637,11 @@ export const updateDppPyq = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    invalidateDppPyqCache();
+    await invalidateDppPyqCache();
     broadcastDppPyqUpdated(updated);
     res.status(200).json(updated);
   } catch (error: any) {
-    console.error('Error updating DPP/PYQ item:', error);
+    logger.error({ err: error?.message || error }, 'Error updating DPP/PYQ item');
     res.status(500).json({ error: 'Failed to update DPP/PYQ item', details: error.message });
   }
 };
@@ -624,12 +671,12 @@ export const reorderDppPyq = async (req: Request, res: Response): Promise<void> 
     });
 
     await DppPyq.bulkWrite(bulkOps);
-    invalidateDppPyqCache();
+    await invalidateDppPyqCache();
     broadcastDppPyqUpdated({ reordered: true, count: items.length });
 
     res.status(200).json({ success: true, message: `Successfully reordered ${items.length} items` });
   } catch (error: any) {
-    console.error('Error reordering DPP/PYQ items:', error);
+    logger.error({ err: error?.message || error }, 'Error reordering DPP/PYQ items');
     res.status(500).json({ error: 'Failed to reorder items', details: error.message });
   }
 };
@@ -706,7 +753,7 @@ export const normalizeOrdersPerClass = async (_req: Request, res: Response): Pro
     if (bulkOps.length > 0) {
       await DppPyq.bulkWrite(bulkOps);
     }
-    invalidateDppPyqCache();
+    await invalidateDppPyqCache();
     broadcastDppPyqUpdated({ reordered: true, count: bulkOps.length });
 
     res.status(200).json({
@@ -715,7 +762,7 @@ export const normalizeOrdersPerClass = async (_req: Request, res: Response): Pro
       count: bulkOps.length
     });
   } catch (error: any) {
-    console.error('Error normalizing DPP/PYQ orders:', error);
+    logger.error({ err: error?.message || error }, 'Error normalizing DPP/PYQ orders');
     res.status(500).json({ error: 'Failed to normalize sequence orders', details: error.message });
   }
 };
@@ -736,11 +783,11 @@ export const deleteDppPyq = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    invalidateDppPyqCache();
+    await invalidateDppPyqCache();
     broadcastDppPyqDeleted(deleted.id || String(id));
     res.status(200).json({ success: true, message: 'DPP/PYQ set deleted successfully' });
   } catch (error: any) {
-    console.error('Error deleting DPP/PYQ item:', error);
+    logger.error({ err: error?.message || error }, 'Error deleting DPP/PYQ item');
     res.status(500).json({ error: 'Failed to delete DPP/PYQ item', details: error.message });
   }
 };
@@ -791,7 +838,7 @@ export const importPdfQuestions = async (req: Request, res: Response): Promise<v
 
       savedHistory = await historyRecord.save();
     } catch (saveErr: any) {
-      console.warn('Notice: Could not persist PdfImportHistory record:', saveErr.message);
+      logger.warn({ err: saveErr?.message }, 'Notice: Could not persist PdfImportHistory record');
     }
 
     res.status(200).json({
@@ -801,7 +848,7 @@ export const importPdfQuestions = async (req: Request, res: Response): Promise<v
       record: savedHistory
     });
   } catch (err: any) {
-    console.error('Error importing PDF questions:', err);
+    logger.error({ err: err?.message || err }, 'Error importing PDF questions');
     res.status(500).json({ error: 'Failed to process PDF', details: err.message });
   }
 };
@@ -935,7 +982,7 @@ export const bulkUploadDppPyqDocuments = async (req: Request, res: Response): Pr
           needsReviewCount: fileReviewNeeded
         });
       } catch (fileErr: any) {
-        console.error(`[Bulk Upload Error on ${file.originalname}]:`, fileErr);
+        logger.error({ fileName: file.originalname, err: fileErr?.message || fileErr }, '[Bulk Upload Error]');
         failedFiles.push({ fileName: file.originalname, error: fileErr.message || 'Extraction failed' });
         fileSummaries.push({
           fileName: file.originalname,
@@ -966,7 +1013,7 @@ export const bulkUploadDppPyqDocuments = async (req: Request, res: Response): Pr
       questions: allQuestions
     });
   } catch (err: any) {
-    console.error('Fatal error in bulkUploadDppPyqDocuments:', err);
+    logger.error({ err: err?.message || err }, 'Fatal error in bulkUploadDppPyqDocuments');
     res.status(500).json({ error: 'Failed to process bulk documents', details: err.message });
   }
 };

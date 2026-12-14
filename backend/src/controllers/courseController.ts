@@ -10,6 +10,9 @@ import {
   broadcastCourseDeleted
 } from '../sockets/socket.js';
 import { cacheGet, cacheSet, cacheDel, cacheDelPattern } from '../config/redis.js';
+import { invalidateSeoMetaCache } from '../utils/seoRenderer.js';
+import { invalidateAnalyticsCache } from './analyticsController.js';
+import { logger } from '../config/logger.js';
 
 function normalizeCoursePayload(data: any): any {
   const normalized = { ...data };
@@ -588,6 +591,10 @@ export const createCourse = async (req: Request, res: Response): Promise<void> =
           }
         } catch {}
         await cacheDel('courses:all', `course:${existing.slug}`, `course:${existing._id}`);
+        await Promise.all([
+          invalidateSeoMetaCache([`/courses/${existing.slug}`, `/courses/${existing._id}`]),
+          invalidateAnalyticsCache()
+        ]);
         broadcastCourseUpdated(updated);
         res.status(200).json({
           success: true,
@@ -618,6 +625,10 @@ export const createCourse = async (req: Request, res: Response): Promise<void> =
     }
 
     await cacheDel('courses:all');
+    await Promise.all([
+      invalidateSeoMetaCache([`/courses/${newCourse.slug}`, `/courses/${newCourse._id}`]),
+      invalidateAnalyticsCache()
+    ]);
     broadcastCourseCreated(newCourse);
 
     res.status(201).json({
@@ -626,7 +637,7 @@ export const createCourse = async (req: Request, res: Response): Promise<void> =
       data: newCourse
     });
   } catch (error: any) {
-    console.error('[CreateCourse Error]:', error);
+    logger.error({ err: error?.message || error }, '[CreateCourse Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -757,6 +768,10 @@ export const updateCourse = async (req: Request, res: Response): Promise<void> =
 
         updated = await Course.create(newCourseDoc);
         await cacheDel('courses:all', `course:${courseSlug}`, `course:${updated._id}`);
+        await Promise.all([
+          invalidateSeoMetaCache([`/courses/${courseSlug}`, `/courses/${updated._id}`]),
+          invalidateAnalyticsCache()
+        ]);
         broadcastCourseCreated(updated);
         res.status(200).json({
           success: true,
@@ -773,6 +788,10 @@ export const updateCourse = async (req: Request, res: Response): Promise<void> =
     }
 
     await cacheDel('courses:all', `course:${id}`, `course:${updated.slug}`, `course:${updated._id}`);
+    await Promise.all([
+      invalidateSeoMetaCache([`/courses/${id}`, `/courses/${updated.slug}`, `/courses/${updated._id}`]),
+      invalidateAnalyticsCache()
+    ]);
     broadcastCourseUpdated(updated);
     res.status(200).json({
       success: true,
@@ -780,7 +799,7 @@ export const updateCourse = async (req: Request, res: Response): Promise<void> =
       data: updated
     });
   } catch (error: any) {
-    console.error('[UpdateCourse Error]:', error);
+    logger.error({ err: error?.message || error }, '[UpdateCourse Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -830,11 +849,19 @@ export const deleteCourse = async (req: Request, res: Response): Promise<void> =
         existingDeleted.data = merged;
         await existingDeleted.save();
       }
-    } catch (cmsErr) {
-      console.warn('[deleteCourse] CMSConfig blacklist warning:', cmsErr);
+    } catch (cmsErr: any) {
+      logger.warn({ err: cmsErr?.message || cmsErr }, '[deleteCourse] CMSConfig blacklist warning');
     }
 
     await cacheDel('courses:all', `course:${id}`, `course:${deleted?._id}`, `course:${deleted?.slug}`);
+    await Promise.all([
+      invalidateSeoMetaCache([
+        `/courses/${id}`,
+        ...(deleted?._id ? [`/courses/${deleted._id}`] : []),
+        ...(deleted?.slug ? [`/courses/${deleted.slug}`] : [])
+      ]),
+      invalidateAnalyticsCache()
+    ]);
     broadcastCourseDeleted(id);
     if (deleted?._id && String(deleted._id) !== id) broadcastCourseDeleted(String(deleted._id));
     if (deleted?.slug && deleted.slug !== id) broadcastCourseDeleted(deleted.slug);
@@ -845,7 +872,7 @@ export const deleteCourse = async (req: Request, res: Response): Promise<void> =
       deletedId: deleted?._id || id
     });
   } catch (error: any) {
-    console.error('[DeleteCourse Error]:', error);
+    logger.error({ err: error?.message || error }, '[DeleteCourse Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -885,6 +912,10 @@ export const duplicateCourse = async (req: Request, res: Response): Promise<void
     });
 
     await cacheDel('courses:all');
+    await Promise.all([
+      invalidateSeoMetaCache([`/courses/${clonedCourse.slug}`, `/courses/${clonedCourse._id}`]),
+      invalidateAnalyticsCache()
+    ]);
     broadcastCourseCreated(clonedCourse);
 
     res.status(201).json({
@@ -893,7 +924,7 @@ export const duplicateCourse = async (req: Request, res: Response): Promise<void
       data: clonedCourse
     });
   } catch (error: any) {
-    console.error('[DuplicateCourse Error]:', error);
+    logger.error({ err: error?.message || error }, '[DuplicateCourse Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -928,6 +959,10 @@ export const updateCourseStatus = async (req: Request, res: Response): Promise<v
     }
 
     await cacheDel('courses:all', `course:${updated.slug}`, `course:${updated._id}`);
+    await Promise.all([
+      invalidateSeoMetaCache([`/courses/${updated.slug}`, `/courses/${updated._id}`]),
+      invalidateAnalyticsCache()
+    ]);
     broadcastCourseUpdated(updated);
 
     res.status(200).json({
@@ -936,7 +971,7 @@ export const updateCourseStatus = async (req: Request, res: Response): Promise<v
       data: updated
     });
   } catch (error: any) {
-    console.error('[UpdateCourseStatus Error]:', error);
+    logger.error({ err: error?.message || error }, '[UpdateCourseStatus Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };

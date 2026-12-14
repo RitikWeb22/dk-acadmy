@@ -1,7 +1,19 @@
 import { Redis } from 'ioredis';
 import { env } from './env.js';
+import { logger } from './logger.js';
 let redisClient = null;
 let isConnected = false;
+let redisInitAttempted = false;
+let lastHealthCheckAt = null;
+let lastHealthLatencyMs = null;
+let lastRedisError = null;
+let lastPingTimestampMs = 0;
+let cachedPingSnapshot = null;
+const HEALTH_PING_CACHE_TTL_MS = 2000;
+export const sanitizeRedisError = (err) => {
+    const raw = err instanceof Error ? err.message : String(err || 'Unknown Redis error');
+    return raw.replace(/rediss?:\/\/[^\s]+/gi, 'rediss://[REDACTED]').slice(0, 200);
+};
 const getRedisOptions = () => ({
     connectTimeout: 10000,
     maxRetriesPerRequest: 3,
@@ -14,37 +26,61 @@ const getRedisOptions = () => ({
     }
 });
 /**
+ * Returns whether initRedis() has been invoked in this worker process.
+ */
+export const wasRedisInitAttempted = () => redisInitAttempted;
+/**
  * Initializes and connects the singleton Redis client if REDIS_URL is configured.
  */
 export const initRedis = async () => {
+    redisInitAttempted = true;
     if (!env.REDIS_URL || env.REDIS_URL.trim() === '') {
-        console.log('[Redis] REDIS_URL not configured. Running without Redis cache.');
+        lastRedisError = 'REDIS_URL not configured';
+        cachedPingSnapshot = null;
+        logger.info('[Redis] REDIS_URL not configured. Running without Redis cache.');
         return null;
     }
     if (redisClient) {
+        if (redisClient.status === 'wait' || redisClient.status === 'end' || redisClient.status === 'close') {
+            try {
+                await redisClient.connect();
+            }
+            catch (err) {
+                lastRedisError = sanitizeRedisError(err);
+                logger.warn({ err: lastRedisError }, '[Redis] Reconnection attempt warning');
+            }
+        }
         return redisClient;
     }
     try {
         redisClient = new Redis(env.REDIS_URL, getRedisOptions());
         redisClient.on('connect', () => {
-            console.log('[Redis] Connected to Redis cluster/instance.');
+            logger.info('[Redis] Connected to Redis cluster/instance.');
         });
         redisClient.on('ready', () => {
             isConnected = true;
-            console.log('[Redis] Redis client ready to accept commands.');
+            lastRedisError = null;
+            cachedPingSnapshot = null;
+            logger.info('[Redis] Redis client ready to accept commands.');
         });
         redisClient.on('error', (err) => {
             isConnected = false;
-            console.warn(`[Redis] Connection warning: ${err.message}`);
+            lastRedisError = sanitizeRedisError(err);
+            cachedPingSnapshot = null;
+            logger.warn({ err: lastRedisError }, '[Redis] Connection warning');
         });
         redisClient.on('close', () => {
             isConnected = false;
+            cachedPingSnapshot = null;
         });
         await redisClient.connect();
         return redisClient;
     }
     catch (error) {
-        console.warn(`[Redis] Failed to connect to Redis: ${error.message}. Continuing in fallback mode.`);
+        isConnected = false;
+        lastRedisError = sanitizeRedisError(error);
+        cachedPingSnapshot = null;
+        logger.warn({ err: lastRedisError }, '[Redis] Failed to connect to Redis. Continuing in controlled fallback mode.');
         return null;
     }
 };
@@ -70,13 +106,104 @@ export const isRedisReady = () => {
     return isConnected && redisClient !== null && redisClient.status === 'ready';
 };
 /**
+ * Performs a lightweight bounded-timeout Redis PING for readiness and metrics endpoints.
+ * Caches recent probe results briefly to avoid flooding Redis under frequent health polling.
+ */
+export const checkRedisHealth = async (options) => {
+    const configured = Boolean(env.REDIS_URL && env.REDIS_URL.trim() !== '');
+    if (!configured) {
+        return {
+            configured: false,
+            status: 'not_configured',
+            ready: false,
+            latencyMs: null,
+            error: 'REDIS_URL is not configured',
+            lastCheckedAt: lastHealthCheckAt
+        };
+    }
+    const readyNow = isRedisReady();
+    if (!options?.force &&
+        cachedPingSnapshot &&
+        cachedPingSnapshot.ready === readyNow &&
+        Date.now() - lastPingTimestampMs < HEALTH_PING_CACHE_TTL_MS) {
+        return cachedPingSnapshot;
+    }
+    const client = redisClient;
+    if (!client || !readyNow) {
+        const snap = {
+            configured: true,
+            status: client?.status || 'disconnected',
+            ready: false,
+            latencyMs: null,
+            error: lastRedisError || 'Redis client is disconnected',
+            lastCheckedAt: lastHealthCheckAt
+        };
+        cachedPingSnapshot = snap;
+        lastPingTimestampMs = Date.now();
+        return snap;
+    }
+    const timeoutMs = Math.max(200, Math.min(5000, options?.timeoutMs ?? 1500));
+    const start = Date.now();
+    let timer = null;
+    try {
+        const pingPromise = client.ping();
+        const timeoutPromise = new Promise((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`Redis PING timed out after ${timeoutMs}ms`)), timeoutMs);
+        });
+        await Promise.race([pingPromise, timeoutPromise]);
+        const latencyMs = Math.max(0, Date.now() - start);
+        lastHealthLatencyMs = latencyMs;
+        lastHealthCheckAt = new Date().toISOString();
+        lastRedisError = null;
+        lastPingTimestampMs = Date.now();
+        const snap = {
+            configured: true,
+            status: 'connected',
+            ready: true,
+            latencyMs,
+            error: null,
+            lastCheckedAt: lastHealthCheckAt
+        };
+        cachedPingSnapshot = snap;
+        return snap;
+    }
+    catch (err) {
+        const errMsg = sanitizeRedisError(err);
+        lastRedisError = errMsg;
+        lastPingTimestampMs = Date.now();
+        const snap = {
+            configured: true,
+            status: 'degraded',
+            ready: false,
+            latencyMs: null,
+            error: errMsg,
+            lastCheckedAt: lastHealthCheckAt
+        };
+        cachedPingSnapshot = snap;
+        return snap;
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
+    }
+};
+export const getRedisHealthSummary = () => ({
+    configured: Boolean(env.REDIS_URL && env.REDIS_URL.trim() !== ''),
+    status: isRedisReady() ? 'connected' : redisClient?.status || 'disconnected',
+    ready: isRedisReady(),
+    latencyMs: lastHealthLatencyMs,
+    error: isRedisReady() ? null : lastRedisError,
+    lastCheckedAt: lastHealthCheckAt
+});
+/**
  * Gracefully disconnects the Redis client.
  */
 export const disconnectRedis = async () => {
+    cachedPingSnapshot = null;
     if (redisClient) {
         try {
             await redisClient.quit();
-            console.log('[Redis] Disconnected successfully.');
+            logger.info('[Redis] Disconnected successfully.');
         }
         catch {
             redisClient.disconnect();
@@ -100,7 +227,7 @@ export async function cacheGet(key) {
         return JSON.parse(data);
     }
     catch (err) {
-        console.warn(`[Redis Cache] GET error for key "${key}":`, err.message);
+        logger.warn({ key, err: err?.message }, '[Redis Cache] GET error');
         return null;
     }
 }
@@ -121,7 +248,7 @@ export async function cacheSet(key, value, ttlSeconds) {
         return true;
     }
     catch (err) {
-        console.warn(`[Redis Cache] SET error for key "${key}":`, err.message);
+        logger.warn({ key, err: err?.message }, '[Redis Cache] SET error');
         return false;
     }
 }
@@ -136,7 +263,7 @@ export async function cacheDel(...keys) {
         return true;
     }
     catch (err) {
-        console.warn(`[Redis Cache] DEL error:`, err.message);
+        logger.warn({ err: err?.message }, '[Redis Cache] DEL error');
         return false;
     }
 }
@@ -160,7 +287,68 @@ export async function cacheDelPattern(pattern) {
         return deletedCount;
     }
     catch (err) {
-        console.warn(`[Redis Cache] DEL pattern error:`, err.message);
+        logger.warn({ pattern, err: err?.message }, '[Redis Cache] DEL pattern error');
         return 0;
+    }
+}
+const inFlightCacheFetches = new Map();
+/**
+ * Redis-backed read-through cache with stampede protection:
+ * - Coalesces simultaneous misses on the same worker into a single DB call.
+ * - Optionally acquires a short-lived Redis NX mutex (`useClusterLock`) across PM2 workers
+ *   so expensive aggregations do not stampede MongoDB when Redis keys expire.
+ */
+export async function cacheCoalescedFetch(key, ttlSeconds, fetcher, options) {
+    if (!options?.bypassRead) {
+        const cached = await cacheGet(key);
+        if (cached !== null) {
+            return { data: cached, fromCache: true };
+        }
+    }
+    const existingFlight = inFlightCacheFetches.get(key);
+    if (existingFlight) {
+        const data = (await existingFlight);
+        return { data, fromCache: true };
+    }
+    const flightPromise = (async () => {
+        const client = getRedisClient();
+        const useLock = Boolean(options?.useClusterLock && isRedisReady() && client);
+        const lockKey = `lock:cache:${key}`;
+        const lockTtlMs = Math.max(1000, Math.min(15000, options?.lockTtlMs ?? 4000));
+        let lockAcquired = false;
+        try {
+            if (useLock && client) {
+                const token = await client.set(lockKey, '1', 'PX', lockTtlMs, 'NX').catch(() => null);
+                lockAcquired = token === 'OK';
+                if (!lockAcquired && !options?.bypassRead) {
+                    // Another PM2 worker is populating this cache key; wait briefly for it to land
+                    for (let attempt = 0; attempt < 2; attempt++) {
+                        await new Promise((r) => setTimeout(r, 120));
+                        const peerPopulated = await cacheGet(key);
+                        if (peerPopulated !== null) {
+                            return peerPopulated;
+                        }
+                    }
+                }
+            }
+            const fresh = await fetcher();
+            await cacheSet(key, fresh, ttlSeconds);
+            return fresh;
+        }
+        finally {
+            if (lockAcquired && client && isRedisReady()) {
+                await client.del(lockKey).catch(() => { });
+            }
+        }
+    })();
+    inFlightCacheFetches.set(key, flightPromise);
+    try {
+        const data = await flightPromise;
+        return { data, fromCache: false };
+    }
+    finally {
+        if (inFlightCacheFetches.get(key) === flightPromise) {
+            inFlightCacheFetches.delete(key);
+        }
     }
 }

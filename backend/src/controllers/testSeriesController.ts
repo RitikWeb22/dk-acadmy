@@ -22,6 +22,9 @@ import {
 } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
 import { withDistributedLock } from '../utils/distributedLock.js';
+import { cacheDelPattern, cacheCoalescedFetch } from '../config/redis.js';
+import { invalidateAnalyticsCache } from './analyticsController.js';
+import { logger } from '../config/logger.js';
 
 // Default starter dataset if DB is empty
 const BASE_SEED_TEST_SERIES = [
@@ -981,8 +984,14 @@ const BASE_SEED_TEST_SERIES = [
 
 const SEED_TEST_SERIES = [...BASE_SEED_TEST_SERIES, ...PART_TESTS_DATA];
 
-// High-speed in-memory cache for live test series listing (TTL: 30 seconds)
-export const invalidateTestSeriesCache = () => {};
+const TEST_SERIES_CACHE_PREFIX = 'test_series:';
+const TEST_SERIES_LIST_TTL_SECONDS = 30;
+const TEST_SERIES_ITEM_TTL_SECONDS = 60;
+
+// Shared Redis invalidation helper for test series listings and public previews
+export const invalidateTestSeriesCache = async (): Promise<void> => {
+  await cacheDelPattern(`${TEST_SERIES_CACHE_PREFIX}*`);
+};
 
 /**
  * Automatically publishes any tests that were Scheduled and whose scheduled startWindow has arrived.
@@ -1019,16 +1028,19 @@ export const publishDueScheduledTests = async (force = false): Promise<number> =
         { $set: { status: 'Published' } }
       );
 
-      invalidateTestSeriesCache();
+      await invalidateTestSeriesCache();
 
       dueTests.forEach((t: any) => {
         broadcastTestSeriesUpdated({ ...t, status: 'Published' });
       });
 
-      console.log(`[Auto-Publisher] Automatically published ${dueTests.length} scheduled test(s) to live: ${dueTests.map((t: any) => t.title).join(', ')}`);
+      logger.info(
+        { count: dueTests.length, titles: dueTests.map((t: any) => t.title) },
+        '[Auto-Publisher] Published scheduled tests to live'
+      );
       return dueTests.length;
     } catch (err: any) {
-      console.error('[publishDueScheduledTests Error]:', err?.message || err);
+      logger.error({ err: err?.message || err }, '[publishDueScheduledTests Error]');
       return 0;
     }
   });
@@ -1149,14 +1161,14 @@ export const getAllTestSeries = async (req: Request, res: Response): Promise<voi
             { badgeCode: { $regex: /bitsat/i } }
           ]
         });
-      } else {
+      } else if (typeof examType === 'string') {
         filter.examType = examType;
       }
     }
-    if (format && format !== 'ALL' && format !== 'All') {
+    if (typeof format === 'string' && format && format !== 'ALL' && format !== 'All') {
       filter.format = format;
     }
-    if (status && status !== 'ALL' && status !== 'All') {
+    if (typeof status === 'string' && status && status !== 'ALL' && status !== 'All') {
       filter.status = status;
     }
     if (search) {
@@ -1181,163 +1193,185 @@ export const getAllTestSeries = async (req: Request, res: Response): Promise<voi
       filter.$and = andClauses;
     }
 
-    let items: any[];
-    let totalCount = 0;
-    let paginationMeta: any = null;
     const projection = (req.query.includeQuestions === 'false' || req.query.excludeQuestions === 'true')
       ? { questions: 0, 'sections.questions': 0 }
       : {};
+    const isForce = req.query.force === 'true' || req.query.force === '1';
 
-    if (limit) {
-      const pagination = getPagination(page, limit, 20, 100);
-      paginationMeta = pagination;
-      const [fetchedItems, total] = await Promise.all([
-        TestSeries.find(filter, projection)
-          .sort({ order: 1, createdAt: -1 })
-          .skip(pagination.skip)
-          .limit(pagination.limit)
+    const buildListPayload = async () => {
+      let items: any[];
+      let totalCount = 0;
+      let paginationMeta: any = null;
+
+      if (limit) {
+        const pagination = getPagination(page, limit, 20, 100);
+        paginationMeta = pagination;
+        const [fetchedItems, total] = await Promise.all([
+          TestSeries.find(filter, projection)
+            .sort({ order: 1, createdAt: -1 })
+            .skip(pagination.skip)
+            .limit(pagination.limit)
+            .lean()
+            .maxTimeMS(15000),
+          TestSeries.countDocuments(filter)
+        ]);
+        items = fetchedItems;
+        totalCount = total;
+      } else {
+        // Sorted in Node.js below (sanitizedItems.sort) to avoid MongoDB 32MB in-memory sort limits on large question arrays
+        items = await TestSeries.find(filter, projection)
           .lean()
-          .maxTimeMS(15000),
-        TestSeries.countDocuments(filter)
-      ]);
-      items = fetchedItems;
-      totalCount = total;
-    } else {
-      // Sorted in Node.js below (sanitizedItems.sort) to avoid MongoDB 32MB in-memory sort limits on large question arrays
-      items = await TestSeries.find(filter, projection)
-        .lean()
-        .maxTimeMS(15000);
-      totalCount = items.length;
-    }
+          .maxTimeMS(15000);
+        totalCount = items.length;
+      }
 
-    // Exclude permanently deleted test series
-    const deletedConfig = await CMSConfig.findOne({ key: 'deleted_test_series_ids' }).lean().catch(() => null);
-    const deletedIds: string[] = Array.isArray(deletedConfig?.data) ? deletedConfig.data : [];
+      // Exclude permanently deleted test series
+      const deletedConfig = await CMSConfig.findOne({ key: 'deleted_test_series_ids' }).lean().catch(() => null);
+      const deletedIds: string[] = Array.isArray(deletedConfig?.data) ? deletedConfig.data : [];
 
-    // Filter DB items against deletedIds
-    if (deletedIds.length > 0) {
-      items = items.filter((it: any) =>
-        !deletedIds.includes(it.id) &&
-        !deletedIds.includes(it.slug) &&
-        !deletedIds.includes(String(it._id))
-      );
-      totalCount = items.length;
-    }
-
-    const isInitialized = await CMSConfig.findOne({ key: 'test_series_initialized' }).lean().catch(() => null);
-
-    // Only inject starter seed dataset if collection has NEVER been initialized and no tests were ever deleted
-    if (!isInitialized && items.length === 0 && deletedIds.length === 0) {
-      let seedFiltered = SEED_TEST_SERIES;
-      if (examType && examType !== 'ALL' && examType !== 'All') {
-        const normExam = String(examType).toLowerCase();
-        seedFiltered = seedFiltered.filter((s: any) =>
-          String(s.examType).toLowerCase() === normExam ||
-          (s.badgeCode && String(s.badgeCode).toLowerCase().includes(normExam))
+      // Filter DB items against deletedIds
+      if (deletedIds.length > 0) {
+        items = items.filter((it: any) =>
+          !deletedIds.includes(it.id) &&
+          !deletedIds.includes(it.slug) &&
+          !deletedIds.includes(String(it._id))
         );
+        totalCount = items.length;
       }
-      if (format && format !== 'ALL' && format !== 'All') {
-        seedFiltered = seedFiltered.filter((s: any) => s.format === format);
-      }
-      if (seedFiltered.length > 0) {
-        items = seedFiltered;
-        totalCount = seedFiltered.length;
-      }
-    }
 
-    const studentIdForList = requester?._id?.toString() || requester?.id;
-    const enrolledCoursesForList: any[] = requester?.enrolledCourses || [];
+      const isInitialized = await CMSConfig.findOne({ key: 'test_series_initialized' }).lean().catch(() => null);
 
-    const sanitizedItems = items.map((it: any) => {
-      const obj = { ...it };
-      if (!obj.examType || obj.examType === 'JEE Main') {
-        const mainText = `${obj.title || ''} ${obj.badgeCode || ''}`.toLowerCase();
-        if (/\b(class\s*10|10th\s*class|class\s*10th|foundation\s*10|grade\s*10)\b/i.test(mainText)) {
-          obj.examType = 'Class 10';
-          obj.targetClass = 'Class 10';
-        } else if (/\b(class\s*9|9th\s*class|class\s*9th|foundation\s*9|grade\s*9)\b/i.test(mainText)) {
-          obj.examType = 'Class 9';
-          obj.targetClass = 'Class 9';
-        } else if (/\b(class\s*8|8th\s*class|class\s*8th|foundation\s*8|grade\s*8)\b/i.test(mainText)) {
-          obj.examType = 'Class 8';
-          obj.targetClass = 'Class 8';
-        } else if (/\b(class\s*11|11th\s*class|class\s*11th|grade\s*11)\b/i.test(mainText)) {
-          obj.examType = 'Class 11';
-          obj.targetClass = 'Class 11';
-        } else if (/\b(class\s*12|12th\s*class|class\s*12th|grade\s*12)\b/i.test(mainText)) {
-          obj.examType = 'Class 12';
-          obj.targetClass = 'Class 12';
+      // Only inject starter seed dataset if collection has NEVER been initialized and no tests were ever deleted
+      if (!isInitialized && items.length === 0 && deletedIds.length === 0) {
+        let seedFiltered = SEED_TEST_SERIES;
+        if (examType && examType !== 'ALL' && examType !== 'All') {
+          const normExam = String(examType).toLowerCase();
+          seedFiltered = seedFiltered.filter((s: any) =>
+            String(s.examType).toLowerCase() === normExam ||
+            (s.badgeCode && String(s.badgeCode).toLowerCase().includes(normExam))
+          );
+        }
+        if (format && format !== 'ALL' && format !== 'All') {
+          seedFiltered = seedFiltered.filter((s: any) => s.format === format);
+        }
+        if (seedFiltered.length > 0) {
+          items = seedFiltered;
+          totalCount = seedFiltered.length;
         }
       }
 
-      if (!obj.markingScheme || typeof obj.markingScheme.correct !== 'number') {
-        obj.markingScheme = { correct: 4, incorrect: 1, unattempted: 0 };
-      }
+      const studentIdForList = requester?._id?.toString() || requester?.id;
+      const enrolledCoursesForList: any[] = requester?.enrolledCourses || [];
 
-      if (!isAdmin) {
-        // Security (C-04): Never leak unlockedStudents list publicly
-        const unlockedList: any[] = Array.isArray(obj.unlockedStudents) ? obj.unlockedStudents : [];
-        const isPaidTest = obj.accessMode === 'paid' || obj.isFree === false;
-        const hasPurchased = Boolean(
-          studentIdForList &&
-          (unlockedList.includes(studentIdForList) ||
-            enrolledCoursesForList.some((c: any) => {
-              const cId = typeof c === 'string' ? c : c?.courseId || c?.id;
-              return cId === obj.id || cId === obj.slug || cId === String(obj._id);
-            }))
-        );
-        delete obj.unlockedStudents;
-
-        // Enforce paywall on paid test series in list endpoint
-        if (isPaidTest && !hasPurchased) {
-          obj.isLocked = true;
-          obj.questions = [];
-        } else if (Array.isArray(obj.questions)) {
-          // Never expose answer keys/explanations in catalog listing for non-admins
-          obj.questions = sanitizeQuestionsForStudent(obj.questions);
+      const sanitizedItems = items.map((it: any) => {
+        const obj = { ...it };
+        if (!obj.examType || obj.examType === 'JEE Main') {
+          const mainText = `${obj.title || ''} ${obj.badgeCode || ''}`.toLowerCase();
+          if (/\b(class\s*10|10th\s*class|class\s*10th|foundation\s*10|grade\s*10)\b/i.test(mainText)) {
+            obj.examType = 'Class 10';
+            obj.targetClass = 'Class 10';
+          } else if (/\b(class\s*9|9th\s*class|class\s*9th|foundation\s*9|grade\s*9)\b/i.test(mainText)) {
+            obj.examType = 'Class 9';
+            obj.targetClass = 'Class 9';
+          } else if (/\b(class\s*8|8th\s*class|class\s*8th|foundation\s*8|grade\s*8)\b/i.test(mainText)) {
+            obj.examType = 'Class 8';
+            obj.targetClass = 'Class 8';
+          } else if (/\b(class\s*11|11th\s*class|class\s*11th|grade\s*11)\b/i.test(mainText)) {
+            obj.examType = 'Class 11';
+            obj.targetClass = 'Class 11';
+          } else if (/\b(class\s*12|12th\s*class|class\s*12th|grade\s*12)\b/i.test(mainText)) {
+            obj.examType = 'Class 12';
+            obj.targetClass = 'Class 12';
+          }
         }
 
-        // Never expose raw solution PDF/video URLs in catalog listing for non-admins
-        if (obj.solutionRelease) {
-          obj.solutionRelease = {
-            enabled: Boolean(obj.solutionRelease.enabled),
-            releaseDelayHours: obj.solutionRelease.releaseDelayHours || 24,
-            hasPdf: Boolean(obj.solutionRelease.pdfUrl),
-            hasVideo: Boolean(obj.solutionRelease.videoUrl)
-          };
+        if (!obj.markingScheme || typeof obj.markingScheme.correct !== 'number') {
+          obj.markingScheme = { correct: 4, incorrect: 1, unattempted: 0 };
         }
+
+        if (!isAdmin) {
+          // Security (C-04): Never leak unlockedStudents list publicly
+          const unlockedList: any[] = Array.isArray(obj.unlockedStudents) ? obj.unlockedStudents : [];
+          const isPaidTest = obj.accessMode === 'paid' || obj.isFree === false;
+          const hasPurchased = Boolean(
+            studentIdForList &&
+            (unlockedList.includes(studentIdForList) ||
+              enrolledCoursesForList.some((c: any) => {
+                const cId = typeof c === 'string' ? c : c?.courseId || c?.id;
+                return cId === obj.id || cId === obj.slug || cId === String(obj._id);
+              }))
+          );
+          delete obj.unlockedStudents;
+
+          // Enforce paywall on paid test series in list endpoint
+          if (isPaidTest && !hasPurchased) {
+            obj.isLocked = true;
+            obj.questions = [];
+          } else if (Array.isArray(obj.questions)) {
+            // Never expose answer keys/explanations in catalog listing for non-admins
+            obj.questions = sanitizeQuestionsForStudent(obj.questions);
+          }
+
+          // Never expose raw solution PDF/video URLs in catalog listing for non-admins
+          if (obj.solutionRelease) {
+            obj.solutionRelease = {
+              enabled: Boolean(obj.solutionRelease.enabled),
+              releaseDelayHours: obj.solutionRelease.releaseDelayHours || 24,
+              hasPdf: Boolean(obj.solutionRelease.pdfUrl),
+              hasVideo: Boolean(obj.solutionRelease.videoUrl)
+            };
+          }
+        }
+
+        return obj;
+      });
+
+      sanitizedItems.sort((a: any, b: any) => {
+        const ordA = typeof a.order === 'number' && a.order > 0 ? a.order : 999999;
+        const ordB = typeof b.order === 'number' && b.order > 0 ? b.order : 999999;
+        if (ordA !== ordB) return ordA - ordB;
+        return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+      });
+
+      if (paginationMeta) {
+        return {
+          success: true,
+          count: sanitizedItems.length,
+          total: totalCount,
+          page: paginationMeta.page,
+          totalPages: Math.ceil(totalCount / paginationMeta.limit),
+          hasMore: paginationMeta.page * paginationMeta.limit < totalCount,
+          data: sanitizedItems
+        };
       }
 
-      return obj;
-    });
-
-    sanitizedItems.sort((a: any, b: any) => {
-      const ordA = typeof a.order === 'number' && a.order > 0 ? a.order : 999999;
-      const ordB = typeof b.order === 'number' && b.order > 0 ? b.order : 999999;
-      if (ordA !== ordB) return ordA - ordB;
-      return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
-    });
-
-    if (paginationMeta) {
-      res.status(200).json({
+      return {
         success: true,
         count: sanitizedItems.length,
-        total: totalCount,
-        page: paginationMeta.page,
-        totalPages: Math.ceil(totalCount / paginationMeta.limit),
-        hasMore: paginationMeta.page * paginationMeta.limit < totalCount,
         data: sanitizedItems
-      });
+      };
+    };
+
+    const isAnonPublicList = !isAdmin && !requester;
+    if (isAnonPublicList) {
+      const safePart = (v: unknown, maxLen = 40) =>
+        String(v ?? '').trim().replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, maxLen);
+      const excludeKey = Object.keys(projection).length > 0 ? 'nq' : 'fq';
+      const listCacheKey = `${TEST_SERIES_CACHE_PREFIX}list:anon:${safePart(examType || 'ALL')}:${safePart(format || 'ALL')}:${safePart(status || 'ALL')}:${safePart(search || '')}:${safePart(page || '')}:${safePart(limit || '')}:${excludeKey}`;
+      const { data: listPayload } = await cacheCoalescedFetch(
+        listCacheKey,
+        TEST_SERIES_LIST_TTL_SECONDS,
+        buildListPayload,
+        { bypassRead: isForce }
+      );
+      res.status(200).json(listPayload);
       return;
     }
 
-    res.status(200).json({
-      success: true,
-      count: sanitizedItems.length,
-      data: sanitizedItems
-    });
+    const listPayload = await buildListPayload();
+    res.status(200).json(listPayload);
   } catch (error: any) {
-    console.error('[getAllTestSeries Error]:', error?.message || error);
+    logger.error({ err: error?.message || error }, '[getAllTestSeries Error]');
     res.status(500).json({
       success: false,
       message: error?.message || 'Failed to fetch test series'
@@ -1760,6 +1794,27 @@ export const createTestSeries = async (req: Request, res: Response): Promise<voi
           : 'JEE MAIN';
     }
 
+    // Sanitize markingScheme so negative penalties are always stored as positive magnitudes
+    if (payload.markingScheme && typeof payload.markingScheme === 'object') {
+      const c = Number(payload.markingScheme.correct);
+      const inc = Number(payload.markingScheme.incorrect);
+      const unatt = Number(payload.markingScheme.unattempted);
+      payload.markingScheme = {
+        correct: Number.isFinite(c) && c >= 0 ? c : 4,
+        incorrect: Number.isFinite(inc) ? Math.abs(inc) : 1,
+        unattempted: Number.isFinite(unatt) ? unatt : 0
+      };
+    }
+
+    const schemeCorrect =
+      typeof payload.markingScheme?.correct === 'number' && Number.isFinite(payload.markingScheme.correct)
+        ? Math.max(0, payload.markingScheme.correct)
+        : 4;
+    const schemeIncorrect =
+      typeof payload.markingScheme?.incorrect === 'number' && Number.isFinite(payload.markingScheme.incorrect)
+        ? Math.abs(payload.markingScheme.incorrect)
+        : 1;
+
     // Normalize questions array with Canonical KaTeX Math
     if (Array.isArray(payload.questions)) {
       payload.questions = payload.questions.map((q: any, idx: number) => {
@@ -1804,8 +1859,11 @@ export const createTestSeries = async (req: Request, res: Response): Promise<voi
           numericalAnswer: q.numericalAnswer !== undefined && String(q.numericalAnswer).trim() !== ''
             ? q.numericalAnswer
             : (cleanSection === 'B' ? (q.correctKey || q.correctAnswer || undefined) : undefined),
-          marks: q.marks ?? 4,
-          negativeMarks: q.negativeMarks ?? (cleanSection === 'B' ? 0 : 1),
+          marks: typeof q.marks === 'number' && Number.isFinite(q.marks) && q.marks >= 0 ? q.marks : schemeCorrect,
+          negativeMarks:
+            typeof q.negativeMarks === 'number' && Number.isFinite(q.negativeMarks)
+              ? Math.abs(q.negativeMarks)
+              : schemeIncorrect,
           formulaKey: q.formulaKey || q.topicTag || '',
           explanation: normExplanation,
           shortcutTrick: normShortcut,
@@ -1851,7 +1909,7 @@ export const createTestSeries = async (req: Request, res: Response): Promise<voi
         runValidators: true
       });
       if (updated) {
-        invalidateTestSeriesCache();
+        await Promise.all([invalidateTestSeriesCache(), invalidateAnalyticsCache()]);
         broadcastTestSeriesUpdated(updated);
         res.status(200).json({
           success: true,
@@ -1888,7 +1946,7 @@ export const createTestSeries = async (req: Request, res: Response): Promise<voi
     }
 
     const newTestSeries = await TestSeries.create(payload);
-    invalidateTestSeriesCache();
+    await Promise.all([invalidateTestSeriesCache(), invalidateAnalyticsCache()]);
     broadcastTestSeriesCreated(newTestSeries);
 
     res.status(201).json({
@@ -1897,7 +1955,7 @@ export const createTestSeries = async (req: Request, res: Response): Promise<voi
       data: newTestSeries
     });
   } catch (error: any) {
-    console.error('[createTestSeries Error]:', error);
+    logger.error({ err: error?.message || error }, '[createTestSeries Error]');
     res.status(500).json({ success: false, message: error.message || 'Database error creating test series' });
   }
 };
@@ -2023,6 +2081,27 @@ export const updateTestSeries = async (req: Request, res: Response): Promise<voi
       updates.accessLevel = String(updates.accessLevel).toUpperCase().includes('FREE') ? 'FREE_LEAD_MAGNET' : 'BATCH_INCLUDED';
     }
 
+    // Sanitize markingScheme if updated
+    if (updates.markingScheme && typeof updates.markingScheme === 'object') {
+      const c = Number(updates.markingScheme.correct);
+      const inc = Number(updates.markingScheme.incorrect);
+      const unatt = Number(updates.markingScheme.unattempted);
+      updates.markingScheme = {
+        correct: Number.isFinite(c) && c >= 0 ? c : 4,
+        incorrect: Number.isFinite(inc) ? Math.abs(inc) : 1,
+        unattempted: Number.isFinite(unatt) ? unatt : 0
+      };
+    }
+
+    const updateSchemeCorrect =
+      typeof updates.markingScheme?.correct === 'number' && Number.isFinite(updates.markingScheme.correct)
+        ? Math.max(0, updates.markingScheme.correct)
+        : 4;
+    const updateSchemeIncorrect =
+      typeof updates.markingScheme?.incorrect === 'number' && Number.isFinite(updates.markingScheme.incorrect)
+        ? Math.abs(updates.markingScheme.incorrect)
+        : 1;
+
     // Normalize questions array if updated
     if (Array.isArray(updates.questions)) {
       updates.questions = updates.questions.map((q: any, idx: number) => {
@@ -2067,8 +2146,11 @@ export const updateTestSeries = async (req: Request, res: Response): Promise<voi
           numericalAnswer: q.numericalAnswer !== undefined && String(q.numericalAnswer).trim() !== ''
             ? q.numericalAnswer
             : (cleanSection === 'B' ? (q.correctKey || q.correctAnswer || undefined) : undefined),
-          marks: q.marks ?? 4,
-          negativeMarks: q.negativeMarks ?? (cleanSection === 'B' ? 0 : 1),
+          marks: typeof q.marks === 'number' && Number.isFinite(q.marks) && q.marks >= 0 ? q.marks : updateSchemeCorrect,
+          negativeMarks:
+            typeof q.negativeMarks === 'number' && Number.isFinite(q.negativeMarks)
+              ? Math.abs(q.negativeMarks)
+              : updateSchemeIncorrect,
           formulaKey: q.formulaKey || q.topicTag || '',
           explanation: normExplanation,
           shortcutTrick: normShortcut,
@@ -2153,7 +2235,7 @@ export const updateTestSeries = async (req: Request, res: Response): Promise<voi
       return;
     }
 
-    invalidateTestSeriesCache();
+    await Promise.all([invalidateTestSeriesCache(), invalidateAnalyticsCache()]);
     broadcastTestSeriesUpdated(updated);
 
     res.status(200).json({
@@ -2162,7 +2244,7 @@ export const updateTestSeries = async (req: Request, res: Response): Promise<voi
       data: updated
     });
   } catch (error: any) {
-    console.error('[updateTestSeries Error]:', error);
+    logger.error({ err: error?.message || error }, '[updateTestSeries Error]');
     res.status(500).json({ success: false, message: error.message || 'Database error updating test series' });
   }
 };
@@ -2216,12 +2298,12 @@ export const deleteTestSeries = async (req: Request, res: Response): Promise<voi
         existingDeleted.data = merged;
         await existingDeleted.save();
       }
-    } catch (cmsErr) {
-      console.warn('[deleteTestSeries] CMSConfig blacklist warning:', cmsErr);
+    } catch (cmsErr: any) {
+      logger.warn({ err: cmsErr?.message || cmsErr }, '[deleteTestSeries] CMSConfig blacklist warning');
     }
 
     const deletedId = deleted?.id || param;
-    invalidateTestSeriesCache();
+    await Promise.all([invalidateTestSeriesCache(), invalidateAnalyticsCache()]);
     broadcastTestSeriesDeleted(deletedId);
     if (deleted?._id && String(deleted._id) !== deletedId) broadcastTestSeriesDeleted(String(deleted._id));
     if (deleted?.slug && deleted.slug !== deletedId) broadcastTestSeriesDeleted(deleted.slug);
@@ -2329,8 +2411,13 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
     }
 
     // Evaluate responses against official test questions
-    const markingCorrect = test.markingScheme?.correct ?? 4;
-    const markingIncorrect = test.markingScheme?.incorrect ?? 1;
+    const rawMarkingCorrect = Number(test.markingScheme?.correct);
+    const markingCorrect =
+      Number.isFinite(rawMarkingCorrect) && rawMarkingCorrect >= 0 ? rawMarkingCorrect : 4;
+    const rawMarkingIncorrect = Number(test.markingScheme?.incorrect);
+    const markingIncorrect = Number.isFinite(rawMarkingIncorrect)
+      ? Math.abs(rawMarkingIncorrect)
+      : 1;
     let correctCount = 0;
     let incorrectCount = 0;
     let unattemptedCount = 0;
@@ -2342,9 +2429,15 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
       const numValStr = String(resp?.numericalValue ?? '').trim();
       const selOptStr = String(resp?.selectedOption ?? '').trim();
       const isAnswered = Boolean(numValStr || selOptStr);
-      const qMarks = typeof q.marks === 'number' ? q.marks : markingCorrect;
+      const qMarks =
+        typeof q.marks === 'number' && Number.isFinite(q.marks) && q.marks >= 0
+          ? q.marks
+          : markingCorrect;
       const isNum = q.type === 'NUMERICAL' || q.section === 'B' || (!q.options || q.options.length === 0);
-      const qPenalty = typeof q.negativeMarks === 'number' ? q.negativeMarks : (isNum ? 0 : markingIncorrect);
+      const qPenalty =
+        typeof q.negativeMarks === 'number' && Number.isFinite(q.negativeMarks)
+          ? Math.abs(q.negativeMarks)
+          : markingIncorrect;
 
       if (q.isBonus) {
         correctCount += 1;
@@ -2554,7 +2647,7 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
       }
     });
   } catch (error: any) {
-    console.error('[submitTestSeries Error]:', error);
+    logger.error({ err: error?.message || error }, '[submitTestSeries Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -3151,6 +3244,7 @@ export const updateTestSeriesSolutionConfig = async (req: AuthRequest, res: Resp
     };
 
     await test.save();
+    await invalidateTestSeriesCache();
 
     res.status(200).json({
       success: true,

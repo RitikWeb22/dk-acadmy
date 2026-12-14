@@ -3,6 +3,7 @@ import type { AuthRequest } from '../middlewares/authMiddleware.js';
 import { CMSConfig } from '../models/CMS.js';
 import { broadcastCMSUpdated } from '../sockets/socket.js';
 import { cacheGet, cacheSet, cacheDel } from '../config/redis.js';
+import { invalidateSeoMetaCache } from '../utils/seoRenderer.js';
 
 const PUBLIC_CMS_KEYS = new Set([
   'navbar',
@@ -85,6 +86,9 @@ export const saveCMSConfig = async (req: Request, res: Response): Promise<void> 
 
     // Invalidate Redis cache
     await cacheDel(`cms:${type}`);
+    if (type === 'pages') {
+      await invalidateSeoMetaCache();
+    }
     broadcastCMSUpdated(type);
 
     res.status(200).json({
@@ -104,6 +108,9 @@ export const resetCMSConfig = async (req: Request, res: Response): Promise<void>
 
     // Invalidate Redis cache
     await cacheDel(`cms:${type}`);
+    if (type === 'pages') {
+      await invalidateSeoMetaCache();
+    }
     broadcastCMSUpdated(type);
 
     res.status(200).json({

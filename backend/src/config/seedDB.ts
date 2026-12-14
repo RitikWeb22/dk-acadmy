@@ -3,6 +3,7 @@ import { User } from '../models/User.js';
 import { Order } from '../models/Order.js';
 import { CMSConfig } from '../models/CMS.js';
 import { withDistributedLock } from '../utils/distributedLock.js';
+import { logger } from './logger.js';
 
 export const seedInitialDatabase = async (): Promise<void> => {
   await withDistributedLock('startup:seed-initial-db', 30000, async () => {
@@ -22,14 +23,16 @@ export const seedInitialDatabase = async (): Promise<void> => {
 
       const configuredPassword = process.env[opts.envVar]?.trim();
       if (!configuredPassword) {
-        console.warn(
-          `[Seed] Skipping initial ${opts.role} seed for ${opts.email}: set ${opts.envVar} environment variable to bootstrap this account.`
+        logger.warn(
+          { role: opts.role, envVar: opts.envVar },
+          '[Seed] Skipping initial staff account seed: required env password not set'
         );
         return;
       }
       if (isProduction && configuredPassword.length < 12) {
-        console.error(
-          `[Seed] Refusing to seed ${opts.email} in production: ${opts.envVar} must be at least 12 characters.`
+        logger.error(
+          { role: opts.role, envVar: opts.envVar },
+          '[Seed] Refusing to seed staff account in production: password shorter than 12 characters'
         );
         return;
       }
@@ -42,7 +45,7 @@ export const seedInitialDatabase = async (): Promise<void> => {
         role: opts.role,
         targetExam: opts.targetExam
       });
-      console.log(`[Seed] ${opts.role} created: ${opts.email}`);
+      logger.info({ role: opts.role }, '[Seed] Initial staff account created');
     };
 
     // 1. Seed Production Super Admins & Faculty ONLY when explicit env passwords are provided
@@ -243,7 +246,7 @@ export const seedInitialDatabase = async (): Promise<void> => {
       ];
 
         await Course.insertMany(defaultCourses);
-        console.log(`[Seed] Seeded ${defaultCourses.length} default courses into MongoDB successfully!`);
+        logger.info({ count: defaultCourses.length }, '[Seed] Seeded default courses into MongoDB');
       }
       await CMSConfig.create({ key: 'courses_initialized', data: { initializedAt: new Date() } });
     }
@@ -256,7 +259,7 @@ export const seedInitialDatabase = async (): Promise<void> => {
       ]
     });
     } catch (error: any) {
-      console.error('[Seed Error]:', error.message);
+      logger.error({ err: error?.message || error }, '[Seed] Initial database seeding failed');
     }
   });
 };

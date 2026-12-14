@@ -1,10 +1,13 @@
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import mongoose from 'mongoose';
 import { z } from 'zod';
 import { normalizeMathInText } from '../utils/pdfQuestionExtractor.js';
 import { reconstructWordEquationLinearFormat } from '../utils/wordEquationReconstructor.js';
 import { validateQuestionLatexStructure } from '../utils/mathLatexValidator.js';
+import { CMSConfig } from '../models/CMS.js';
+import { cacheGet, cacheSet, cacheDel } from '../config/redis.js';
+import { logger } from '../config/logger.js';
+const GEMINI_CONFIG_CMS_KEY = 'system_gemini_config';
+const GEMINI_CONFIG_CACHE_KEY = 'cms:system_gemini_config';
 const ALLOWED_GEMINI_MODELS = new Set([
     'gemini-2.5-flash',
     'gemini-2.0-flash',
@@ -41,75 +44,88 @@ const GeminiFormatOutputSchema = z.object({
     stepSolution: z.string().max(50000).optional(),
     dkSirShortcut: z.string().max(20000).optional()
 });
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+async function getPersistedGeminiModel() {
+    if (process.env.GEMINI_MODEL && ALLOWED_GEMINI_MODELS.has(process.env.GEMINI_MODEL.trim())) {
+        return process.env.GEMINI_MODEL.trim();
+    }
+    try {
+        const cached = await cacheGet(GEMINI_CONFIG_CACHE_KEY);
+        if (cached?.model && ALLOWED_GEMINI_MODELS.has(cached.model)) {
+            return cached.model;
+        }
+        if (mongoose.connection.readyState === 1) {
+            const doc = await CMSConfig.findOne({ key: GEMINI_CONFIG_CMS_KEY }).select('data').lean();
+            const dbModel = typeof doc?.data?.model === 'string' ? doc.data.model.trim() : '';
+            if (dbModel && ALLOWED_GEMINI_MODELS.has(dbModel)) {
+                await cacheSet(GEMINI_CONFIG_CACHE_KEY, { model: dbModel }, 60);
+                return dbModel;
+            }
+        }
+    }
+    catch (err) {
+        logger.warn({ err: err?.message || err }, '[Gemini Config] Failed to read persisted model override');
+    }
+    return process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+}
 /**
  * Returns current Gemini API configuration status
  */
 export const getGeminiConfig = async (_req, res) => {
     const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
-    const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    const model = await getPersistedGeminiModel();
     res.status(200).json({
         configured: Boolean(apiKey && apiKey.trim().length > 5),
         model
     });
 };
 /**
- * Updates Gemini API key and model in memory and persists to .env
+ * Updates Gemini model preference in persistent database config without mutating `.env` on disk.
  */
 export const updateGeminiConfig = async (req, res) => {
     try {
-        const { apiKey, model = 'gemini-2.5-flash' } = req.body;
-        const cleanModel = String(model || 'gemini-2.5-flash').trim();
-        // Validate model characters to prevent injection
-        if (!/^[a-zA-Z0-9_\-\.]+$/.test(cleanModel)) {
+        const { apiKey, model = 'gemini-2.5-flash' } = req.body || {};
+        const rawModel = String(model || 'gemini-2.5-flash').trim();
+        if (!/^[a-zA-Z0-9_\-\.]{1,64}$/.test(rawModel)) {
             res.status(400).json({ success: false, message: 'Invalid model format' });
+            return;
+        }
+        const mappedModel = rawModel === 'gemini-3.8-flash' ? 'gemini-2.5-flash' : rawModel;
+        if (!ALLOWED_GEMINI_MODELS.has(mappedModel)) {
+            res.status(400).json({ success: false, message: 'Unsupported or unauthorized AI model identifier' });
             return;
         }
         if (apiKey !== undefined) {
             const cleanKey = String(apiKey).trim();
-            // Validate API key: prevent newlines or illegal control characters that could corrupt .env
             if (/[\r\n\0]/.test(cleanKey)) {
                 res.status(400).json({ success: false, message: 'Invalid API key characters detected' });
                 return;
             }
+            // Update runtime memory only; never write secrets to `.env` or unencrypted database storage
             process.env.GEMINI_API_KEY = cleanKey;
         }
-        process.env.GEMINI_MODEL = cleanModel;
-        // Persist to backend/.env if accessible and running in development/self-managed server
-        try {
-            const envPath = path.resolve(__dirname, '../../.env');
-            if (fs.existsSync(envPath)) {
-                let envContent = fs.readFileSync(envPath, 'utf8');
-                if (apiKey !== undefined) {
-                    const cleanKey = String(apiKey).trim();
-                    if (/^GEMINI_API_KEY=/m.test(envContent)) {
-                        envContent = envContent.replace(/^GEMINI_API_KEY=.*$/m, `GEMINI_API_KEY=${cleanKey}`);
-                    }
-                    else {
-                        envContent += `\nGEMINI_API_KEY=${cleanKey}`;
-                    }
+        process.env.GEMINI_MODEL = mappedModel;
+        if (mongoose.connection.readyState === 1) {
+            await CMSConfig.findOneAndUpdate({ key: GEMINI_CONFIG_CMS_KEY }, {
+                $set: {
+                    key: GEMINI_CONFIG_CMS_KEY,
+                    data: { model: mappedModel, updatedAt: new Date().toISOString() },
+                    updatedBy: String(req.user?._id || req.user?.email || 'system')
                 }
-                if (/^GEMINI_MODEL=/m.test(envContent)) {
-                    envContent = envContent.replace(/^GEMINI_MODEL=.*$/m, `GEMINI_MODEL=${cleanModel}`);
-                }
-                else {
-                    envContent += `\nGEMINI_MODEL=${cleanModel}`;
-                }
-                fs.writeFileSync(envPath, envContent, 'utf8');
-            }
+            }, { upsert: true });
+            await cacheDel(GEMINI_CONFIG_CACHE_KEY);
         }
-        catch (fsErr) {
-            console.warn('[Gemini Config] Could not persist to .env:', fsErr.message);
-        }
+        logger.info({ model: mappedModel, apiKeyUpdatedInMemory: apiKey !== undefined }, '[Gemini Config] Updated runtime AI configuration without mutating .env');
         res.status(200).json({
             success: true,
             configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.length > 5),
-            model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-            message: 'Gemini configuration updated successfully'
+            model: mappedModel,
+            message: apiKey !== undefined
+                ? 'Gemini model saved and API key updated in current worker memory (configure GEMINI_API_KEY in environment secrets for persistence across restarts)'
+                : 'Gemini configuration updated successfully'
         });
     }
     catch (err) {
+        logger.error({ err: err?.message || err }, '[Gemini Config] Failed to update Gemini configuration');
         res.status(500).json({ error: 'Failed to update Gemini configuration', details: err.message });
     }
 };
@@ -150,7 +166,8 @@ export const formatMathWithAi = async (req, res) => {
         // Confidential Gemini API key must only come from server-side environment configuration
         const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
         // Security (H-11): Strictly validate & allowlist model name before interpolating into Gemini API URL
-        const rawModel = String(model || process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+        const defaultModel = model ? '' : await getPersistedGeminiModel();
+        const rawModel = String(model || defaultModel || 'gemini-2.5-flash').trim();
         if (!/^[a-zA-Z0-9_\-\.]{1,64}$/.test(rawModel)) {
             res.status(400).json({ error: 'Invalid AI model identifier format.' });
             return;
@@ -247,7 +264,7 @@ export const formatMathWithAi = async (req, res) => {
                 }
             }
             catch (geminiErr) {
-                console.warn('[Gemini AI Formatting Notice]:', geminiErr.message, '- Falling back to in-engine normalizer');
+                logger.warn({ err: geminiErr?.message || geminiErr }, '[Gemini AI Formatting Notice] Falling back to in-engine normalizer');
             }
         }
         // High-precision deterministic fallback when Gemini is unconfigured
@@ -283,7 +300,7 @@ export const formatMathWithAi = async (req, res) => {
         });
     }
     catch (err) {
-        console.error('Error in formatMathWithAi:', err);
+        logger.error({ err: err?.message || err }, 'Error in formatMathWithAi');
         res.status(500).json({ error: 'Failed to format mathematical content', details: err.message });
     }
 };
@@ -385,7 +402,7 @@ Return ONLY a valid, raw JSON object with this exact schema:
             });
             if (!response.ok) {
                 const errText = await response.text();
-                console.warn(`[Gemini API Model ${model} HTTP ${response.status}]:`, errText.slice(0, 200));
+                logger.warn({ model, status: response.status, preview: errText.slice(0, 200) }, '[Gemini API] HTTP error');
                 if (response.status === 400 && errText.includes('API key not valid')) {
                     lastError = { code: 'GEMINI_INVALID_KEY', message: 'API key not valid. Please pass a valid Google Gemini API key.' };
                     break; // Don't retry other models with an invalid key
@@ -437,7 +454,7 @@ Return ONLY a valid, raw JSON object with this exact schema:
         }
         catch (err) {
             const isAbort = err.name === 'AbortError' || err.message?.includes('aborted');
-            console.warn(`[Gemini API Attempt failed for ${model}]:`, isAbort ? 'Timed out after 7s' : err.message);
+            logger.warn({ model, reason: isAbort ? 'Timed out after 7s' : err.message }, '[Gemini API] Attempt failed');
             lastError = { code: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR', message: isAbort ? 'Request timed out' : err.message };
         }
         finally {

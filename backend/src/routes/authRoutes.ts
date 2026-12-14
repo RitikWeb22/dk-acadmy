@@ -29,34 +29,35 @@ import {
 } from '../controllers/authController.js';
 import { protect, optionalProtect, authorize, directoryProtect } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import { ipKeyGenerator } from 'express-rate-limit';
+import { createDistributedRateLimiter } from '../middlewares/securityMiddleware.js';
 
 const router = Router();
 
-// Rate limiter for authentication endpoints (prevent brute-force attacks)
-const authLimiter = rateLimit({
+// Distributed Redis rate limiter for authentication endpoints (fail-closed)
+const authLimiter = createDistributedRateLimiter({
+  prefix: 'rl:auth:',
   windowMs: 60 * 1000, // 1 minute
   max: 20, // max 20 attempts per minute per IP
-  standardHeaders: true,
-  legacyHeaders: false,
+  failurePolicy: 'fail-closed',
   message: { success: false, message: 'Too many login attempts from this network. Please wait 1 minute before trying again.' }
 });
 
-// Dedicated IP-based OTP limiter to prevent SMS/email bombardment
-const otpLimiter = rateLimit({
+// Dedicated distributed IP-based OTP limiter (fail-closed)
+const otpLimiter = createDistributedRateLimiter({
+  prefix: 'rl:otp:',
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
+  failurePolicy: 'fail-closed',
   message: { success: false, message: 'Too many recovery requests from this IP. Please wait 15 minutes before requesting again.' }
 });
 
-// Per-phone / per-email OTP limiter (blocks distributed-IP SMS/email bombing against one account)
-const otpIdentifierLimiter = rateLimit({
+// Distributed per-phone / per-email OTP limiter (fail-closed)
+const otpIdentifierLimiter = createDistributedRateLimiter({
+  prefix: 'rl:otp_id:',
   windowMs: 15 * 60 * 1000,
   max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
+  failurePolicy: 'fail-closed',
   keyGenerator: (req) => {
     const raw = String(req.body?.phone || req.body?.email || req.body?.identifier || '')
       .trim()

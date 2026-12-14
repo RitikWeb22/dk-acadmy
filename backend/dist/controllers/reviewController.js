@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { Review } from '../models/Review.js';
 import { broadcastReviewCreated, broadcastReviewUpdated, broadcastReviewDeleted } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
+import { invalidateAnalyticsCache } from './analyticsController.js';
 /**
  * Get all reviews with filters for course, rating, status, reply status, and text search
  */
@@ -109,6 +110,7 @@ export const createReview = async (req, res) => {
             isVerifiedPurchase
         });
         broadcastReviewCreated(review);
+        await invalidateAnalyticsCache();
         const safeReview = review.toObject();
         delete safeReview.studentEmail;
         res.status(201).json({ success: true, data: safeReview });
@@ -134,6 +136,7 @@ export const updateReviewStatus = async (req, res) => {
             return;
         }
         broadcastReviewUpdated(review);
+        await invalidateAnalyticsCache();
         res.status(200).json({ success: true, data: review });
     }
     catch (error) {
@@ -166,6 +169,7 @@ export const replyToReview = async (req, res) => {
         review.adminReply = adminReply;
         await review.save();
         broadcastReviewUpdated(review);
+        await invalidateAnalyticsCache();
         res.status(200).json({ success: true, data: review });
     }
     catch (error) {
@@ -186,6 +190,7 @@ export const deleteReview = async (req, res) => {
             return;
         }
         broadcastReviewDeleted(String(id));
+        await invalidateAnalyticsCache();
         res.status(200).json({ success: true, message: 'Review deleted successfully' });
     }
     catch (error) {

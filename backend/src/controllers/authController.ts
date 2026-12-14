@@ -148,9 +148,9 @@ export const register = async (req: Request, res: Response): Promise<void> => {
         targetYear: user.targetYear,
         createdAt: user.createdAt
       });
-      console.log(`[Socket.io Broadcast] New student registered in realtime: ${user.name} (${user.email}) - ID: ${user.studentId}`);
-    } catch (socketErr) {
-      console.warn('[Socket Broadcast Warning]:', socketErr);
+      logger.info({ studentId: user.studentId }, '[Socket.io Broadcast] New student registered');
+    } catch (socketErr: any) {
+      logger.warn({ err: socketErr?.message || socketErr }, '[Socket Broadcast Warning]');
     }
 
     res.status(201).json({
@@ -317,9 +317,9 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
           targetYear: user.targetYear,
           createdAt: user.createdAt
         });
-        console.log(`[Google Auth] New student registered with Google: ${user.name} (${user.email}) - ID: ${user.studentId}`);
-      } catch (socketErr) {
-        console.warn('[Socket Broadcast Warning]:', socketErr);
+        logger.info({ studentId: user.studentId }, '[Google Auth] New student registered with Google');
+      } catch (socketErr: any) {
+        logger.warn({ err: socketErr?.message || socketErr }, '[Socket Broadcast Warning]');
       }
     }
 
@@ -346,7 +346,7 @@ export const googleAuth = async (req: Request, res: Response): Promise<void> => 
       }
     });
   } catch (error: any) {
-    console.error('[Google Auth Error]:', error);
+    logger.error({ err: error?.message || error }, '[Google Auth Error]');
     res.status(500).json({ success: false, message: error.message || 'Server error during Google authentication.' });
   }
 };
@@ -825,7 +825,7 @@ export const updateProfile = async (req: AuthRequest, res: Response): Promise<vo
       data: freshToken ? { ...safeUser, token: freshToken } : safeUser
     });
   } catch (error: any) {
-    console.error('[UpdateProfile Error]:', error);
+    logger.error({ err: error?.message || error }, '[UpdateProfile Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };

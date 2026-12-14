@@ -118,10 +118,10 @@ export const register = async (req, res) => {
                 targetYear: user.targetYear,
                 createdAt: user.createdAt
             });
-            console.log(`[Socket.io Broadcast] New student registered in realtime: ${user.name} (${user.email}) - ID: ${user.studentId}`);
+            logger.info({ studentId: user.studentId }, '[Socket.io Broadcast] New student registered');
         }
         catch (socketErr) {
-            console.warn('[Socket Broadcast Warning]:', socketErr);
+            logger.warn({ err: socketErr?.message || socketErr }, '[Socket Broadcast Warning]');
         }
         res.status(201).json({
             success: true,
@@ -266,10 +266,10 @@ export const googleAuth = async (req, res) => {
                     targetYear: user.targetYear,
                     createdAt: user.createdAt
                 });
-                console.log(`[Google Auth] New student registered with Google: ${user.name} (${user.email}) - ID: ${user.studentId}`);
+                logger.info({ studentId: user.studentId }, '[Google Auth] New student registered with Google');
             }
             catch (socketErr) {
-                console.warn('[Socket Broadcast Warning]:', socketErr);
+                logger.warn({ err: socketErr?.message || socketErr }, '[Socket Broadcast Warning]');
             }
         }
         const token = generateToken(user._id.toString(), user.role, user.tokenVersion || 0);
@@ -295,7 +295,7 @@ export const googleAuth = async (req, res) => {
         });
     }
     catch (error) {
-        console.error('[Google Auth Error]:', error);
+        logger.error({ err: error?.message || error }, '[Google Auth Error]');
         res.status(500).json({ success: false, message: error.message || 'Server error during Google authentication.' });
     }
 };
@@ -726,7 +726,7 @@ export const updateProfile = async (req, res) => {
         });
     }
     catch (error) {
-        console.error('[UpdateProfile Error]:', error);
+        logger.error({ err: error?.message || error }, '[UpdateProfile Error]');
         res.status(500).json({ success: false, message: error.message });
     }
 };

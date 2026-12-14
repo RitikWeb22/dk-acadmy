@@ -8,6 +8,7 @@ import {
   broadcastReviewDeleted
 } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
+import { invalidateAnalyticsCache } from './analyticsController.js';
 
 /**
  * Get all reviews with filters for course, rating, status, reply status, and text search
@@ -135,6 +136,7 @@ export const createReview = async (req: AuthRequest, res: Response): Promise<voi
     });
 
     broadcastReviewCreated(review);
+    await invalidateAnalyticsCache();
 
     const safeReview = review.toObject();
     delete (safeReview as any).studentEmail;
@@ -164,6 +166,7 @@ export const updateReviewStatus = async (req: Request, res: Response): Promise<v
     }
 
     broadcastReviewUpdated(review);
+    await invalidateAnalyticsCache();
 
     res.status(200).json({ success: true, data: review });
   } catch (error: any) {
@@ -202,6 +205,7 @@ export const replyToReview = async (req: AuthRequest, res: Response): Promise<vo
     await review.save();
 
     broadcastReviewUpdated(review);
+    await invalidateAnalyticsCache();
 
     res.status(200).json({ success: true, data: review });
   } catch (error: any) {
@@ -226,6 +230,7 @@ export const deleteReview = async (req: Request, res: Response): Promise<void> =
     }
 
     broadcastReviewDeleted(String(id));
+    await invalidateAnalyticsCache();
 
     res.status(200).json({ success: true, message: 'Review deleted successfully' });
   } catch (error: any) {

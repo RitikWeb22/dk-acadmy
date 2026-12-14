@@ -2,6 +2,7 @@ import { Lead } from '../models/Lead.js';
 import { broadcastNewLead, broadcastLeadUpdated, broadcastLeadDeleted } from '../sockets/socket.js';
 import { generateInquiryId } from '../utils/uuid.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
+import { invalidateAnalyticsCache } from './analyticsController.js';
 // Public submission or Admin creation
 export const submitLead = async (req, res) => {
     try {
@@ -74,6 +75,7 @@ export const submitLead = async (req, res) => {
         });
         // Real-time broadcast to connected admin desks
         broadcastNewLead(lead);
+        await invalidateAnalyticsCache();
         res.status(201).json({
             success: true,
             message: 'Inquiry submitted successfully. A senior counselor will contact you shortly.',
@@ -236,6 +238,7 @@ export const updateLead = async (req, res) => {
         await lead.save();
         // Real-time broadcast
         broadcastLeadUpdated(lead);
+        await invalidateAnalyticsCache();
         res.status(200).json({ success: true, message: 'Lead updated successfully', data: lead });
     }
     catch (error) {
@@ -254,6 +257,7 @@ export const deleteLead = async (req, res) => {
             return;
         }
         broadcastLeadDeleted(deleted.leadId || id);
+        await invalidateAnalyticsCache();
         res.status(200).json({
             success: true,
             message: `Lead ${deleted.leadId || id} deleted successfully`,
@@ -281,6 +285,7 @@ export const bulkDeleteLeads = async (req, res) => {
             ]
         });
         leadIds.forEach((id) => broadcastLeadDeleted(id));
+        await invalidateAnalyticsCache();
         res.status(200).json({
             success: true,
             message: `${result.deletedCount || leadIds.length} inquiries deleted successfully`,

@@ -3,16 +3,16 @@ import { z } from 'zod';
 import { submitLead, getAllLeads, getLeadById, updateLead, deleteLead, bulkDeleteLeads } from '../controllers/leadController.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
-import rateLimit from 'express-rate-limit';
+import { createDistributedRateLimiter } from '../middlewares/securityMiddleware.js';
 
 const router = Router();
 
-// Rate limiter for public lead inquiries (prevent spamming)
-const leadSubmissionLimiter = rateLimit({
+// Distributed Redis rate limiter for public lead inquiries
+const leadSubmissionLimiter = createDistributedRateLimiter({
+  prefix: 'rl:lead:',
   windowMs: 15 * 60 * 1000, // 15 mins
   max: 20, // max 20 submissions per IP per 15 min
-  standardHeaders: true,
-  legacyHeaders: false,
+  failurePolicy: 'degraded-pass',
   message: { success: false, message: 'Too many inquiries submitted from this connection. Please try again later.' }
 });
 

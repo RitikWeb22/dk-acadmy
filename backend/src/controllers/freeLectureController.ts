@@ -10,6 +10,7 @@ import {
   broadcastCourseUpdated
 } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
+import { logger } from '../config/logger.js';
 
 const SEED_FREE_LECTURES = [
   // Track 1: Mathematics - Differential Calculus Shortcuts
@@ -499,11 +500,11 @@ const ensureSeedData = async (): Promise<void> => {
   try {
     const count = await FreeLecture.countDocuments({});
     if (count === 0 && process.env.AUTO_SEED_DEMO === 'true') {
-      console.log('[FreeLecture] Seeding initial demo masterclasses...');
+      logger.info('[FreeLecture] Seeding initial demo masterclasses...');
       await FreeLecture.insertMany(SEED_FREE_LECTURES);
     }
   } catch (err: any) {
-    console.warn('[FreeLecture] ensureSeedData notice:', err?.message || err);
+    logger.warn({ err: err?.message || err }, '[FreeLecture] ensureSeedData notice');
   }
 };
 
@@ -623,7 +624,7 @@ export const getFreeLectures = async (req: Request, res: Response): Promise<void
       }
     });
   } catch (error: any) {
-    console.error('Error fetching free lectures:', error);
+    logger.error({ err: error?.message || error }, 'Error fetching free lectures');
     res.status(500).json({ success: false, error: 'Failed to fetch free lectures', details: error.message });
   }
 };
@@ -650,7 +651,7 @@ export const getFreeLectureById = async (req: Request, res: Response): Promise<v
 
     res.status(200).json({ success: true, data: sanitizeFreeLectureForRequester(lecture, req) });
   } catch (error: any) {
-    console.error('Error fetching lecture by id:', error);
+    logger.error({ err: error?.message || error }, 'Error fetching lecture by id');
     res.status(500).json({ success: false, error: 'Failed to fetch lecture', details: error.message });
   }
 };
@@ -757,13 +758,13 @@ export const createFreeLecture = async (req: Request, res: Response): Promise<vo
     const saved = await newLecture.save();
     try {
       broadcastFreeLectureCreated(saved);
-    } catch (sockErr) {
-      console.warn('[Socket Broadcast Warning]:', sockErr);
+    } catch (sockErr: any) {
+      logger.warn({ err: sockErr?.message || sockErr }, '[Socket Broadcast Warning]');
     }
 
     res.status(201).json({ success: true, message: 'Lecture created successfully', data: saved });
   } catch (error: any) {
-    console.error('Error creating free lecture:', error);
+    logger.error({ err: error?.message || error }, 'Error creating free lecture');
     res.status(500).json({ success: false, error: 'Failed to create lecture', details: error.message });
   }
 };
@@ -840,15 +841,15 @@ export const updateFreeLecture = async (req: Request, res: Response): Promise<vo
             broadcastCourseUpdated(courseDoc);
           }
         }
-      } catch (syncErr) {
-        console.error('Error syncing free lecture to course:', syncErr);
+      } catch (syncErr: any) {
+        logger.error({ err: syncErr?.message || syncErr }, 'Error syncing free lecture to course');
       }
     }
 
     broadcastFreeLectureUpdated(updated);
     res.status(200).json({ success: true, message: 'Lecture updated successfully', data: updated });
   } catch (error: any) {
-    console.error('Error updating free lecture:', error);
+    logger.error({ err: error?.message || error }, 'Error updating free lecture');
     res.status(500).json({ success: false, error: 'Failed to update lecture', details: error.message });
   }
 };
@@ -904,7 +905,7 @@ export const updateCourseTrack = async (req: Request, res: Response): Promise<vo
       data: updatedLectures
     });
   } catch (error: any) {
-    console.error('Error updating course track:', error);
+    logger.error({ err: error?.message || error }, 'Error updating course track');
     res.status(500).json({ success: false, error: 'Failed to update course track', details: error.message });
   }
 };
@@ -946,7 +947,7 @@ export const deleteCourseTrack = async (req: Request, res: Response): Promise<vo
       deletedCount: lectures.length
     });
   } catch (error: any) {
-    console.error('Error deleting course track:', error);
+    logger.error({ err: error?.message || error }, 'Error deleting course track');
     res.status(500).json({ success: false, error: 'Failed to delete course track', details: error.message });
   }
 };
@@ -974,7 +975,7 @@ export const deleteFreeLecture = async (req: Request, res: Response): Promise<vo
     });
     res.status(200).json({ success: true, message: 'Lecture deleted successfully' });
   } catch (error: any) {
-    console.error('Error deleting free lecture:', error);
+    logger.error({ err: error?.message || error }, 'Error deleting free lecture');
     res.status(500).json({ success: false, error: 'Failed to delete lecture', details: error.message });
   }
 };
@@ -1012,7 +1013,7 @@ export const enforce5FreeRule = async (req: Request, res: Response): Promise<voi
       data: allLectures
     });
   } catch (error: any) {
-    console.error('Error enforcing 5-free rule:', error);
+    logger.error({ err: error?.message || error }, 'Error enforcing 5-free rule');
     res.status(500).json({ success: false, error: 'Failed to enforce 5-free rule', details: error.message });
   }
 };

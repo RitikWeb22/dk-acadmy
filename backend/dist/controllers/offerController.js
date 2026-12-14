@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { Offer } from '../models/Offer.js';
+import { cacheDel, cacheCoalescedFetch } from '../config/redis.js';
 const SEED_OFFERS = [
     {
         offerType: 'banner',
@@ -37,24 +38,13 @@ const SEED_OFFERS = [
         priority: 1
     }
 ];
-let cachedOffersData = null;
-let lastOffersCacheTime = 0;
-const OFFERS_CACHE_TTL = 3000; // 3s cache to ensure instant reactivity
-const invalidateOffersCache = () => {
-    cachedOffersData = null;
-    lastOffersCacheTime = 0;
+const OFFERS_CACHE_KEY = 'offers:all';
+const OFFERS_CACHE_TTL_SECONDS = 300; // 5 minutes; actively invalidated on writes
+export const invalidateOffersCache = async () => {
+    await cacheDel(OFFERS_CACHE_KEY);
 };
 export const getAllOffers = async (_req, res) => {
     try {
-        const now = Date.now();
-        if (cachedOffersData && now - lastOffersCacheTime < OFFERS_CACHE_TTL) {
-            res.status(200).json({
-                success: true,
-                data: cachedOffersData,
-                fromCache: true
-            });
-            return;
-        }
         if (mongoose.connection.readyState !== 1) {
             const bannerOffer = SEED_OFFERS.find((o) => o.offerType === 'banner') || null;
             const popupOffer = SEED_OFFERS.find((o) => o.offerType === 'popup') || null;
@@ -65,21 +55,25 @@ export const getAllOffers = async (_req, res) => {
             });
             return;
         }
-        const offers = await Offer.find().sort({ priority: 1, updatedAt: -1, createdAt: -1 }).lean().maxTimeMS(2500);
-        const bannerOffer = offers.find((o) => o.offerType === 'banner') || null;
-        const popupOffer = offers.find((o) => o.offerType === 'popup') || null;
-        const itemOffers = offers.filter((o) => o.offerType === 'item_discount');
-        const resultData = {
-            all: offers.length > 0 ? offers : SEED_OFFERS,
-            bannerOffer: bannerOffer ? bannerOffer : (offers.length > 0 ? null : (SEED_OFFERS.find((o) => o.offerType === 'banner') || null)),
-            popupOffer: popupOffer ? popupOffer : (offers.length > 0 ? null : (SEED_OFFERS.find((o) => o.offerType === 'popup') || null)),
-            itemOffers: itemOffers.length > 0 ? itemOffers : (offers.length > 0 ? [] : SEED_OFFERS.filter((o) => o.offerType === 'item_discount'))
-        };
-        cachedOffersData = resultData;
-        lastOffersCacheTime = Date.now();
+        const { data: resultData, fromCache } = await cacheCoalescedFetch(OFFERS_CACHE_KEY, OFFERS_CACHE_TTL_SECONDS, async () => {
+            const offers = await Offer.find()
+                .sort({ priority: 1, updatedAt: -1, createdAt: -1 })
+                .lean()
+                .maxTimeMS(2500);
+            const bannerOffer = offers.find((o) => o.offerType === 'banner') || null;
+            const popupOffer = offers.find((o) => o.offerType === 'popup') || null;
+            const itemOffers = offers.filter((o) => o.offerType === 'item_discount');
+            return {
+                all: offers.length > 0 ? offers : SEED_OFFERS,
+                bannerOffer: bannerOffer ? bannerOffer : (offers.length > 0 ? null : (SEED_OFFERS.find((o) => o.offerType === 'banner') || null)),
+                popupOffer: popupOffer ? popupOffer : (offers.length > 0 ? null : (SEED_OFFERS.find((o) => o.offerType === 'popup') || null)),
+                itemOffers: itemOffers.length > 0 ? itemOffers : (offers.length > 0 ? [] : SEED_OFFERS.filter((o) => o.offerType === 'item_discount'))
+            };
+        });
         res.status(200).json({
             success: true,
-            data: resultData
+            data: resultData,
+            ...(fromCache ? { fromCache: true } : {})
         });
     }
     catch (error) {
@@ -142,7 +136,7 @@ export const createOrUpdateOffer = async (req, res) => {
             if (offerData.offerType) {
                 await Offer.deleteMany({ offerType: offerData.offerType, _id: { $ne: existingOffer._id } });
             }
-            invalidateOffersCache();
+            await invalidateOffersCache();
             res.status(200).json({ success: true, message: 'Offer updated successfully', data: existingOffer });
             return;
         }
@@ -150,7 +144,7 @@ export const createOrUpdateOffer = async (req, res) => {
         if (offerData.offerType) {
             await Offer.deleteMany({ offerType: offerData.offerType, _id: { $ne: newOffer._id } });
         }
-        invalidateOffersCache();
+        await invalidateOffersCache();
         res.status(201).json({ success: true, message: 'Offer created successfully', data: newOffer });
     }
     catch (error) {
@@ -189,7 +183,7 @@ export const toggleOfferStatus = async (req, res) => {
         offer.isActive = !offer.isActive;
         offer.updatedAt = new Date();
         await offer.save();
-        invalidateOffersCache();
+        await invalidateOffersCache();
         res.status(200).json({
             success: true,
             message: `Offer "${offer.title}" is now ${offer.isActive ? 'Active' : 'Inactive'}`,
@@ -214,7 +208,7 @@ export const deleteOffer = async (req, res) => {
             res.status(404).json({ success: false, message: 'Offer not found' });
             return;
         }
-        invalidateOffersCache();
+        await invalidateOffersCache();
         res.status(200).json({ success: true, message: `Offer "${deleted.title}" deleted successfully` });
     }
     catch (error) {

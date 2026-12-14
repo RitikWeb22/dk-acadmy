@@ -1,7 +1,19 @@
 import mongoose from 'mongoose';
 import { Course } from '../models/Course.js';
 import { CMSConfig } from '../models/CMS.js';
-import { cacheGet, cacheSet } from '../config/redis.js';
+import { cacheGet, cacheSet, cacheDel, cacheDelPattern } from '../config/redis.js';
+
+const SEO_META_PREFIX = 'seo:meta:';
+const SEO_META_TTL_SECONDS = 300; // 5 minutes; actively invalidated on CMS & Course mutations
+
+export const invalidateSeoMetaCache = async (paths?: string[]): Promise<void> => {
+  if (Array.isArray(paths) && paths.length > 0) {
+    const keys = paths.map((p) => `${SEO_META_PREFIX}${p === '/' ? '/' : p.replace(/\/+$/, '')}`);
+    await cacheDel(...keys);
+    return;
+  }
+  await cacheDelPattern(`${SEO_META_PREFIX}*`);
+};
 
 const SITE_ORIGIN = 'https://dkacademyjee.com';
 const DEFAULT_IMAGE = `${SITE_ORIGIN}/img/founder.jpeg`;
@@ -138,6 +150,19 @@ function toAbsoluteUrl(urlOrPath?: string): string {
 
 export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
   const cleanPath = reqPath === '/' ? '/' : reqPath.replace(/\/+$/, '');
+  const isKnownStatic = Boolean(STATIC_ROUTE_META[cleanPath]);
+  const isCmsPage = cleanPath.startsWith('/p/');
+  const isCoursePage = cleanPath.startsWith('/courses/');
+  const isCacheablePath = isKnownStatic || isCmsPage || isCoursePage;
+  const cacheKey = `${SEO_META_PREFIX}${cleanPath}`;
+
+  if (isCacheablePath) {
+    const cached = await cacheGet<RouteMeta>(cacheKey);
+    if (cached) {
+      return cached;
+    }
+  }
+
   const isNoindex = NOINDEX_PREFIXES.some(
     (prefix) => cleanPath === prefix || cleanPath.startsWith(`${prefix}/`)
   );
@@ -157,9 +182,11 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
     meta.description = STATIC_ROUTE_META[cleanPath].description;
   }
 
+  let matchedDynamicRecord = isKnownStatic;
+
   // Enrich Home / About / Custom /p/:slug from CMSConfig
   try {
-    if (cleanPath === '/' || cleanPath === '/about' || cleanPath.startsWith('/p/')) {
+    if (cleanPath === '/' || cleanPath === '/about' || isCmsPage) {
       const cmsDoc = await CMSConfig.findOne({ key: 'pages' }).lean();
       const pagesData = cmsDoc?.data || {};
       if (cleanPath === '/' && pagesData.home) {
@@ -168,12 +195,13 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
       } else if (cleanPath === '/about' && pagesData.about) {
         if (pagesData.about.metaTitle) meta.title = pagesData.about.metaTitle;
         if (pagesData.about.metaDescription) meta.description = pagesData.about.metaDescription;
-      } else if (cleanPath.startsWith('/p/')) {
+      } else if (isCmsPage) {
         const slugKey = cleanPath.slice(3);
         const pageCfg = Object.values(pagesData).find(
           (p: any) => p?.pageId === slugKey || p?.slug === cleanPath
         ) as any;
         if (pageCfg) {
+          matchedDynamicRecord = true;
           meta.title = pageCfg.metaTitle || `${pageCfg.pageTitle || slugKey} | DK Academy JEE`;
           meta.description = pageCfg.metaDescription || pageCfg.heroSubheading || meta.description;
         }
@@ -181,7 +209,7 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
     }
 
     // Enrich /courses/:idOrSlug from Course model
-    if (cleanPath.startsWith('/courses/')) {
+    if (isCoursePage) {
       const identifier = decodeURIComponent(cleanPath.slice('/courses/'.length));
       if (identifier) {
         const orQuery: any[] = [{ slug: identifier.toLowerCase() }, { id: identifier }];
@@ -193,6 +221,7 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
           .lean();
 
         if (course) {
+          matchedDynamicRecord = true;
           const courseSlug = course.slug || course.id || identifier;
           meta.title = `${course.title} | DK Academy JEE`;
           meta.description = (course.description || meta.description).slice(0, 300);
@@ -225,6 +254,11 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
     }
   } catch {
     // Non-fatal fallback to static route metadata
+  }
+
+  // Only persist recognized/existing routes to avoid unbounded Redis key pollution on random 404 probes
+  if (matchedDynamicRecord) {
+    await cacheSet(cacheKey, meta, SEO_META_TTL_SECONDS);
   }
 
   return meta;

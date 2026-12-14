@@ -4,7 +4,8 @@ import { env } from '../config/env.js';
 import { LiveSession } from '../models/LiveSession.js';
 import { Course } from '../models/Course.js';
 import { cacheDel } from '../config/redis.js';
-import { broadcastCourseUpdated, broadcastLiveLectureStatus, syncLiveRoomModeration } from '../sockets/socket.js';
+import { broadcastCourseUpdated, broadcastLiveLectureStatus, syncLiveRoomModeration, cleanupLiveRoomState } from '../sockets/socket.js';
+import { logger } from '../config/logger.js';
 
 interface TokenRequestBody {
   roomId: string;
@@ -266,7 +267,7 @@ export const getLiveToken = async (req: Request, res: Response): Promise<void> =
       }
     });
   } catch (error: any) {
-    console.error('[LiveKit Token Error]:', error);
+    logger.error({ err: error?.message || error }, '[LiveKit Token Error]');
     res.status(500).json({
       success: false,
       message: error?.message || 'Failed to generate LiveKit access token'
@@ -449,8 +450,8 @@ export const endLiveSession = async (req: Request, res: Response): Promise<void>
         const httpUrl = livekitUrl.replace('wss://', 'https://').replace('ws://', 'http://');
         const roomService = new RoomServiceClient(httpUrl, apiKey, apiSecret);
         await roomService.deleteRoom(roomId);
-      } catch (err) {
-        console.warn('[LiveKit RoomService Delete Warning]:', err);
+      } catch (err: any) {
+        logger.warn({ err: err?.message || err }, '[LiveKit RoomService Delete Warning]');
       }
     }
 
@@ -632,7 +633,7 @@ export const connectLectureLive = async (req: Request, res: Response): Promise<v
       { upsert: true, new: true }
     );
 
-    syncLiveRoomModeration(roomId, {
+    await syncLiveRoomModeration(roomId, {
       allowChat: Boolean(allowChat),
       chatDelaySeconds: cleanDelaySeconds,
       bannedChatUserIds: Array.isArray(session?.bannedChatUserIds) ? session.bannedChatUserIds : []
@@ -675,6 +676,7 @@ export const connectLectureLive = async (req: Request, res: Response): Promise<v
       startedAt: nowIso
     });
     broadcastCourseUpdated(course);
+    await cleanupLiveRoomState(roomId);
 
     res.status(200).json({
       success: true,
@@ -689,7 +691,7 @@ export const connectLectureLive = async (req: Request, res: Response): Promise<v
       }
     });
   } catch (error: any) {
-    console.error('[connectLectureLive Error]:', error);
+    logger.error({ err: error?.message || error }, '[connectLectureLive Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -772,6 +774,7 @@ export const disconnectLectureLive = async (req: Request, res: Response): Promis
       recordingUrl: cleanRecordingUrl || undefined
     });
     broadcastCourseUpdated(course);
+    await cleanupLiveRoomState(roomId);
 
     res.status(200).json({
       success: true,
@@ -779,7 +782,7 @@ export const disconnectLectureLive = async (req: Request, res: Response): Promis
       data: { session, roomId, liveStatus: normalizedNextStatus }
     });
   } catch (error: any) {
-    console.error('[disconnectLectureLive Error]:', error);
+    logger.error({ err: error?.message || error }, '[disconnectLectureLive Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -849,6 +852,7 @@ export const publishLiveRecording = async (req: Request, res: Response): Promise
       recordingUrl: cleanRecordingUrl
     });
     broadcastCourseUpdated(course);
+    await cleanupLiveRoomState(roomId);
 
     res.status(200).json({
       success: true,
@@ -862,7 +866,7 @@ export const publishLiveRecording = async (req: Request, res: Response): Promise
       }
     });
   } catch (error: any) {
-    console.error('[publishLiveRecording Error]:', error);
+    logger.error({ err: error?.message || error }, '[publishLiveRecording Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -1026,7 +1030,7 @@ export const updateLiveModeration = async (req: Request, res: Response): Promise
       ? await LiveSession.findOneAndUpdate({ roomId: cleanRoomId }, updatePatch, { new: true })
       : null;
 
-    syncLiveRoomModeration(cleanRoomId, {
+    await syncLiveRoomModeration(cleanRoomId, {
       allowChat: typeof allowChat === 'boolean' ? allowChat : savedSession?.allowChat,
       chatDelaySeconds:
         typeof updatePatch.chatDelaySeconds === 'number'

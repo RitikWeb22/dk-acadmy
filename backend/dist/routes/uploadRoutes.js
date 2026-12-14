@@ -3,16 +3,16 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import rateLimit from 'express-rate-limit';
+import { createDistributedRateLimiter } from '../middlewares/securityMiddleware.js';
 import { uploadMedia, deleteMedia } from '../controllers/uploadController.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
 const router = Router();
-// Rate limiter for file uploads to protect storage infrastructure
-const uploadRateLimiter = rateLimit({
+// Distributed Redis rate limiter for file uploads to protect storage infrastructure (fail-closed)
+const uploadRateLimiter = createDistributedRateLimiter({
+    prefix: 'rl:upload:',
     windowMs: 15 * 60 * 1000,
     max: 50,
-    standardHeaders: true,
-    legacyHeaders: false,
+    failurePolicy: 'fail-closed',
     message: { success: false, message: 'Too many upload requests, please try again later.' }
 });
 // Setup disk storage for direct multipart file uploads (resolve canonical uploads dir regardless of cwd)

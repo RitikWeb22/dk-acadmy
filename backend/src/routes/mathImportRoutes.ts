@@ -56,8 +56,8 @@ router.post(
         defaultSubject: String(defaultSubject),
         defaultTopic: String(defaultTopic),
         defaultTargetExam: String(defaultTargetExam),
-        positiveMarks: parseInt(String(positiveMarks), 10) || 4,
-        negativeMarks: parseInt(String(negativeMarks), 10) || 1
+        positiveMarks: Number.isFinite(Number(positiveMarks)) ? Math.max(0, Number(positiveMarks)) : 4,
+        negativeMarks: Number.isFinite(Number(negativeMarks)) ? Math.abs(Number(negativeMarks)) : 1
       });
 
       res.status(200).json({

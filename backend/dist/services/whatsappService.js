@@ -25,11 +25,7 @@ export const sendWhatsAppOtp = async (phone, studentName, otp) => {
             logger.error('[WhatsAppService] Refusing console OTP fallback in production (WHATSAPP credentials not configured)');
             return { success: false, deliveredVia: 'console', error: 'WhatsApp delivery service is not configured.' };
         }
-        console.log('\n======================================================');
-        console.log(`[DEV WHATSAPP OTP DISPATCH] DK Academy JEE`);
-        console.log(`Recipient : +${recipient} (${displayName})`);
-        console.log(`OTP Code  : >>> ${otp} <<< (Valid for 10 minutes)`);
-        console.log('======================================================\n');
+        logger.debug({ recipientTail: recipient.slice(-4), otp }, '[WhatsAppService] DEV WhatsApp OTP fallback (WhatsApp credentials not configured)');
         return { success: true, deliveredVia: 'console' };
     }
     const messageBody = `*DK ACADEMY JEE — Account Recovery*\n\nHello *${displayName}*,\n\nYour 6-digit password recovery code is:\n\n👉 *${otp}*\n\n⏱ This code is valid for *10 minutes*.\nPlease do not share this code with anyone.\n\n— Team DK Academy JEE`;

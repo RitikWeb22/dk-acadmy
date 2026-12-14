@@ -41,11 +41,10 @@ export const sendWhatsAppOtp = async (
       logger.error('[WhatsAppService] Refusing console OTP fallback in production (WHATSAPP credentials not configured)');
       return { success: false, deliveredVia: 'console', error: 'WhatsApp delivery service is not configured.' };
     }
-    console.log('\n======================================================');
-    console.log(`[DEV WHATSAPP OTP DISPATCH] DK Academy JEE`);
-    console.log(`Recipient : +${recipient} (${displayName})`);
-    console.log(`OTP Code  : >>> ${otp} <<< (Valid for 10 minutes)`);
-    console.log('======================================================\n');
+    logger.debug(
+      { recipientTail: recipient.slice(-4), otp },
+      '[WhatsAppService] DEV WhatsApp OTP fallback (WhatsApp credentials not configured)'
+    );
     return { success: true, deliveredVia: 'console' };
   }
 

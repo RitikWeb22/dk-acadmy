@@ -83,6 +83,13 @@ export const getMongoPoolMetrics = (): MongoPoolMetrics => {
 let isReconnecting = false;
 let intentionalDisconnect = false;
 let cmapListenersAttached = false;
+let shuttingDown = false;
+
+export const setShuttingDown = (value: boolean): void => {
+  shuttingDown = value;
+};
+
+export const getIsShuttingDown = (): boolean => shuttingDown;
 
 const attachCmapListeners = (client: any) => {
   if (!client || cmapListenersAttached) return;
@@ -110,8 +117,31 @@ const attachCmapListeners = (client: any) => {
   }
 };
 
-export const connectDB = async (): Promise<void> => {
+export interface ConnectDBOptions {
+  throwOnFailure?: boolean;
+  retryInBackground?: boolean;
+}
+
+const registerConnectionListenersOnce = () => {
+  if (!mongoose.connection.listeners('error').length) {
+    mongoose.connection.on('error', (err) => {
+      logger.error({ err: err?.message || err }, '[MongoDB] Connection error occurred');
+    });
+
+    mongoose.connection.on('disconnected', () => {
+      poolMetrics.readyState = mongoose.connection.readyState;
+      if (!intentionalDisconnect && !shuttingDown) {
+        logger.warn('[MongoDB] Connection lost. Scheduling reconnection...');
+        scheduleReconnect();
+      }
+    });
+  }
+};
+
+export const connectDB = async (options?: ConnectDBOptions): Promise<boolean> => {
   intentionalDisconnect = false;
+  const throwOnFailure = Boolean(options?.throwOnFailure);
+  const retryInBackground = options?.retryInBackground !== false;
   const uri = env.MONGO_URI;
 
   const tryConnect = async (targetUri: string) => {
@@ -128,11 +158,16 @@ export const connectDB = async (): Promise<void> => {
     });
   };
 
+  registerConnectionListenersOnce();
+
   try {
     const conn = await tryConnect(uri);
     poolMetrics.host = conn.connection.host;
-    poolMetrics.readyState = 1;
-    console.log(`[MongoDB] Connected successfully to host: ${conn.connection.host} (Pool: min=${poolMetrics.minPoolSize}, max=${poolMetrics.maxPoolSize})`);
+    poolMetrics.readyState = conn.connection.readyState;
+    logger.info(
+      { host: conn.connection.host, minPoolSize: poolMetrics.minPoolSize, maxPoolSize: poolMetrics.maxPoolSize },
+      '[MongoDB] Connected successfully'
+    );
 
     try {
       const client = conn.connection.getClient();
@@ -140,24 +175,17 @@ export const connectDB = async (): Promise<void> => {
     } catch {
       // ignore
     }
+    return true;
   } catch (error: any) {
     poolMetrics.readyState = 0;
-    console.error('[MongoDB] Database connection failed:', error.message || error);
-    scheduleReconnect();
-  }
-
-  // Register connection events only once
-  if (!mongoose.connection.listeners('error').length) {
-    mongoose.connection.on('error', (err) => {
-      console.error('[MongoDB] Connection error occurred:', err?.message || err);
-    });
-
-    mongoose.connection.on('disconnected', () => {
-      if (!intentionalDisconnect) {
-        console.warn('[MongoDB] Connection lost. Scheduling reconnection...');
-        scheduleReconnect();
-      }
-    });
+    logger.error({ err: error?.message || error }, '[MongoDB] Database connection failed');
+    if (retryInBackground) {
+      scheduleReconnect();
+    }
+    if (throwOnFailure) {
+      throw error;
+    }
+    return false;
   }
 };
 
@@ -168,7 +196,7 @@ const scheduleReconnect = () => {
   setTimeout(async () => {
     isReconnecting = false;
     if (!intentionalDisconnect && mongoose.connection.readyState === 0) {
-      console.log('[MongoDB] Retrying database connection...');
+      logger.info('[MongoDB] Retrying database connection...');
       await connectDB();
     }
   }, 5000).unref();
@@ -178,7 +206,7 @@ export const disconnectDB = async (): Promise<void> => {
   intentionalDisconnect = true;
   if (mongoose.connection.readyState !== 0) {
     await mongoose.disconnect();
-    console.log('[MongoDB] Connection closed successfully');
+    logger.info('[MongoDB] Connection closed successfully');
   }
 };
 

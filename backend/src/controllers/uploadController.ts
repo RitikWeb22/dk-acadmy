@@ -10,6 +10,7 @@ import {
   scanFileForMaliciousContent,
   scanBufferForMaliciousContent
 } from '../utils/fileValidation.js';
+import { logger } from '../config/logger.js';
 
 /**
  * Upload single media asset (image, video, document)
@@ -111,8 +112,8 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
           if (fs.existsSync(uploadedFile.path)) {
             fs.unlinkSync(uploadedFile.path);
           }
-        } catch (unlinkErr) {
-          console.warn('[Upload Cleanup Error]:', unlinkErr);
+        } catch (unlinkErr: any) {
+          logger.warn({ err: unlinkErr?.message || unlinkErr }, '[Upload Cleanup Error]');
         }
 
         res.status(200).json({
@@ -135,7 +136,7 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
           env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET
         );
         if (hasCloudinaryConfig && isImage) {
-          console.error('[Cloudinary Image Upload Error]:', cloudErr?.message || cloudErr);
+          logger.error({ err: cloudErr?.message || cloudErr }, '[Cloudinary Image Upload Error]');
           try {
             if (fs.existsSync(uploadedFile.path)) {
               fs.unlinkSync(uploadedFile.path);
@@ -148,7 +149,7 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
           return;
         }
 
-        console.warn('[Cloudinary Notice]:', cloudErr.message, '- Falling back to local static storage.');
+        logger.warn({ err: cloudErr?.message }, '[Cloudinary Notice] Falling back to local static storage');
 
         // Use root-relative URL so it works seamlessly over HTTP/HTTPS, localhost, and custom domains without Mixed Content blocks
         const fileUrl = `/uploads/${uploadedFile.filename}`;
@@ -291,7 +292,7 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
       });
       return;
     } catch (cloudErr: any) {
-      console.warn('[Cloudinary Notice]:', cloudErr.message, '- Falling back to persistent local storage.');
+      logger.warn({ err: cloudErr?.message }, '[Cloudinary Notice] Falling back to persistent local storage');
 
       // Resilient Fallback: If base64 data URI provided, save to public uploads directory
       if (typeof file === 'string' && file.startsWith('data:')) {
@@ -364,11 +365,11 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
     if (req.file && req.file.path && fs.existsSync(req.file.path)) {
       try {
         fs.unlinkSync(req.file.path);
-      } catch (cleanupErr) {
-        console.warn('[Upload Error Cleanup Failure]:', cleanupErr);
+      } catch (cleanupErr: any) {
+        logger.warn({ err: cleanupErr?.message || cleanupErr }, '[Upload Error Cleanup Failure]');
       }
     }
-    console.error('[Upload Controller Error]:', error.message);
+    logger.error({ err: error?.message }, '[Upload Controller Error]');
     res.status(500).json({
       success: false,
       message: error.message || 'Failed to process asset upload'
@@ -428,7 +429,7 @@ export const deleteMedia = async (req: Request, res: Response): Promise<void> =>
       result
     });
   } catch (error: any) {
-    console.error('[Cloudinary Destroy Error]:', error.message);
+    logger.error({ err: error?.message }, '[Cloudinary Destroy Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };

@@ -262,9 +262,10 @@ app.use(
 );
 
 // Razorpay Webhook endpoint mounted with raw body parser BEFORE global express.json()
+// Exempted from globalApiLimiter per security architecture: authenticated strictly via
+// X-Razorpay-Signature HMAC-SHA256 verification and protected by WebhookEvent DB idempotency.
 app.post(
   ['/api/v1/payment/webhook', '/api/payment/webhook'],
-  globalApiLimiter,
   express.raw({ type: 'application/json', limit: '1mb' }),
   handleRazorpayWebhook
 );
