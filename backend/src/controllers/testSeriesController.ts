@@ -1802,7 +1802,8 @@ export const createTestSeries = async (req: Request, res: Response): Promise<voi
       payload.markingScheme = {
         correct: Number.isFinite(c) && c >= 0 ? c : 4,
         incorrect: Number.isFinite(inc) ? Math.abs(inc) : 1,
-        unattempted: Number.isFinite(unatt) ? unatt : 0
+        unattempted: Number.isFinite(unatt) ? unatt : 0,
+        zeroPenaltyNumerical: Boolean(payload.markingScheme.zeroPenaltyNumerical)
       };
     }
 
@@ -2089,7 +2090,8 @@ export const updateTestSeries = async (req: Request, res: Response): Promise<voi
       updates.markingScheme = {
         correct: Number.isFinite(c) && c >= 0 ? c : 4,
         incorrect: Number.isFinite(inc) ? Math.abs(inc) : 1,
-        unattempted: Number.isFinite(unatt) ? unatt : 0
+        unattempted: Number.isFinite(unatt) ? unatt : 0,
+        zeroPenaltyNumerical: Boolean(updates.markingScheme.zeroPenaltyNumerical)
       };
     }
 
@@ -2418,6 +2420,7 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
     const markingIncorrect = Number.isFinite(rawMarkingIncorrect)
       ? Math.abs(rawMarkingIncorrect)
       : 1;
+    const allowZeroSecB = Boolean((test.markingScheme as any)?.zeroPenaltyNumerical);
     let correctCount = 0;
     let incorrectCount = 0;
     let unattemptedCount = 0;
@@ -2434,10 +2437,14 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
           ? q.marks
           : markingCorrect;
       const isNum = q.type === 'NUMERICAL' || q.section === 'B' || (!q.options || q.options.length === 0);
-      const qPenalty =
+      const rawQPenalty =
         typeof q.negativeMarks === 'number' && Number.isFinite(q.negativeMarks)
           ? Math.abs(q.negativeMarks)
           : markingIncorrect;
+      const qPenalty =
+        rawQPenalty === 0 && markingIncorrect > 0 && isNum && !allowZeroSecB
+          ? markingIncorrect
+          : rawQPenalty;
 
       if (q.isBonus) {
         correctCount += 1;

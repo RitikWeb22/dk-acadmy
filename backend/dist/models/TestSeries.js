@@ -36,7 +36,8 @@ const questionSchema = new Schema({
 const markingSchemeSchema = new Schema({
     correct: { type: Number, default: 4 },
     incorrect: { type: Number, default: 1 },
-    unattempted: { type: Number, default: 0 }
+    unattempted: { type: Number, default: 0 },
+    zeroPenaltyNumerical: { type: Boolean, default: false }
 }, { _id: false });
 const scheduleSchema = new Schema({
     startWindow: { type: Date },
