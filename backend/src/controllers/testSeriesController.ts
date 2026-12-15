@@ -2499,16 +2499,12 @@ export const submitTestSeries = async (req: AuthRequest, res: Response): Promise
     if (Object.is(totalScore, -0)) totalScore = 0;
     const attemptedCount = correctCount + incorrectCount;
     const accuracy = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 100) : 0;
-    const questionCount = (test.questions || []).length;
     const computedMaxMarks = (test.questions || []).reduce(
       (sum: number, q: any) => sum + (typeof q.marks === 'number' ? q.marks : markingCorrect),
       0
     );
     const configuredTotalMarks = typeof test.totalMarks === 'number' && test.totalMarks > 0 ? test.totalMarks : 0;
-    const totalMarks =
-      questionCount > 0 && questionCount <= 75 && computedMaxMarks > 0 && configuredTotalMarks < computedMaxMarks
-        ? computedMaxMarks
-        : configuredTotalMarks || (computedMaxMarks > 0 ? computedMaxMarks : 300);
+    const totalMarks = configuredTotalMarks || (computedMaxMarks > 0 ? computedMaxMarks : 300);
 
     // Calculate strict server timestamps for student-specific unlock
     const submittedAt = new Date(); // SERVER TIMESTAMP (Never test start or test creation time)
