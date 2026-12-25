@@ -711,7 +711,7 @@ function normalizeLinearCondPart(cond) {
             return ' ';
         return ` \\text{ ${cleanWord} } `;
     });
-    s = s.replace(/["']\s*["']/g, ' ');
+    s = s.replace(/["“”]\s*["“”]/g, ' ');
     // English words in conditions
     s = s.replace(/(?<!\\text\{\s*)(?<=[0-9a-zA-Z\s>≤<≥=])\b(and|if|for|when|where|or)\b(?=[0-9a-zA-Z\s>≤<≥=])(?!\s*\})/g, '\\text{ $1 }');
     s = s.replace(/\\text\{\s*\\text\{\s*([^}]+)\s*\}\s*\}/g, '\\text{ $1 }');
@@ -795,10 +795,11 @@ export function reconstructLinearEquation(input) {
         return '';
     // Check if input is ALREADY valid LaTeX before applying any linear normalizations
     const already = input.trim();
-    // Spacing quotes: Word and user typing often uses " " or "" or ' ' for spacing, e.g. 8" " m+12n -> 8 m+12n
-    let pre = input.replace(/([0-9]+)\s*["']\s*["']\s*([a-zA-Z])/g, '$1 $2');
-    pre = pre.replace(/([a-zA-Z])\s*["']\s*["']\s*([0-9a-zA-Z])/g, '$1 $2');
-    pre = pre.replace(/"\s*"/g, ' ').replace(/'\s+'/g, ' ');
+    // Spacing quotes: Word and user typing often uses " " or "" for spacing, e.g. 8" " m+12n -> 8 m+12n
+    // Never strip '' (two single apostrophes) because they represent double/triple primes (f'', f''').
+    let pre = input.replace(/([0-9]+)\s*["“”]\s*["“”]\s*([a-zA-Z])/g, '$1 $2');
+    pre = pre.replace(/([a-zA-Z])\s*["“”]\s*["“”]\s*([0-9a-zA-Z])/g, '$1 $2');
+    pre = pre.replace(/["“”]\s*["“”]/g, ' ');
     pre = pre.replace(/([0-9a-zA-Z])\s*\\,\s*(?=[0-9a-zA-Z])/g, '$1 ');
     // Repair Word linear differential residues: dy/(" " \, dx) or dy/(dx) or dy/dx or d^n/dx^n
     pre = pre.replace(/\b(d(?:\^[0-9a-zA-Z]+|\^\{[^{}]+\})?[a-zA-Z]?)\s*\/\s*\(\s*(?:["'][^"']*["'])?\s*(?:\\,)?\s*(d[a-zA-Z](?:\^[0-9a-zA-Z]+|\^\{[^{}]+\})?)\s*\)/g, '\\frac{$1}{$2}');

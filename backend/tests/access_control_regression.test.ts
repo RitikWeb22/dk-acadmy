@@ -244,10 +244,18 @@ describe('Broken Access Control & Deny-by-Default Regression Suite', () => {
     assert.equal(out2.statusCode, 403);
   });
 
-  it('Frontend admin & teacher portals use AdminProtectedRoute and have catch-all fallback', () => {
-    const appSrc = fs.readFileSync(path.resolve(process.cwd(), '..', 'frontend', 'src', 'App.tsx'), 'utf8');
-    assert.match(appSrc, /<AdminProtectedRoute allowedRoles=/);
-    assert.match(appSrc, /<Route path="\*" element=\{<Navigate to="\/admin" replace \/>\} \/>/);
+  it('Frontend admin & teacher portals use AdminProtectedRoute (via RoleBasedRoute) and have catch-all fallback', () => {
+    const appRouteSrc = fs.readFileSync(
+      path.resolve(process.cwd(), '..', 'frontend', 'src', 'app', 'routes', 'AppRoute.tsx'),
+      'utf8'
+    );
+    const roleBasedSrc = fs.readFileSync(
+      path.resolve(process.cwd(), '..', 'frontend', 'src', 'app', 'routes', 'RoleBasedRoute.tsx'),
+      'utf8'
+    );
+    assert.match(appRouteSrc, /<RoleBasedRoute allowedRoles=/);
+    assert.match(roleBasedSrc, /<AdminProtectedRoute allowedRoles=\{allowedRoles\}>/);
+    assert.match(appRouteSrc, /<Route path="\*" element=\{<Navigate to="\/admin" replace \/>\} \/>/);
   });
 
   it('Confidential secret hygiene: Gemini API key is never stored in browser localStorage, sent in headers, or previewed', () => {

@@ -223,10 +223,8 @@ export function ommlNodeToLatex(node: any): string {
       const supLatex = exponent ? ommlNodeToLatex(exponent).trim() : '';
       if (!baseLatex || !supLatex) return baseLatex;
       if (
-        /^(?:['′]\s*){1,4}$/.test(supLatex) ||
-        /^″$/.test(supLatex) ||
-        /^‴$/.test(supLatex) ||
-        /^(?:\\prime\s*){1,4}$/.test(supLatex)
+        /^(?:['′″‴]|\\prime|\s)+$/.test(supLatex) &&
+        /['′″‴]|\\prime/.test(supLatex)
       ) {
         const normalizedPrimes = supLatex
           .replace(/‴/g, "'''")
@@ -906,8 +904,11 @@ function convertRawOmmlSnippetToLatex(snippet: string): string {
   latex = latex.replace(/(?<=[0-9a-zA-Z\s>≤<≥=])\b(and|if|for|when|where|or)\b(?=[0-9a-zA-Z\s>≤<≥=])/g, '\\text{ $1 }');
   latex = latex.replace(/([0-9a-zA-Z])and([0-9a-zA-Z])/g, '$1 \\text{ and } $2');
   latex = latex.replace(/\\text\{\s*([a-zA-Z]+)\s*\}\s*\\text\{\s*([a-zA-Z]+)\s*\}/g, '\\text{ $1 $2 }');
+  // Normalize Unicode primes to ASCII apostrophes so f′, f″, f‴ render consistently
+  latex = latex.replace(/\u2034/g, "'''").replace(/\u2033/g, "''").replace(/\u2032/g, "'");
   // Quotes used for spacing inside math: e.g. " " -> ' '
-  latex = latex.replace(/["']\s*["']/g, ' ');
+  // Note: Only strip double quotes ("), NEVER two single apostrophes ('') which represent double/triple primes!
+  latex = latex.replace(/["“”]\s*["“”]/g, ' ');
   latex = latex.replace(/"\s*([a-zA-Z\s]+?)\s*"/g, '\\text{ $1 }');
   return latex;
 }

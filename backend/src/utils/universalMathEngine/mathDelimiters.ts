@@ -321,9 +321,10 @@ export function ensureMathDelimiters(text: string): string {
   text = text.replace(/^[\s\u2022\u25E6\u25AA\u25CF.\-—]+\s*(?=[A-Za-z])/g, '');
 
   // Pre-normalize spacing quotes and rogue backslash-commas: 8" "m or " " -> normal space
-  text = text.replace(/([0-9]+)\s*["']\s*["']\s*([a-zA-Z])/g, '$1 $2');
-  text = text.replace(/([a-zA-Z])\s*["']\s*["']\s*([0-9a-zA-Z])/g, '$1 $2');
-  text = text.replace(/"\s*"/g, ' ').replace(/'\s+'/g, ' ');
+  // Never strip '' (two single apostrophes) because they represent double/triple primes (f'', f''').
+  text = text.replace(/([0-9]+)\s*["“”]\s*["“”]\s*([a-zA-Z])/g, '$1 $2');
+  text = text.replace(/([a-zA-Z])\s*["“”]\s*["“”]\s*([0-9a-zA-Z])/g, '$1 $2');
+  text = text.replace(/["“”]\s*["“”]/g, ' ');
   text = text.replace(/([0-9a-zA-Z])\s*\\,\s*(?=[0-9a-zA-Z])/g, '$1 ');
 
   if (!hasLooseLatex(text) && !isPureMath(text)) return text;
