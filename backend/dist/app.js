@@ -64,7 +64,11 @@ app.use(helmet({
                 'https://cdn.razorpay.com',
                 'https://accounts.google.com',
                 'https://*.google.com',
-                'https://apis.google.com'
+                'https://apis.google.com',
+                'https://www.googletagmanager.com',
+                'https://*.googletagmanager.com',
+                'https://www.google-analytics.com',
+                'https://*.google-analytics.com'
             ],
             scriptSrcAttr: ["'none'"],
             styleSrc: [
@@ -104,7 +108,11 @@ app.use(helmet({
                 'https://*.googleusercontent.com',
                 'https://img.youtube.com',
                 'https://i.ytimg.com',
-                'https://*.ytimg.com'
+                'https://*.ytimg.com',
+                'https://www.googletagmanager.com',
+                'https://www.google-analytics.com',
+                'https://*.google-analytics.com',
+                'https://*.analytics.google.com'
             ],
             mediaSrc: [
                 "'self'",
@@ -134,7 +142,12 @@ app.use(helmet({
                 'https://*.sentry.io',
                 'https://*.ingest.sentry.io',
                 'https://*.ingest.us.sentry.io',
-                'https://*.ingest.de.sentry.io'
+                'https://*.ingest.de.sentry.io',
+                'https://www.googletagmanager.com',
+                'https://*.googletagmanager.com',
+                'https://www.google-analytics.com',
+                'https://*.google-analytics.com',
+                'https://*.analytics.google.com'
             ],
             frameSrc: [
                 'https://api.razorpay.com',
@@ -148,7 +161,8 @@ app.use(helmet({
                 'https://*.youtube-nocookie.com',
                 'https://player.vimeo.com',
                 'https://drive.google.com',
-                'https://docs.google.com'
+                'https://docs.google.com',
+                'https://www.googletagmanager.com'
             ],
             objectSrc: ["'none'"],
             baseUri: ["'self'"],
