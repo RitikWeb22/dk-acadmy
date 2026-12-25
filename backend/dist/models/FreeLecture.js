@@ -15,7 +15,7 @@ const freeLectureSchema = new Schema({
     isFree: { type: Boolean, required: true, default: true },
     price: { type: Number, required: true, default: 0 },
     discountPrice: { type: Number, default: 0 },
-    videoUrl: { type: String, required: true, default: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+    videoUrl: { type: String, required: true, trim: true },
     thumbnailUrl: { type: String, default: '/img/founder.jpeg' },
     dppName: { type: String, default: 'DPP-01: Standard Practice Sheet' },
     dppUrl: { type: String, default: '/sample-dpp.pdf' },

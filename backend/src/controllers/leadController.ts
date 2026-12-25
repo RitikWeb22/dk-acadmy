@@ -305,8 +305,8 @@ export const bulkDeleteLeads = async (req: Request, res: Response): Promise<void
 
     res.status(200).json({
       success: true,
-      message: `${result.deletedCount || leadIds.length} inquiries deleted successfully`,
-      deletedCount: result.deletedCount || leadIds.length
+      message: `${result.deletedCount ?? 0} inquiries deleted successfully`,
+      deletedCount: result.deletedCount ?? 0
     });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
