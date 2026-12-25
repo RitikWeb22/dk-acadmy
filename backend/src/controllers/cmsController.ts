@@ -77,6 +77,10 @@ export const saveCMSConfig = async (req: Request, res: Response): Promise<void> 
   try {
     const type = String(req.params.type);
     const { data } = req.body;
+    if (data === undefined) {
+      res.status(400).json({ success: false, message: 'CMS payload "data" is required' });
+      return;
+    }
 
     const config = await CMSConfig.findOneAndUpdate(
       { key: type },

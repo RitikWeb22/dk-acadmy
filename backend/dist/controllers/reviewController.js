@@ -77,8 +77,13 @@ export const createReview = async (req, res) => {
             return;
         }
         const { courseId, courseTitle, lectureId, lectureTitle, rating, confidenceLevel, satisfiedWithDepth, title, content } = req.body;
-        if (!courseId || !rating) {
+        if (!courseId || rating === undefined || rating === null) {
             res.status(400).json({ success: false, message: 'Course ID and rating are required' });
+            return;
+        }
+        const numericRating = Number(rating);
+        if (!Number.isFinite(numericRating) || numericRating < 1 || numericRating > 5) {
+            res.status(400).json({ success: false, message: 'Rating must be between 1 and 5' });
             return;
         }
         const safeContent = (content && String(content).trim())
