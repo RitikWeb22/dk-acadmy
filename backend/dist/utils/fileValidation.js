@@ -21,6 +21,7 @@ export function verifyMagicBytes(filePath, ext) {
     switch (cleanExt) {
         case 'jpg':
         case 'jpeg':
+        case 'jfif':
             // JPEG starts with FF D8 FF
             return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
         case 'png':
@@ -63,6 +64,7 @@ export function verifyMagicBytesBuffer(buffer, ext) {
     switch (cleanExt) {
         case 'jpg':
         case 'jpeg':
+        case 'jfif':
             return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
         case 'png':
             return buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;

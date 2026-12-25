@@ -7,6 +7,24 @@ export interface IOffer extends Document {
   message?: string;
   linkText?: string;
   linkUrl?: string;
+  ctaActionType?: 'link' | 'form_popup';
+  formConfig?: {
+    title?: string;
+    subtitle?: string;
+    submitText?: string;
+    whatsappNumber?: string;
+    thankYouTitle?: string;
+    thankYouMessage?: string;
+    autoCloseSeconds?: number;
+    fields?: Array<{
+      id: string;
+      label: string;
+      type: 'text' | 'tel' | 'email' | 'select' | 'radio' | 'textarea';
+      placeholder?: string;
+      required?: boolean;
+      options?: string[];
+    }>;
+  };
   imageUrl?: string;
   buttonText?: string;
   audience?: 'all' | 'guest_only' | 'loggedin_only';
@@ -60,6 +78,15 @@ const offerSchema = new Schema<IOffer>(
       type: String,
       trim: true,
       default: '/courses'
+    },
+    ctaActionType: {
+      type: String,
+      enum: ['link', 'form_popup'],
+      default: 'link'
+    },
+    formConfig: {
+      type: Schema.Types.Mixed,
+      default: null
     },
     imageUrl: {
       type: String,

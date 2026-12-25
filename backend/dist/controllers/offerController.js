@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { Offer } from '../models/Offer.js';
 import { cacheDel, cacheCoalescedFetch } from '../config/redis.js';
+import { broadcastOfferUpdated, broadcastOfferDeleted } from '../sockets/socket.js';
 const SEED_OFFERS = [
     {
         offerType: 'banner',
@@ -91,25 +92,32 @@ export const createOrUpdateOffer = async (req, res) => {
     try {
         const { id, _id } = req.body;
         const offerId = (id || _id);
-        // Security (H-14): Explicit field allowlist prevents mass assignment
+        // Security (H-14): Explicit field allowlist matching the Offer schema prevents mass assignment
         const ALLOWED_OFFER_FIELDS = [
-            'title',
-            'subtitle',
-            'description',
-            'badge',
             'offerType',
-            'discountPercent',
-            'discountAmount',
-            'couponCode',
-            'ctaText',
-            'ctaLink',
+            'title',
+            'tagText',
+            'message',
+            'linkText',
+            'linkUrl',
+            'ctaActionType',
+            'formConfig',
             'imageUrl',
-            'backgroundColor',
-            'textColor',
-            'targetCourses',
-            'validFrom',
-            'validUntil',
+            'buttonText',
+            'audience',
+            'frequency',
+            'badgeText',
+            'discountType',
+            'discountValue',
+            'hasDiscount',
+            'couponCode',
+            'discountBadge',
+            'autoApplyOnRedirect',
+            'targetScope',
+            'applicableItemIds',
             'isActive',
+            'startDate',
+            'endDate',
             'priority'
         ];
         const offerData = {};
@@ -137,6 +145,7 @@ export const createOrUpdateOffer = async (req, res) => {
                 await Offer.deleteMany({ offerType: offerData.offerType, _id: { $ne: existingOffer._id } });
             }
             await invalidateOffersCache();
+            broadcastOfferUpdated(existingOffer);
             res.status(200).json({ success: true, message: 'Offer updated successfully', data: existingOffer });
             return;
         }
@@ -145,6 +154,7 @@ export const createOrUpdateOffer = async (req, res) => {
             await Offer.deleteMany({ offerType: offerData.offerType, _id: { $ne: newOffer._id } });
         }
         await invalidateOffersCache();
+        broadcastOfferUpdated(newOffer);
         res.status(201).json({ success: true, message: 'Offer created successfully', data: newOffer });
     }
     catch (error) {
@@ -184,6 +194,7 @@ export const toggleOfferStatus = async (req, res) => {
         offer.updatedAt = new Date();
         await offer.save();
         await invalidateOffersCache();
+        broadcastOfferUpdated(offer);
         res.status(200).json({
             success: true,
             message: `Offer "${offer.title}" is now ${offer.isActive ? 'Active' : 'Inactive'}`,
@@ -209,6 +220,7 @@ export const deleteOffer = async (req, res) => {
             return;
         }
         await invalidateOffersCache();
+        broadcastOfferDeleted(String(deleted._id), deleted.offerType);
         res.status(200).json({ success: true, message: `Offer "${deleted.title}" deleted successfully` });
     }
     catch (error) {

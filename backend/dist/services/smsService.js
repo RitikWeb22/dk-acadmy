@@ -244,3 +244,39 @@ export const verifyFast2SmsManagedOtp = async (rawPhone, otp) => {
         };
     }
 };
+/**
+ * Silently sends a new lead SMS alert to the admin's mobile number via Fast2SMS Quick SMS ('q' route).
+ */
+export const sendFast2SmsLeadAlert = async (adminPhone, lead) => {
+    const clean10 = normalizeIndianPhone(adminPhone);
+    if (!clean10) {
+        return { success: false, provider: 'fast2sms', error: 'Invalid admin 10-digit mobile number.' };
+    }
+    const apiKey = (process.env.FAST2SMS_API_KEY || '').trim();
+    if (!apiKey) {
+        return { success: false, provider: 'fast2sms', error: 'FAST2SMS_API_KEY not configured.' };
+    }
+    const message = `New Lead ${lead.leadId}: ${lead.fullName}, ${lead.mobile}${lead.currentClass ? `, ${lead.currentClass}` : ''}${lead.targetBatch ? ` (${lead.targetBatch.slice(0, 40)})` : ''}.`;
+    try {
+        const res = await postFast2Sms(apiKey, {
+            route: 'q',
+            message,
+            language: 'english',
+            flash: 0,
+            numbers: clean10
+        });
+        if (res.ok) {
+            logger.info({ phone: maskIndianPhone(clean10), leadId: lead.leadId }, '[SmsService] Admin lead SMS alert sent');
+            return { success: true, provider: 'fast2sms', routeUsed: 'q', messageId: res.data?.request_id };
+        }
+        const errMsg = Array.isArray(res.data?.message)
+            ? res.data.message.join(', ')
+            : String(res.data?.message || 'Fast2SMS lead alert failed');
+        logger.warn({ phone: maskIndianPhone(clean10), err: errMsg }, '[SmsService] Admin lead SMS alert failed');
+        return { success: false, provider: 'fast2sms', error: errMsg };
+    }
+    catch (err) {
+        logger.warn({ err: err?.message, leadId: lead.leadId }, '[SmsService] Network error sending lead SMS alert');
+        return { success: false, provider: 'fast2sms', error: err?.message || 'Network error' };
+    }
+};

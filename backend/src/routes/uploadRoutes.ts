@@ -27,7 +27,7 @@ if (!fs.existsSync(uploadDir)) {
 
 // Strictly safe extensions whitelist (.svg and .doc removed for XSS/macro exploit defense)
 const ALLOWED_EXTENSIONS = new Set([
-  '.jpg', '.jpeg', '.png', '.webp', '.gif',
+  '.jpg', '.jpeg', '.jfif', '.png', '.webp', '.gif',
   '.mp4', '.mov', '.webm', '.mkv',
   '.pdf', '.docx'
 ]);
@@ -47,7 +47,14 @@ const ALLOWED_MIME_TYPES = new Set([
 
 const storage = multer.diskStorage({
   destination: (_req: any, _file: any, cb: any) => {
-    cb(null, uploadDir);
+    try {
+      if (!fs.existsSync(uploadDir)) {
+        fs.mkdirSync(uploadDir, { recursive: true });
+      }
+      cb(null, uploadDir);
+    } catch (err) {
+      cb(err, uploadDir);
+    }
   },
   filename: (_req: any, file: any, cb: any) => {
     const ext = path.extname(file.originalname).toLowerCase();

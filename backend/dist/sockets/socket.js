@@ -1073,3 +1073,35 @@ export const broadcastLiveLectureStatus = (payload) => {
         }
     }
 };
+export const broadcastOfferUpdated = (offer) => {
+    if (!io || !offer)
+        return;
+    try {
+        const plain = typeof offer.toObject === 'function' ? offer.toObject() : { ...offer };
+        const id = String(plain._id || plain.id || '');
+        const payload = { ...plain, id, timestamp: Date.now() };
+        io.emit('offer:updated', payload);
+        io.emit('cms_updated', {
+            type: 'offers',
+            action: 'update',
+            offerType: plain.offerType,
+            id,
+            timestamp: Date.now()
+        });
+    }
+    catch (err) {
+        logger.warn({ err: err?.message }, '[Socket] Failed to broadcast offer:updated');
+    }
+};
+export const broadcastOfferDeleted = (offerId, offerType) => {
+    if (!io)
+        return;
+    io.emit('offer:deleted', { id: offerId, offerType, timestamp: Date.now() });
+    io.emit('cms_updated', {
+        type: 'offers',
+        action: 'delete',
+        offerType,
+        id: offerId,
+        timestamp: Date.now()
+    });
+};

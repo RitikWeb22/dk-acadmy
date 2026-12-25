@@ -57,7 +57,7 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
       const mime = uploadedFile.mimetype || '';
       const isPdf = ext === '.pdf' || mime === 'application/pdf' || Boolean(uploadedFile.originalname?.toLowerCase().endsWith('.pdf'));
       const isVideo = mime.startsWith('video/') || /\.(mp4|mkv|mov|webm)$/i.test(uploadedFile.filename);
-      const isImage = mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(uploadedFile.filename);
+      const isImage = mime.startsWith('image/') || /\.(jpg|jpeg|jfif|png|webp|gif)$/i.test(uploadedFile.filename);
       const mediaType = isPdf ? 'raw' : isVideo ? 'video' : isImage ? 'image' : 'raw';
 
       // -------------------------------------------------------------
@@ -292,6 +292,19 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
       });
       return;
     } catch (cloudErr: any) {
+      const hasCloudinaryConfig = Boolean(
+        env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET
+      );
+      const isBase64Image = typeof file === 'string' && /^data:image\//i.test(file);
+      if (hasCloudinaryConfig && isBase64Image) {
+        logger.error({ err: cloudErr?.message || cloudErr }, '[Cloudinary Base64 Image Upload Error]');
+        res.status(502).json({
+          success: false,
+          message: `Cloudinary image upload failed: ${cloudErr?.message || 'Unknown error'}`
+        });
+        return;
+      }
+
       logger.warn({ err: cloudErr?.message }, '[Cloudinary Notice] Falling back to persistent local storage');
 
       // Resilient Fallback: If base64 data URI provided, save to public uploads directory

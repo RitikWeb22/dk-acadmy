@@ -31,6 +31,15 @@ const offerSchema = new Schema({
         trim: true,
         default: '/courses'
     },
+    ctaActionType: {
+        type: String,
+        enum: ['link', 'form_popup'],
+        default: 'link'
+    },
+    formConfig: {
+        type: Schema.Types.Mixed,
+        default: null
+    },
     imageUrl: {
         type: String,
         trim: true,

@@ -87,3 +87,87 @@ export const sendWhatsAppOtp = async (
     return { success: false, deliveredVia: 'whatsapp', error: err.message };
   }
 };
+
+export interface LeadAlertPayload {
+  leadId: string;
+  fullName: string;
+  mobile: string;
+  email?: string;
+  currentClass?: string;
+  targetBatch?: string;
+  queryNotes?: string;
+  source?: string;
+}
+
+/**
+ * Silently sends a new lead alert to the admin's WhatsApp number via Meta WhatsApp Cloud API.
+ * Does not redirect the student.
+ */
+export const sendWhatsAppLeadAlert = async (
+  adminPhone: string,
+  lead: LeadAlertPayload
+): Promise<WhatsAppSendResult> => {
+  const cleanPhone = String(adminPhone || '').replace(/\D/g, '').slice(-10);
+  if (cleanPhone.length !== 10) {
+    return { success: false, deliveredVia: 'console', error: 'Invalid admin WhatsApp number' };
+  }
+
+  const recipient = formatIndianWhatsAppNumber(cleanPhone);
+  const token = env.WHATSAPP_ACCESS_TOKEN?.trim();
+  const phoneId = env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+
+  if (!token || !phoneId) {
+    logger.warn(
+      { recipientTail: recipient.slice(-4), leadId: lead.leadId },
+      '[WhatsAppService] WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID not configured; skipping WhatsApp lead alert'
+    );
+    return { success: false, deliveredVia: 'console', error: 'WhatsApp API credentials not configured' };
+  }
+
+  const lines = [
+    `*New Lead (${lead.leadId})*`,
+    `Name: ${lead.fullName}`,
+    `Phone: ${lead.mobile}`,
+    lead.email ? `Email: ${lead.email}` : '',
+    lead.currentClass ? `Class: ${lead.currentClass}` : '',
+    lead.targetBatch ? `Batch/Offer: ${lead.targetBatch}` : '',
+    lead.queryNotes ? `Notes: ${lead.queryNotes}` : '',
+    lead.source ? `Source: ${lead.source}` : ''
+  ].filter(Boolean);
+
+  try {
+    const url = `https://graph.facebook.com/v20.0/${phoneId}/messages`;
+    const response = await fetch(url, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10000),
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: recipient,
+        type: 'text',
+        text: {
+          preview_url: false,
+          body: lines.join('\n')
+        }
+      })
+    });
+
+    const data: any = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const errMsg = data?.error?.message || `HTTP ${response.status} from WhatsApp API`;
+      logger.error({ error: data, recipientTail: recipient.slice(-4) }, '[WhatsAppService] Lead alert API error');
+      return { success: false, deliveredVia: 'whatsapp', error: errMsg };
+    }
+
+    const messageId = data?.messages?.[0]?.id;
+    logger.info({ messageId, leadId: lead.leadId, recipientTail: recipient.slice(-4) }, '[WhatsAppService] Admin lead alert sent');
+    return { success: true, deliveredVia: 'whatsapp', messageId };
+  } catch (err: any) {
+    logger.error({ error: err.message, leadId: lead.leadId }, '[WhatsAppService] Network error sending lead alert');
+    return { success: false, deliveredVia: 'whatsapp', error: err.message };
+  }
+};
