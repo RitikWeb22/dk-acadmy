@@ -288,9 +288,9 @@ export const getAllDppPyq = async (req, res) => {
         if (status && status !== 'ALL') {
             filter.status = String(status);
         }
-        // Security (C-06): Non-admins must never see Draft or Scheduled DPP/PYQ sets
+        // Security (C-06): Non-admins must never see Draft, Scheduled, or Archived DPP/PYQ sets
         if (!admin) {
-            filter.status = { $nin: ['Draft', 'Scheduled'] };
+            filter.status = { $nin: ['Draft', 'Scheduled', 'Archived'] };
         }
         const reqClass = targetClass || classQuery;
         if (reqClass && reqClass !== 'ALL') {
@@ -402,7 +402,7 @@ export const getDppPyqByIdOrSlug = async (req, res) => {
                 if (!item)
                     return null;
                 const rawDoc = item.toObject ? item.toObject() : item;
-                if (rawDoc.status === 'Draft' || rawDoc.status === 'Scheduled')
+                if (rawDoc.status === 'Draft' || rawDoc.status === 'Scheduled' || rawDoc.status === 'Archived')
                     return null;
                 return sanitizeDppDocForRequester(rawDoc, req);
             });
@@ -423,7 +423,7 @@ export const getDppPyqByIdOrSlug = async (req, res) => {
             return;
         }
         const rawDoc = item.toObject ? item.toObject() : item;
-        if (!isDppAdmin(req) && (rawDoc.status === 'Draft' || rawDoc.status === 'Scheduled')) {
+        if (!isDppAdmin(req) && (rawDoc.status === 'Draft' || rawDoc.status === 'Scheduled' || rawDoc.status === 'Archived')) {
             res.status(404).json({ error: 'DPP/PYQ item not found' });
             return;
         }
@@ -473,15 +473,30 @@ export const createDppPyq = async (req, res) => {
             ? `${baseSlug}-${Date.now().toString().slice(-4)}`
             : (baseSlug || `drill-${Date.now()}`);
         const isPaperPaid = payload.isFree === false || payload.accessMode === 'paid';
+        const firstNonEmpty = (...vals) => {
+            for (const v of vals) {
+                if (v !== undefined && v !== null && String(v).trim() !== '')
+                    return String(v).trim();
+            }
+            return '';
+        };
         const sanitizedQuestions = Array.isArray(payload.questions) && payload.questions.length > 0
             ? payload.questions.map((q, idx) => {
+                const hasNumAns = firstNonEmpty(q.numericalAnswer) !== '';
                 const isNumerical = q.questionType === 'NUMERICAL' ||
                     q.questionType === 'INTEGER' ||
-                    ((!Array.isArray(q.options) || q.options.length === 0) && Boolean(q.numericalAnswer));
+                    q.type === 'NUMERICAL' ||
+                    ((!Array.isArray(q.options) || q.options.length === 0) && hasNumAns);
+                const rawCorrect = firstNonEmpty(q.correctKey, q.correctAnswer)
+                    .toUpperCase()
+                    .replace(/^[(\[]?([A-D])[)\]\.\:]?$/, '$1');
                 return {
                     id: q.id || `q-${Date.now()}-${idx + 1}`,
                     qNum: q.qNum || idx + 1,
                     statement: q.statement || `Question ${idx + 1}`,
+                    statementBlocks: q.statementBlocks,
+                    imageUrl: q.imageUrl,
+                    diagramUrl: q.diagramUrl,
                     topic: q.topic || payload.chapter || 'Practice Question',
                     questionType: isNumerical ? 'NUMERICAL' : (q.questionType || 'SINGLE_CORRECT'),
                     options: isNumerical
@@ -489,7 +504,8 @@ export const createDppPyq = async (req, res) => {
                         : Array.isArray(q.options) && q.options.length > 0
                             ? q.options.map((opt, optIdx) => ({
                                 key: ['A', 'B', 'C', 'D'][optIdx] || opt.key || 'A',
-                                text: opt.text || `Option ${optIdx + 1}`
+                                text: opt.text || `Option ${optIdx + 1}`,
+                                ...(opt.imageUrl ? { imageUrl: opt.imageUrl } : {})
                             }))
                             : [
                                 { key: 'A', text: 'Option A' },
@@ -497,25 +513,34 @@ export const createDppPyq = async (req, res) => {
                                 { key: 'C', text: 'Option C' },
                                 { key: 'D', text: 'Option D' }
                             ],
-                    correctKey: ['A', 'B', 'C', 'D'].includes(q.correctKey) ? q.correctKey : 'A',
-                    numericalAnswer: isNumerical ? String(q.numericalAnswer ?? '') : '',
+                    correctKey: ['A', 'B', 'C', 'D'].includes(rawCorrect) ? rawCorrect : 'A',
+                    numericalAnswer: isNumerical ? firstNonEmpty(q.numericalAnswer, q.correctAnswer, q.correctKey) : '',
                     dkSirShortcut: q.dkSirShortcut || '',
                     stepSolution: q.stepSolution || '',
+                    stepSolutionBlocks: q.stepSolutionBlocks,
                     difficulty: ['Easy', 'Moderate', 'Challenging'].includes(q.difficulty)
                         ? q.difficulty
                         : 'Moderate',
                     examYear: q.examYear || '',
+                    ...(q.year !== undefined ? { year: q.year } : {}),
                     // If paper is paid, question is locked (isFree = false) unless explicitly set as free preview
                     isFree: isPaperPaid ? Boolean(q.isFree === true) : (q.isFree !== false),
                     videoUrl: q.videoUrl || '',
-                    pdfUrl: q.pdfUrl || ''
+                    pdfUrl: q.pdfUrl || '',
+                    structuredContent: q.structuredContent,
+                    originalSource: q.originalSource,
+                    mathValidation: q.mathValidation
                 };
             })
             : SEED_QUESTIONS;
         // Determine class-scoped order: sequence starts from 1 per (moduleType, targetClass)
         const resolvedClass = String(payload.targetClass || payload.classLevel || '').trim();
         const classFilter = resolvedClass
-            ? { targetClass: { $regex: new RegExp(`^${escapeRegex(resolvedClass.replace(/\s+/g, '.*'))}`, 'i') } }
+            ? {
+                targetClass: {
+                    $regex: new RegExp(`^${resolvedClass.split(/\s+/).map((part) => escapeRegex(part)).join('\\s*')}`, 'i')
+                }
+            }
             : {};
         let itemOrder = typeof payload.order === 'number' && payload.order > 0 ? payload.order : null;
         if (!itemOrder) {
@@ -574,6 +599,42 @@ export const updateDppPyq = async (req, res) => {
         delete updates.createdAt;
         delete updates.updatedAt;
         if (updates.questions && Array.isArray(updates.questions)) {
+            const firstNonEmpty = (...vals) => {
+                for (const v of vals) {
+                    if (v !== undefined && v !== null && String(v).trim() !== '')
+                        return String(v).trim();
+                }
+                return '';
+            };
+            const isPaperPaid = updates.isFree === false || updates.accessMode === 'paid';
+            updates.questions = updates.questions.map((q, idx) => {
+                const hasNumAns = firstNonEmpty(q.numericalAnswer) !== '';
+                const isNumerical = q.questionType === 'NUMERICAL' ||
+                    q.questionType === 'INTEGER' ||
+                    q.type === 'NUMERICAL' ||
+                    ((!Array.isArray(q.options) || q.options.length === 0) && hasNumAns);
+                const rawCorrect = firstNonEmpty(q.correctKey, q.correctAnswer)
+                    .toUpperCase()
+                    .replace(/^[(\[]?([A-D])[)\]\.\:]?$/, '$1');
+                return {
+                    ...q,
+                    id: q.id || `q-${Date.now()}-${idx + 1}`,
+                    qNum: q.qNum || idx + 1,
+                    questionType: isNumerical ? 'NUMERICAL' : (q.questionType || 'SINGLE_CORRECT'),
+                    options: isNumerical
+                        ? []
+                        : Array.isArray(q.options)
+                            ? q.options.map((opt, optIdx) => ({
+                                key: ['A', 'B', 'C', 'D'][optIdx] || opt.key || 'A',
+                                text: opt.text ?? '',
+                                ...(opt.imageUrl ? { imageUrl: opt.imageUrl } : {})
+                            }))
+                            : [],
+                    correctKey: ['A', 'B', 'C', 'D'].includes(rawCorrect) ? rawCorrect : 'A',
+                    numericalAnswer: isNumerical ? firstNonEmpty(q.numericalAnswer, q.correctAnswer, q.correctKey) : '',
+                    isFree: isPaperPaid ? Boolean(q.isFree === true) : (q.isFree !== false)
+                };
+            });
             updates.questionsCount = updates.questions.length;
         }
         const idStr = String(id);

@@ -1,5 +1,7 @@
 User-agent: *
 Allow: /
+Allow: /llms.txt
+Allow: /.well-known/mcp/server-card.json
 
 Disallow: /admin
 Disallow: /admin-login
@@ -10,5 +12,7 @@ Disallow: /learn
 Disallow: /live
 Disallow: /notifications
 Disallow: /api/
+
+Content-Signal: search=yes, ai-train=no
 
 Sitemap: https://dkacademyjee.com/sitemap.xml

@@ -25,10 +25,306 @@ interface RouteMeta {
   image: string;
   type: 'website' | 'product';
   robots: string;
+  h1: string;
+  isKnownRoute: boolean;
   jsonLd?: Record<string, any> | null;
 }
 
-const STATIC_ROUTE_META: Record<string, Omit<RouteMeta, 'canonical' | 'image' | 'type' | 'robots'>> = {
+const KNOWN_ROUTE_PREFIXES = [
+  '/admin',
+  '/teacher',
+  '/faculty',
+  '/staff',
+  '/portal',
+  '/counselor',
+  '/learn',
+  '/lms',
+  '/courses/',
+  '/payment/',
+  '/checkout/',
+  '/p/',
+  '/pages/'
+];
+
+const KNOWN_EXACT_ROUTES = new Set([
+  '/',
+  '/courses',
+  '/online-classes',
+  '/online',
+  '/dashboard',
+  '/free-lectures',
+  '/pyq',
+  '/dpp',
+  '/test-series',
+  '/test-series-11to12',
+  '/test-series-8to10',
+  '/results',
+  '/result',
+  '/bitsat',
+  '/payment',
+  '/checkout',
+  '/classroom',
+  '/offline-classes',
+  '/offline-courses',
+  '/live-classroom',
+  '/about',
+  '/login',
+  '/signup',
+  '/register',
+  '/forgot-password',
+  '/profile',
+  '/settings',
+  '/notifications',
+  '/coming-soon',
+  '/contact',
+  '/privacy',
+  '/refund',
+  '/refunds',
+  '/refund-policy',
+  '/cancellation',
+  '/shipping',
+  '/terms',
+  '/terms-and-conditions'
+]);
+
+const SOCIAL_PROFILES = [
+  'https://www.linkedin.com/in/dharmendra-kumar-67735a55/',
+  'https://www.instagram.com/dk.academy.delhi/'
+];
+
+const ORG_PHONE = '+91-9325987875';
+const ORG_PHONE_DISPLAY = '+91 93259 87875';
+const ORG_EMAIL = 'info@dkacademyjee.com';
+
+const ROUTE_H1_MAP: Record<string, string> = {
+  '/': 'DK Academy JEE — IIT-JEE Coaching by DK Sir',
+  '/courses': 'IIT-JEE Courses & Batches (Online & Offline)',
+  '/offline-courses': 'Offline Classroom Courses — Dwarka Sector 12',
+  '/offline-classes': 'Offline Classroom Coaching — Dwarka Sector 12',
+  '/online-classes': 'Live Online IIT-JEE Classes',
+  '/test-series': 'All-India NTA CBT Test Series',
+  '/test-series-11to12': 'JEE Main & Advanced Test Series (Class 11–12)',
+  '/test-series-8to10': 'Foundation Test Series (Class 8–10)',
+  '/free-lectures': 'Free IIT-JEE Video Lectures by DK Sir',
+  '/pyq': 'JEE Main & Advanced Previous Year Questions (PYQ Bank)',
+  '/dpp': 'Daily Practice Problems (DPP) for IIT-JEE',
+  '/bitsat': 'BITSAT Preparation & Speed-Math Mock Tests',
+  '/results': 'IIT-JEE Results & Hall of Fame',
+  '/about': 'About DK Academy JEE & Dharmendra Kumar (DK Sir)',
+  '/contact': 'Contact Admissions Desk — DK Academy JEE',
+  '/privacy': 'Privacy, Refunds & Shipping Policy',
+  '/terms': 'Terms & Conditions'
+};
+
+function buildBaseJsonLdGraph(meta: {
+  title: string;
+  description: string;
+  canonical: string;
+  image: string;
+  extraNodes?: Record<string, any>[];
+}): Record<string, any> {
+  const orgId = `${SITE_ORIGIN}/#organization`;
+  const siteId = `${SITE_ORIGIN}/#website`;
+  const graph: Record<string, any>[] = [
+    {
+      '@type': ['EducationalOrganization', 'LocalBusiness'],
+      '@id': orgId,
+      name: 'DK Academy JEE',
+      url: SITE_ORIGIN,
+      logo: `${SITE_ORIGIN}/favicon.png`,
+      image: meta.image,
+      description:
+        'Concept-first IIT-JEE Main, JEE Advanced, and BITSAT coaching founded by Dharmendra Kumar (DK Sir) in Dwarka Sector 12, New Delhi. Small offline batches (15-20 students max).',
+      founder: {
+        '@type': 'Person',
+        name: 'Dharmendra Kumar (DK Sir)',
+        sameAs: ['https://www.linkedin.com/in/dharmendra-kumar-67735a55/']
+      },
+      telephone: ORG_PHONE,
+      email: ORG_EMAIL,
+      address: {
+        '@type': 'PostalAddress',
+        streetAddress: 'Dwarka Sector 12',
+        addressLocality: 'New Delhi',
+        addressRegion: 'DL',
+        postalCode: '110075',
+        addressCountry: 'IN'
+      },
+      contactPoint: {
+        '@type': 'ContactPoint',
+        telephone: ORG_PHONE,
+        email: ORG_EMAIL,
+        contactType: 'admissions',
+        areaServed: 'IN',
+        availableLanguage: ['English', 'Hindi']
+      },
+      priceRange: '₹₹',
+      sameAs: SOCIAL_PROFILES
+    },
+    {
+      '@type': 'WebSite',
+      '@id': siteId,
+      url: SITE_ORIGIN,
+      name: 'DK Academy JEE',
+      publisher: { '@id': orgId },
+      potentialAction: {
+        '@type': 'SearchAction',
+        target: `${SITE_ORIGIN}/courses?q={search_term_string}`,
+        'query-input': 'required name=search_term_string'
+      }
+    },
+    {
+      '@type': 'WebPage',
+      '@id': `${meta.canonical}#webpage`,
+      url: meta.canonical,
+      name: meta.title,
+      description: meta.description,
+      isPartOf: { '@id': siteId },
+      about: { '@id': orgId }
+    }
+  ];
+
+  if (Array.isArray(meta.extraNodes) && meta.extraNodes.length > 0) {
+    graph.push(...meta.extraNodes);
+  }
+
+  return {
+    '@context': 'https://schema.org',
+    '@graph': graph
+  };
+}
+
+function buildSsrBodySnapshot(meta: RouteMeta): string {
+  const safeH1 = escapeHtml(meta.h1);
+  const safeDesc = escapeHtml(meta.description);
+  return `<main>
+      <h1>${safeH1}</h1>
+      <p>${safeDesc}</p>
+      <section aria-label="Highlights">
+        <ul>
+          <li>Small offline classroom batches (15–20 students max) at Dwarka Sector 12, New Delhi</li>
+          <li>Concept-first IIT-JEE Mathematics mentoring with 20–30s inspection shortcuts by DK Sir</li>
+          <li>Free video lectures, PYQ bank, chapter-wise DPPs, and NTA CBT mock test series</li>
+        </ul>
+      </section>
+      <nav aria-label="Site navigation">
+        <a href="/">Home</a> |
+        <a href="/courses">Courses</a> |
+        <a href="/offline-courses">Offline Courses</a> |
+        <a href="/online-classes">Online Classes</a> |
+        <a href="/test-series">Test Series</a> |
+        <a href="/pyq">PYQ Bank</a> |
+        <a href="/dpp">DPP</a> |
+        <a href="/free-lectures">Free Lectures</a> |
+        <a href="/bitsat">BITSAT</a> |
+        <a href="/results">Results</a>
+      </nav>
+      <footer>
+        <p>Contact: <a href="tel:${ORG_PHONE}">${ORG_PHONE_DISPLAY}</a> | <a href="mailto:${ORG_EMAIL}">${ORG_EMAIL}</a> | Dwarka Sector 12, New Delhi, India</p>
+        <p><a href="/about">About</a> | <a href="/contact">Contact</a> | <a href="/privacy">Privacy Policy</a> | <a href="/terms">Terms &amp; Conditions</a> | <a href="${SOCIAL_PROFILES[0]}" rel="noopener noreferrer">LinkedIn</a> | <a href="${SOCIAL_PROFILES[1]}" rel="noopener noreferrer">Instagram</a></p>
+      </footer>
+    </main>`;
+}
+
+export function buildMarkdownForRoute(meta: RouteMeta): string {
+  return [
+    `# ${meta.h1}`,
+    '',
+    `> ${meta.description}`,
+    '',
+    `- URL: ${meta.canonical}`,
+    `- Organization: DK Academy JEE`,
+    `- Founder: Dharmendra Kumar (DK Sir)`,
+    `- Offline Center: Dwarka Sector 12, New Delhi, India (15-20 students max per batch)`,
+    `- Phone: ${ORG_PHONE_DISPLAY}`,
+    `- Email: ${ORG_EMAIL}`,
+    '',
+    '## Key Pages',
+    `- [Home](${SITE_ORIGIN}/)`,
+    `- [Courses](${SITE_ORIGIN}/courses)`,
+    `- [Offline Courses](${SITE_ORIGIN}/offline-courses)`,
+    `- [Online Classes](${SITE_ORIGIN}/online-classes)`,
+    `- [Test Series](${SITE_ORIGIN}/test-series)`,
+    `- [PYQ Bank](${SITE_ORIGIN}/pyq)`,
+    `- [DPP Sheets](${SITE_ORIGIN}/dpp)`,
+    `- [Free Lectures](${SITE_ORIGIN}/free-lectures)`,
+    `- [Results](${SITE_ORIGIN}/results)`,
+    `- [About](${SITE_ORIGIN}/about)`,
+    `- [Contact](${SITE_ORIGIN}/contact)`,
+    `- [Privacy Policy](${SITE_ORIGIN}/privacy)`,
+    `- [Terms & Conditions](${SITE_ORIGIN}/terms)`,
+    '',
+    '## Profiles',
+    `- [LinkedIn](${SOCIAL_PROFILES[0]})`,
+    `- [Instagram](${SOCIAL_PROFILES[1]})`,
+    '',
+    '## Machine-Readable Resources',
+    `- [llms.txt](${SITE_ORIGIN}/llms.txt)`,
+    `- [Sitemap](${SITE_ORIGIN}/sitemap.xml)`,
+    `- [MCP Server Card](${SITE_ORIGIN}/.well-known/mcp/server-card.json)`,
+    ''
+  ].join('\n');
+}
+
+export function buildLlmsTxt(): string {
+  return [
+    '# DK Academy JEE',
+    '',
+    '> Concept-first IIT-JEE Main, JEE Advanced, and BITSAT coaching founded by Dharmendra Kumar (DK Sir) in Dwarka Sector 12, New Delhi. Small offline batches (15-20 students max), 20-30s inspection math shortcuts, free video lectures, PYQs, DPPs, and NTA CBT test series.',
+    '',
+    '## Core Pages',
+    `- [Home](${SITE_ORIGIN}/): Overview of DK Academy JEE, batch options, and resources.`,
+    `- [Courses](${SITE_ORIGIN}/courses): Class 8-12 & Dropper IIT-JEE Main & Advanced online and offline courses.`,
+    `- [Offline Courses](${SITE_ORIGIN}/offline-courses): Small-batch offline classroom coaching in Dwarka Sector 12, New Delhi.`,
+    `- [Online Classes](${SITE_ORIGIN}/online-classes): Live interactive online IIT-JEE classes with recorded backups.`,
+    `- [Test Series](${SITE_ORIGIN}/test-series): All-India NTA CBT mock tests with instant analytics and solutions.`,
+    `- [Free Lectures](${SITE_ORIGIN}/free-lectures): 760+ free IIT-JEE Mathematics video lectures and masterclasses.`,
+    `- [PYQ Bank](${SITE_ORIGIN}/pyq): Topic-classified JEE Main, Advanced & BITSAT previous year questions.`,
+    `- [DPP Sheets](${SITE_ORIGIN}/dpp): Chapter-wise Daily Practice Problems in Physics, Chemistry, and Mathematics.`,
+    `- [BITSAT Preparation](${SITE_ORIGIN}/bitsat): BITSAT speed-math drills and full-length mock tests.`,
+    `- [Results](${SITE_ORIGIN}/results): Verified student selections and percentiles under DK Sir.`,
+    '',
+    '## Trust & Legal',
+    `- [About DK Academy JEE](${SITE_ORIGIN}/about): Founder Dharmendra Kumar (DK Sir), teaching philosophy, and credentials.`,
+    `- [Contact Admissions](${SITE_ORIGIN}/contact): Phone ${ORG_PHONE_DISPLAY}, email ${ORG_EMAIL}, Dwarka Sector 12, New Delhi.`,
+    `- [Privacy Policy](${SITE_ORIGIN}/privacy): Data privacy, refunds, and shipping policy.`,
+    `- [Terms & Conditions](${SITE_ORIGIN}/terms): Terms of use for courses, mock tests, and platform services.`,
+    '',
+    '## Machine-Readable Resources',
+    `- [Sitemap](${SITE_ORIGIN}/sitemap.xml): XML sitemap with lastmod dates for all public pages and courses.`,
+    `- [MCP Server Card](${SITE_ORIGIN}/.well-known/mcp/server-card.json): SEP-1649 MCP discovery card.`,
+    ''
+  ].join('\n');
+}
+
+export function buildMcpServerCard(): Record<string, any> {
+  return {
+    name: 'dk-academy-jee',
+    version: '1.0.0',
+    description: 'Official discovery card for DK Academy JEE courses, NTA CBT test series, PYQs, DPPs, and admissions contact details.',
+    protocolVersion: '2025-03-26',
+    endpoint: `${SITE_ORIGIN}/api/v1`,
+    documentation: `${SITE_ORIGIN}/llms.txt`,
+    contact: {
+      phone: ORG_PHONE,
+      email: ORG_EMAIL,
+      address: 'Dwarka Sector 12, New Delhi, India'
+    },
+    capabilities: {
+      tools: ['search_courses', 'list_test_series', 'get_contact_info'],
+      resources: [
+        `${SITE_ORIGIN}/llms.txt`,
+        `${SITE_ORIGIN}/sitemap.xml`,
+        `${SITE_ORIGIN}/api/v1/courses`,
+        `${SITE_ORIGIN}/api/v1/test-series`,
+        `${SITE_ORIGIN}/api/v1/dpp-pyq`
+      ],
+      markdownNegotiation: true
+    }
+  };
+}
+
+const STATIC_ROUTE_META: Record<string, Omit<RouteMeta, 'canonical' | 'image' | 'type' | 'robots' | 'h1' | 'isKnownRoute'>> = {
   '/': {
     title: "DK Academy JEE | Crack JEE with DK Sir's 20–30s Math Techniques",
     description:
@@ -166,23 +462,35 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
   const isNoindex = NOINDEX_PREFIXES.some(
     (prefix) => cleanPath === prefix || cleanPath.startsWith(`${prefix}/`)
   );
+  const isKnownExactOrPrefix =
+    isKnownStatic ||
+    KNOWN_EXACT_ROUTES.has(cleanPath) ||
+    KNOWN_ROUTE_PREFIXES.some((prefix) =>
+      prefix.endsWith('/')
+        ? cleanPath.startsWith(prefix)
+        : cleanPath === prefix || cleanPath.startsWith(`${prefix}/`)
+    );
 
   let meta: RouteMeta = {
-    title: STATIC_ROUTE_META['/'].title,
+    title: isKnownExactOrPrefix ? STATIC_ROUTE_META['/'].title : 'Page Not Found | DK Academy JEE',
     description: STATIC_ROUTE_META['/'].description,
     canonical: `${SITE_ORIGIN}${cleanPath}`,
     image: DEFAULT_IMAGE,
     type: 'website',
-    robots: isNoindex ? 'noindex, nofollow' : 'index, follow',
+    robots: isNoindex || !isKnownExactOrPrefix ? 'noindex, nofollow' : 'index, follow',
+    h1: ROUTE_H1_MAP[cleanPath] || (isKnownExactOrPrefix ? 'DK Academy JEE — IIT-JEE Coaching by DK Sir' : '404 — Page Not Found'),
+    isKnownRoute: isKnownExactOrPrefix && !isCmsPage && !isCoursePage,
     jsonLd: null
   };
 
   if (STATIC_ROUTE_META[cleanPath]) {
     meta.title = STATIC_ROUTE_META[cleanPath].title;
     meta.description = STATIC_ROUTE_META[cleanPath].description;
+    meta.isKnownRoute = true;
   }
 
   let matchedDynamicRecord = isKnownStatic;
+  let extraJsonLdNodes: Record<string, any>[] = [];
 
   // Enrich Home / About / Custom /p/:slug from CMSConfig
   try {
@@ -202,7 +510,9 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
         ) as any;
         if (pageCfg) {
           matchedDynamicRecord = true;
+          meta.isKnownRoute = true;
           meta.title = pageCfg.metaTitle || `${pageCfg.pageTitle || slugKey} | DK Academy JEE`;
+          meta.h1 = pageCfg.pageTitle || slugKey;
           meta.description = pageCfg.metaDescription || pageCfg.heroSubheading || meta.description;
         }
       }
@@ -222,21 +532,20 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
 
         if (course) {
           matchedDynamicRecord = true;
+          meta.isKnownRoute = true;
           const courseSlug = course.slug || course.id || identifier;
           meta.title = `${course.title} | DK Academy JEE`;
+          meta.h1 = course.title;
           meta.description = (course.description || meta.description).slice(0, 300);
           meta.canonical = `${SITE_ORIGIN}/courses/${courseSlug}`;
           meta.image = toAbsoluteUrl(course.thumbnail);
           meta.type = 'product';
-          meta.jsonLd = {
-            '@context': 'https://schema.org',
+          extraJsonLdNodes.push({
             '@type': 'Course',
             name: course.title,
             description: meta.description,
             provider: {
-              '@type': 'EducationalOrganization',
-              name: 'DK Academy JEE',
-              sameAs: SITE_ORIGIN
+              '@id': `${SITE_ORIGIN}/#organization`
             },
             offers: {
               '@type': 'Offer',
@@ -248,13 +557,21 @@ export async function resolveRouteMeta(reqPath: string): Promise<RouteMeta> {
               availability: 'https://schema.org/InStock',
               url: meta.canonical
             }
-          };
+          });
         }
       }
     }
   } catch {
     // Non-fatal fallback to static route metadata
   }
+
+  meta.jsonLd = buildBaseJsonLdGraph({
+    title: meta.title,
+    description: meta.description,
+    canonical: meta.canonical,
+    image: meta.image,
+    extraNodes: extraJsonLdNodes
+  });
 
   // Only persist recognized/existing routes to avoid unbounded Redis key pollution on random 404 probes
   if (matchedDynamicRecord) {
@@ -318,17 +635,27 @@ export function injectMetaIntoHtml(baseHtml: string, meta: RouteMeta): string {
       `<meta name="twitter:image" content="${safeImage}" />`
     );
 
-  if (meta.jsonLd) {
-    // Escape <, >, & and line separators to prevent </script> breakout XSS inside JSON-LD
-    const safeJsonLd = JSON.stringify(meta.jsonLd)
-      .replace(/</g, '\\u003c')
-      .replace(/>/g, '\\u003e')
-      .replace(/&/g, '\\u0026')
-      .replace(/\u2028/g, '\\u2028')
-      .replace(/\u2029/g, '\\u2029');
-    const ldTag = `<script id="dk-ssr-jsonld" type="application/ld+json">${safeJsonLd}</script>`;
-    html = html.replace('</head>', `  ${ldTag}\n  </head>`);
-  }
+  const ldSource =
+    meta.jsonLd ||
+    buildBaseJsonLdGraph({
+      title: meta.title,
+      description: meta.description,
+      canonical: meta.canonical,
+      image: meta.image
+    });
+
+  // Escape <, >, & and line separators to prevent </script> breakout XSS inside JSON-LD
+  const safeJsonLd = JSON.stringify(ldSource)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  const ldTag = `<script id="dk-ssr-jsonld" type="application/ld+json">${safeJsonLd}</script>`;
+  html = html.replace('</head>', `  ${ldTag}\n  </head>`);
+
+  const ssrSnapshot = buildSsrBodySnapshot(meta);
+  html = html.replace(/<div id="root">[\s\S]*?<\/div>/i, `<div id="root">${ssrSnapshot}</div>`);
 
   return html;
 }
@@ -340,22 +667,23 @@ export async function generateDynamicSitemapXml(): Promise<string> {
     return cached;
   }
 
-  const urls: Array<{ loc: string; changefreq: string; priority: string; lastmod?: string }> = [
-    { loc: `${SITE_ORIGIN}/`, changefreq: 'daily', priority: '1.0' },
-    { loc: `${SITE_ORIGIN}/courses`, changefreq: 'weekly', priority: '0.9' },
-    { loc: `${SITE_ORIGIN}/offline-courses`, changefreq: 'weekly', priority: '0.9' },
-    { loc: `${SITE_ORIGIN}/offline-classes`, changefreq: 'weekly', priority: '0.85' },
-    { loc: `${SITE_ORIGIN}/online-classes`, changefreq: 'weekly', priority: '0.85' },
-    { loc: `${SITE_ORIGIN}/test-series`, changefreq: 'weekly', priority: '0.9' },
-    { loc: `${SITE_ORIGIN}/free-lectures`, changefreq: 'weekly', priority: '0.9' },
-    { loc: `${SITE_ORIGIN}/pyq`, changefreq: 'weekly', priority: '0.85' },
-    { loc: `${SITE_ORIGIN}/dpp`, changefreq: 'weekly', priority: '0.85' },
-    { loc: `${SITE_ORIGIN}/bitsat`, changefreq: 'monthly', priority: '0.8' },
-    { loc: `${SITE_ORIGIN}/results`, changefreq: 'monthly', priority: '0.85' },
-    { loc: `${SITE_ORIGIN}/about`, changefreq: 'monthly', priority: '0.75' },
-    { loc: `${SITE_ORIGIN}/contact`, changefreq: 'monthly', priority: '0.75' },
-    { loc: `${SITE_ORIGIN}/privacy`, changefreq: 'yearly', priority: '0.3' },
-    { loc: `${SITE_ORIGIN}/terms`, changefreq: 'yearly', priority: '0.3' }
+  const today = new Date().toISOString().split('T')[0];
+  const urls: Array<{ loc: string; changefreq: string; priority: string; lastmod: string }> = [
+    { loc: `${SITE_ORIGIN}/`, changefreq: 'daily', priority: '1.0', lastmod: today },
+    { loc: `${SITE_ORIGIN}/courses`, changefreq: 'weekly', priority: '0.9', lastmod: today },
+    { loc: `${SITE_ORIGIN}/offline-courses`, changefreq: 'weekly', priority: '0.9', lastmod: today },
+    { loc: `${SITE_ORIGIN}/offline-classes`, changefreq: 'weekly', priority: '0.85', lastmod: today },
+    { loc: `${SITE_ORIGIN}/online-classes`, changefreq: 'weekly', priority: '0.85', lastmod: today },
+    { loc: `${SITE_ORIGIN}/test-series`, changefreq: 'weekly', priority: '0.9', lastmod: today },
+    { loc: `${SITE_ORIGIN}/free-lectures`, changefreq: 'weekly', priority: '0.9', lastmod: today },
+    { loc: `${SITE_ORIGIN}/pyq`, changefreq: 'weekly', priority: '0.85', lastmod: today },
+    { loc: `${SITE_ORIGIN}/dpp`, changefreq: 'weekly', priority: '0.85', lastmod: today },
+    { loc: `${SITE_ORIGIN}/bitsat`, changefreq: 'monthly', priority: '0.8', lastmod: today },
+    { loc: `${SITE_ORIGIN}/results`, changefreq: 'monthly', priority: '0.85', lastmod: today },
+    { loc: `${SITE_ORIGIN}/about`, changefreq: 'monthly', priority: '0.75', lastmod: today },
+    { loc: `${SITE_ORIGIN}/contact`, changefreq: 'monthly', priority: '0.75', lastmod: today },
+    { loc: `${SITE_ORIGIN}/privacy`, changefreq: 'yearly', priority: '0.3', lastmod: today },
+    { loc: `${SITE_ORIGIN}/terms`, changefreq: 'yearly', priority: '0.3', lastmod: today }
   ];
 
   try {
@@ -373,7 +701,7 @@ export async function generateDynamicSitemapXml(): Promise<string> {
         loc: `${SITE_ORIGIN}/courses/${encodeURIComponent(String(slugOrId))}`,
         changefreq: 'weekly',
         priority: '0.85',
-        lastmod: c.updatedAt ? new Date(c.updatedAt).toISOString().split('T')[0] : undefined
+        lastmod: c.updatedAt ? new Date(c.updatedAt).toISOString().split('T')[0] : today
       });
     }
 
@@ -384,7 +712,8 @@ export async function generateDynamicSitemapXml(): Promise<string> {
           urls.push({
             loc: `${SITE_ORIGIN}${p.slug}`,
             changefreq: 'weekly',
-            priority: '0.75'
+            priority: '0.75',
+            lastmod: p.updatedAt ? new Date(p.updatedAt).toISOString().split('T')[0] : today
           });
         }
       }

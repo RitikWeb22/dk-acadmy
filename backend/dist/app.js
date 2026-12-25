@@ -12,7 +12,7 @@ import { notFound, errorHandler } from './middlewares/errorMiddleware.js';
 import { sanitizeInputs, globalApiLimiter } from './middlewares/securityMiddleware.js';
 import { requestLogger } from './middlewares/loggerMiddleware.js';
 import { requestTimeout } from './middlewares/timeoutMiddleware.js';
-import { generateDynamicSitemapXml, resolveRouteMeta, injectMetaIntoHtml } from './utils/seoRenderer.js';
+import { generateDynamicSitemapXml, resolveRouteMeta, injectMetaIntoHtml, buildLlmsTxt, buildMcpServerCard, buildMarkdownForRoute } from './utils/seoRenderer.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const app = express();
@@ -317,6 +317,18 @@ app.get('/sitemap.xml', async (_req, res) => {
         res.status(500).send('Unable to generate sitemap');
     }
 });
+// Plain-text llms.txt for AI agents & LLMs
+app.get('/llms.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.status(200).send(buildLlmsTxt());
+});
+// SEP-1649 MCP Server Card discovery endpoint
+app.get('/.well-known/mcp/server-card.json', (_req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.status(200).json(buildMcpServerCard());
+});
 if (resolvedFrontendDir) {
     const indexHtmlPath = path.join(resolvedFrontendDir, 'index.html');
     let cachedBaseHtml = null;
@@ -352,12 +364,23 @@ if (resolvedFrontendDir) {
             return res.status(404).json({ error: 'Asset not found', path: req.path });
         }
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Vary', 'Accept');
+        res.setHeader('Link', '</llms.txt>; rel="alternate"; type="text/plain", </sitemap.xml>; rel="sitemap"; type="application/xml", </.well-known/mcp/server-card.json>; rel="describedby"; type="application/json"');
         if (cachedBaseHtml) {
             try {
                 const meta = await resolveRouteMeta(req.path);
+                const acceptHeader = String(req.headers.accept || '').toLowerCase();
+                const prefersMarkdown = acceptHeader.includes('text/markdown') &&
+                    (!acceptHeader.includes('text/html') ||
+                        acceptHeader.indexOf('text/markdown') < acceptHeader.indexOf('text/html'));
+                const statusCode = meta.isKnownRoute ? 200 : 404;
+                if (prefersMarkdown) {
+                    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+                    return res.status(statusCode).send(buildMarkdownForRoute(meta));
+                }
                 const renderedHtml = injectMetaIntoHtml(cachedBaseHtml, meta);
                 res.setHeader('Content-Type', 'text/html; charset=utf-8');
-                return res.status(200).send(renderedHtml);
+                return res.status(statusCode).send(renderedHtml);
             }
             catch {
                 return res.sendFile(indexHtmlPath);

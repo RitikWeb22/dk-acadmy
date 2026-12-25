@@ -1,0 +1,25 @@
+# DK Academy JEE
+
+> Concept-first IIT-JEE Main, JEE Advanced, and BITSAT coaching founded by Dharmendra Kumar (DK Sir) in Dwarka Sector 12, New Delhi. Small offline batches (15-20 students max), 20-30s inspection math shortcuts, free video lectures, PYQs, DPPs, and NTA CBT test series.
+
+## Core Pages
+- [Home](https://dkacademyjee.com/): Overview of DK Academy JEE, batch options, and resources.
+- [Courses](https://dkacademyjee.com/courses): Class 8-12 & Dropper IIT-JEE Main & Advanced online and offline courses.
+- [Offline Courses](https://dkacademyjee.com/offline-courses): Small-batch offline classroom coaching in Dwarka Sector 12, New Delhi.
+- [Online Classes](https://dkacademyjee.com/online-classes): Live interactive online IIT-JEE classes with recorded backups.
+- [Test Series](https://dkacademyjee.com/test-series): All-India NTA CBT mock tests with instant analytics and solutions.
+- [Free Lectures](https://dkacademyjee.com/free-lectures): 760+ free IIT-JEE Mathematics video lectures and masterclasses.
+- [PYQ Bank](https://dkacademyjee.com/pyq): Topic-classified JEE Main, Advanced & BITSAT previous year questions.
+- [DPP Sheets](https://dkacademyjee.com/dpp): Chapter-wise Daily Practice Problems in Physics, Chemistry, and Mathematics.
+- [BITSAT Preparation](https://dkacademyjee.com/bitsat): BITSAT speed-math drills and full-length mock tests.
+- [Results](https://dkacademyjee.com/results): Verified student selections and percentiles under DK Sir.
+
+## Trust & Legal
+- [About DK Academy JEE](https://dkacademyjee.com/about): Founder Dharmendra Kumar (DK Sir), teaching philosophy, and credentials.
+- [Contact Admissions](https://dkacademyjee.com/contact): Phone +91 93259 87875, email info@dkacademyjee.com, Dwarka Sector 12, New Delhi.
+- [Privacy Policy](https://dkacademyjee.com/privacy): Data privacy, refunds, and shipping policy.
+- [Terms & Conditions](https://dkacademyjee.com/terms): Terms of use for courses, mock tests, and platform services.
+
+## Machine-Readable Resources
+- [Sitemap](https://dkacademyjee.com/sitemap.xml): XML sitemap with lastmod dates for all public pages and courses.
+- [MCP Server Card](https://dkacademyjee.com/.well-known/mcp/server-card.json): SEP-1649 MCP discovery card.
