@@ -156,6 +156,9 @@ export const createOrUpdateOffer = async (req: Request, res: Response): Promise<
 
     if (existingOffer) {
       Object.assign(existingOffer, offerData);
+      if (offerData.formConfig !== undefined) {
+        existingOffer.markModified('formConfig');
+      }
       existingOffer.updatedAt = new Date();
       await existingOffer.save();
       if (offerData.offerType) {
