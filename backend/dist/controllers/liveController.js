@@ -164,7 +164,7 @@ export const getLiveToken = async (req, res) => {
                     return candidateCourseIds.has(cId) || cId === 'all-access';
                 });
                 // If not enrolled in this specific paid batch
-                if (!isEnrolled && authUser.role === 'STUDENT') {
+                if (!isEnrolled && !isAuthFacultyOrAdmin) {
                     res.status(403).json({
                         success: false,
                         message: `Access denied: Student is not enrolled in batch "${targetBatch}". Please complete course enrollment to enter this live classroom.`
@@ -300,6 +300,11 @@ export const startLiveSession = async (req, res) => {
         const { roomId: customRoomId, title, subject = 'Mathematics', topic, batchId = 'all', batchName = 'JEE Rankers Comprehensive Batch', teacherId, teacherName = 'Dharmendra Kumar (DK Sir)', description } = req.body;
         const generatedRoomId = customRoomId?.trim() || `dk-live-${Date.now().toString(36)}`;
         const sessionTitle = title?.trim() || `${subject}: ${topic || 'Advanced Problem Solving Workshop'}`;
+        const authUser = req.user;
+        const effectiveTeacherId = authUser?._id?.toString() || teacherId || 'teacher_dk_sir';
+        const effectiveTeacherName = String(teacherName || '').trim() ||
+            authUser?.name ||
+            'Dharmendra Kumar (DK Sir)';
         // Update existing or create new live session
         const session = await LiveSession.findOneAndUpdate({ roomId: generatedRoomId }, {
             roomId: generatedRoomId,
@@ -308,32 +313,35 @@ export const startLiveSession = async (req, res) => {
             topic: topic || 'JEE Advanced Exam Tactics',
             batchId,
             batchName,
-            teacherId: teacherId || 'teacher_dk_sir',
-            teacherName,
+            teacherId: effectiveTeacherId,
+            teacherName: effectiveTeacherName,
             status: 'LIVE',
             startedAt: new Date(),
             endedAt: null,
             participantCount: 1,
             description: description || 'Official DK Academy Live Lecture Stream'
         }, { upsert: true, new: true });
-        // Also auto-generate teacher token for convenience
+        // Also auto-generate teacher token for convenience when LiveKit is configured
         const apiKey = env.LIVEKIT_API_KEY;
         const apiSecret = env.LIVEKIT_API_SECRET;
         const livekitUrl = env.LIVEKIT_URL || 'wss://dk-acadmey-jpdi7yks.livekit.cloud';
-        const at = new AccessToken(apiKey, apiSecret, {
-            identity: teacherId || 'teacher_dk_sir',
-            name: teacherName,
-            ttl: '6h'
-        });
-        at.addGrant({
-            room: generatedRoomId,
-            roomJoin: true,
-            canPublish: true,
-            canPublishData: true,
-            canSubscribe: true,
-            roomAdmin: true
-        });
-        const teacherToken = await at.toJwt();
+        let teacherToken = null;
+        if (apiKey && apiSecret) {
+            const at = new AccessToken(apiKey, apiSecret, {
+                identity: `teacher_${effectiveTeacherId}_${Math.random().toString(36).slice(2, 6)}`,
+                name: effectiveTeacherName,
+                ttl: '6h'
+            });
+            at.addGrant({
+                room: generatedRoomId,
+                roomJoin: true,
+                canPublish: true,
+                canPublishData: true,
+                canSubscribe: true,
+                roomAdmin: true
+            });
+            teacherToken = await at.toJwt();
+        }
         res.status(201).json({
             success: true,
             message: 'Live session initialized successfully',
@@ -375,6 +383,17 @@ export const endLiveSession = async (req, res) => {
                 logger.warn({ err: err?.message || err }, '[LiveKit RoomService Delete Warning]');
             }
         }
+        if (session.courseId && session.lectureId) {
+            broadcastLiveLectureStatus({
+                courseId: String(session.courseId),
+                courseSlug: session.courseSlug || String(session.courseId),
+                lectureId: String(session.lectureId),
+                roomId,
+                liveStatus: 'ended',
+                endedAt: new Date().toISOString()
+            });
+        }
+        await cleanupLiveRoomState(roomId);
         res.status(200).json({
             success: true,
             message: 'Live session closed successfully for all participants',

@@ -20,9 +20,13 @@ function normalizeCoursePayload(data: any): any {
   // Normalize pricing
   if (typeof normalized.price === 'string') {
     const parsed = parseInt(normalized.price.replace(/\D/g, ''), 10);
-    normalized.price = isNaN(parsed) ? 0 : parsed;
+    normalized.price = isNaN(parsed) ? 0 : Math.max(0, parsed);
   } else if (normalized.numericPrice !== undefined) {
-    normalized.price = Number(normalized.numericPrice);
+    const parsed = Number(normalized.numericPrice);
+    normalized.price = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+  } else if (normalized.price !== undefined) {
+    const parsed = Number(normalized.price);
+    normalized.price = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
   }
 
   if (typeof normalized.originalPrice === 'string') {
@@ -716,10 +720,13 @@ export const updateCourse = async (req: Request, res: Response): Promise<void> =
     // Never modify immutable _id field in MongoDB document updates
     delete updates._id;
 
-    // Ensure published courses remain published
+    // Normalize status & ensure published courses remain published
     if (updates.status && typeof updates.status === 'string') {
-      if (updates.status.toLowerCase() === 'published' && updates.isPublished === undefined) {
+      updates.status = updates.status.toLowerCase();
+      if (updates.status === 'published' && updates.isPublished === undefined) {
         updates.isPublished = true;
+      } else if ((updates.status === 'draft' || updates.status === 'archived') && updates.isPublished === undefined) {
+        updates.isPublished = false;
       }
     }
 

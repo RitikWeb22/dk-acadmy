@@ -1138,8 +1138,13 @@ export const renderOrderInvoiceHtml = async (req, res) => {
 export const createAdminInvoice = async (req, res) => {
     try {
         const { studentName, studentEmail, studentPhone, rollNo, courseTitle, courseId, amount, centerType, paymentChannel, paymentRef, paymentStatus, installmentNote } = req.body;
-        if (!studentName || !amount) {
+        if (!studentName || !String(studentName).trim() || !amount) {
             res.status(400).json({ success: false, message: 'Student name and gross amount are required' });
+            return;
+        }
+        const numericAmount = Number(amount);
+        if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+            res.status(400).json({ success: false, message: 'Gross amount must be a positive number' });
             return;
         }
         const orderCount = await Order.countDocuments();
@@ -1149,12 +1154,12 @@ export const createAdminInvoice = async (req, res) => {
         const newOrder = await Order.create({
             orderId,
             paymentId,
-            studentName,
+            studentName: String(studentName).trim(),
             studentEmail: studentEmail || `student.${String(rollNo || Date.now()).replace(/[^0-9]/g, '')}@dkacademy.com`,
-            studentPhone: studentPhone || '+91 98765 43210',
+            studentPhone: studentPhone ? String(studentPhone).trim() : '',
             courseId: courseId || 'general',
             courseTitle: courseTitle || 'JEE Ultimate Classroom',
-            amount: Number(amount),
+            amount: numericAmount,
             currency: 'INR',
             status: paymentStatus === 'PARTIAL' ? 'PENDING' : 'SUCCESS',
             paymentGateway: paymentChannel === 'Cash Desk' ? 'Direct' : paymentChannel || 'Manual',
@@ -1204,7 +1209,15 @@ export const updateOrderStatus = async (req, res) => {
         }
         const updateData = {};
         if (status) {
-            updateData.status = status;
+            const normalizedStatus = String(status).toUpperCase();
+            if (!['PENDING', 'SUCCESS', 'FAILED', 'REFUNDED'].includes(normalizedStatus)) {
+                res.status(400).json({
+                    success: false,
+                    message: `Invalid status "${status}". Must be one of PENDING, SUCCESS, FAILED, REFUNDED.`
+                });
+                return;
+            }
+            updateData.status = normalizedStatus;
         }
         if (refundAmount !== undefined) {
             const parsedRefund = Number(refundAmount);

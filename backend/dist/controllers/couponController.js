@@ -161,12 +161,36 @@ export const updateCoupon = async (req, res) => {
         }
         if (updates.code !== undefined) {
             updates.code = String(updates.code).trim().toUpperCase();
+            if (!updates.code) {
+                res.status(400).json({ success: false, message: 'Coupon code cannot be empty' });
+                return;
+            }
         }
-        if (updates.discountValue !== undefined && Number(updates.discountValue) <= 0) {
-            res.status(400).json({ success: false, message: 'Discount value must be greater than 0' });
+        if (updates.discountValue !== undefined) {
+            const numDiscount = Number(updates.discountValue);
+            if (!Number.isFinite(numDiscount) || numDiscount <= 0) {
+                res.status(400).json({ success: false, message: 'Discount value must be greater than 0' });
+                return;
+            }
+            updates.discountValue = numDiscount;
+        }
+        if (updates.discountType === 'percent' && updates.discountValue !== undefined && updates.discountValue > 100) {
+            res.status(400).json({ success: false, message: 'Percentage discount cannot exceed 100%' });
             return;
         }
-        const updated = await Coupon.findOneAndUpdate({ $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { code: id.toUpperCase() }] }, { $set: updates }, { returnDocument: 'after', runValidators: true });
+        if (updates.usageLimit !== undefined) {
+            const numLimit = Number(updates.usageLimit);
+            if (!Number.isInteger(numLimit) || numLimit < 1 || numLimit > 1000000) {
+                res.status(400).json({ success: false, message: 'Usage limit must be a positive integer between 1 and 1,000,000' });
+                return;
+            }
+            updates.usageLimit = numLimit;
+        }
+        const queryOr = [{ code: id.toUpperCase() }];
+        if (mongoose.isValidObjectId(id)) {
+            queryOr.unshift({ _id: id });
+        }
+        const updated = await Coupon.findOneAndUpdate({ $or: queryOr }, { $set: updates }, { returnDocument: 'after', runValidators: true });
         if (!updated) {
             res.status(404).json({ success: false, message: 'Coupon not found' });
             return;
@@ -174,14 +198,22 @@ export const updateCoupon = async (req, res) => {
         res.status(200).json({ success: true, message: 'Coupon updated successfully', data: updated });
     }
     catch (error) {
+        if (error?.code === 11000) {
+            res.status(400).json({ success: false, message: 'A coupon with this code already exists' });
+            return;
+        }
         res.status(500).json({ success: false, message: error.message });
     }
 };
 export const deleteCoupon = async (req, res) => {
     try {
         const id = String(req.params.id);
+        const queryOr = [{ code: id.toUpperCase() }];
+        if (mongoose.isValidObjectId(id)) {
+            queryOr.unshift({ _id: id });
+        }
         const deleted = await Coupon.findOneAndDelete({
-            $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { code: id.toUpperCase() }]
+            $or: queryOr
         });
         if (!deleted) {
             res.status(404).json({ success: false, message: 'Coupon not found' });
