@@ -211,11 +211,6 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
       if (daysMap[orderDateKey]) {
         daysMap[orderDateKey].admissions += 1;
         daysMap[orderDateKey].attempts += 25;
-      } else {
-        const firstKey = Object.keys(daysMap)[0];
-        if (firstKey && daysMap[firstKey]) {
-          daysMap[firstKey].admissions += 1;
-        }
       }
     });
 
@@ -247,7 +242,7 @@ export const getDashboardAnalytics = async (req: Request, res: Response): Promis
         averageRating: reviewsStats[0]?.avgRating ? Number(reviewsStats[0].avgRating.toFixed(1)) : 5.0,
         totalReviews: reviewsStats[0]?.totalReviews || 0,
         comparisons: {
-          revenueGrowth: successfulPurchases.length > 0 ? '+18.4%' : '0.0%',
+          revenueGrowth: successfulPurchases.length > 0 ? `${successfulPurchases.length} paid` : '0.0%',
           studentsGrowth: totalStudents > 0 ? `+${totalStudents} enrolled` : '0 this week',
           enrolmentsGrowth: successfulPurchases.length > 0 ? `+${successfulPurchases.length} active` : '0 active'
         }

@@ -503,8 +503,12 @@ export const adminLogin = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const user = await User.findOne({ email: cleanEmail }).select('+password +failedLoginAttempts +lockUntil +tokenVersion');
+    const rawIdentifier = String(email || '').trim();
+    const cleanEmail = rawIdentifier.toLowerCase();
+    const upperId = rawIdentifier.toUpperCase();
+    const user = await User.findOne({
+      $or: [{ email: cleanEmail }, { teacherId: upperId }, { teacherId: rawIdentifier }]
+    }).select('+password +failedLoginAttempts +lockUntil +tokenVersion');
 
     if (!user) {
       res.status(401).json({ success: false, message: genericErrorMessage });
@@ -528,6 +532,14 @@ export const adminLogin = async (req: Request, res: Response): Promise<void> => 
 
     // Check account lockout (generic response prevents admin email enumeration)
     if (user.lockUntil && user.lockUntil.getTime() > Date.now()) {
+      res.status(401).json({
+        success: false,
+        message: genericErrorMessage
+      });
+      return;
+    }
+
+    if (!user.password) {
       res.status(401).json({
         success: false,
         message: genericErrorMessage
@@ -1059,6 +1071,10 @@ export const createStudentByAdmin = async (req: Request, res: Response): Promise
       data: student.toJSON()
     });
   } catch (error: any) {
+    if (error?.code === 11000) {
+      res.status(400).json({ success: false, message: 'A student with this email or phone already exists.' });
+      return;
+    }
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -1211,6 +1227,10 @@ export const createStaffByAdmin = async (req: Request, res: Response): Promise<v
       }
     });
   } catch (error: any) {
+    if (error?.code === 11000) {
+      res.status(400).json({ success: false, message: 'Staff member with this email or phone already exists.' });
+      return;
+    }
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -1333,7 +1353,7 @@ export const unlockStaffByAdmin = async (req: AuthRequest, res: Response): Promi
 export const updateStaffByAdmin = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const id = String(req.params.id || '').trim();
-    const { name, phone, role, password } = req.body;
+    const { name, phone, role, password, department, designation, specialization, status, isSuspended } = req.body;
     const requesterRole = String(req.user?.role || '').toUpperCase();
     const isSuperAdmin = requesterRole === 'SUPER_ADMIN' || requesterRole === 'DIRECTOR';
 
@@ -1368,7 +1388,16 @@ export const updateStaffByAdmin = async (req: AuthRequest, res: Response): Promi
     }
 
     if (name) staff.name = name.trim();
-    if (phone) staff.phone = phone.trim();
+    if (phone !== undefined) staff.phone = String(phone).trim() || undefined;
+    if (department !== undefined) staff.department = String(department).trim() || undefined;
+    if (designation !== undefined || specialization !== undefined) {
+      staff.designation = String(designation ?? specialization ?? '').trim() || undefined;
+    }
+    if (status !== undefined) {
+      staff.isSuspended = String(status).toUpperCase() === 'SUSPENDED';
+    } else if (typeof isSuspended === 'boolean') {
+      staff.isSuspended = isSuspended;
+    }
     if (role) {
       const targetRole = String(role).toUpperCase().replace(/[\s-]+/g, '_');
       if (!VALID_STAFF_ROLES.has(targetRole)) {
