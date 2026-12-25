@@ -143,6 +143,16 @@ export const register = async (req, res) => {
         });
     }
     catch (error) {
+        if (error?.code === 11000) {
+            const key = Object.keys(error.keyPattern || error.keyValue || {})[0] || '';
+            const fieldMsg = key === 'phone'
+                ? 'An account is already registered with this phone number.'
+                : key === 'email'
+                    ? 'An account already exists with this email address.'
+                    : 'An account with these details already exists.';
+            res.status(400).json({ success: false, message: fieldMsg });
+            return;
+        }
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -344,6 +354,13 @@ export const login = async (req, res) => {
             res.status(401).json({ success: false, message: genericErrorMessage });
             return;
         }
+        if (!user.password) {
+            res.status(401).json({
+                success: false,
+                message: 'This account uses Google Sign-In. Please continue with Google or reset your password.'
+            });
+            return;
+        }
         const isMatch = await user.comparePassword(password);
         if (!isMatch) {
             const updatedUser = await User.findByIdAndUpdate(user._id, { $inc: { failedLoginAttempts: 1 } }, { returnDocument: 'after', select: '+failedLoginAttempts' });
@@ -391,6 +408,16 @@ export const login = async (req, res) => {
         });
     }
     catch (error) {
+        if (error?.code === 11000) {
+            const key = Object.keys(error.keyPattern || error.keyValue || {})[0] || '';
+            const fieldMsg = key === 'phone'
+                ? 'An account is already registered with this phone number.'
+                : key === 'email'
+                    ? 'An account already exists with this email address.'
+                    : 'An account with these details already exists.';
+            res.status(400).json({ success: false, message: fieldMsg });
+            return;
+        }
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -1841,6 +1868,8 @@ export const sendSignupOtp = async (req, res) => {
         signupOtpMemoryStore.set(cleanEmail, payload);
         const mailRes = await sendSignupOtpEmail(cleanEmail, String(name || 'Aspirant'), otp);
         if (!mailRes.success) {
+            await cacheDel(cacheKey).catch(() => { });
+            signupOtpMemoryStore.delete(cleanEmail);
             res.status(500).json({
                 success: false,
                 message: mailRes.error || 'Failed to send OTP email. Please try again.'

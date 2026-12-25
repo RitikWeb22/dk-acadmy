@@ -375,19 +375,24 @@ export const lmsVideoController = {
             if (course && (course.price === 0 || course.isFree || course.pricing?.isFree)) {
                 hasAccess = true;
             }
-            // 2. Check if lecture is free preview
+            // 2. Check if lecture is free preview (support legacy isFree / isPreview flags)
             if (!hasAccess && course) {
                 for (const section of course.curriculumSections || []) {
                     const lecture = section.lectures?.find((l) => l.id === lectureId);
-                    if (lecture && lecture.isFreePreview) {
+                    if (lecture && (lecture.isFreePreview || lecture.isFree || lecture.isPreview)) {
                         hasAccess = true;
                         break;
                     }
                 }
             }
-            // 3. Check if student is enrolled in the course
+            // 3. Check if student is enrolled in the course (match id, _id, slug, or all-access)
             if (!hasAccess && user.enrolledCourses) {
-                const enrolled = user.enrolledCourses.some((cId) => cId.toString() === courseId || (course && cId.toString() === course._id.toString()));
+                const enrolled = user.enrolledCourses.some((cId) => {
+                    const s = String(cId);
+                    return (s === courseId ||
+                        s === 'all-access' ||
+                        (course && (s === course._id.toString() || (course.slug && s === course.slug))));
+                });
                 if (enrolled) {
                     hasAccess = true;
                 }
@@ -681,16 +686,27 @@ export const lmsVideoController = {
                 }
             }
             const percentage = durationSeconds > 0 ? Math.min(100, Math.round((positionSeconds / durationSeconds) * 100)) : 0;
-            const isCompleted = percentage >= 90;
+            const isCompletedNow = percentage >= 90;
+            // Preserve completed status and completedAt when a student rewatches a finished lecture
+            const existingProgress = await WatchProgress.findOne({
+                studentId: user._id,
+                courseId,
+                lectureId
+            })
+                .select('isCompleted completedAt percentageWatched')
+                .lean();
+            const keepCompleted = Boolean(existingProgress?.isCompleted || isCompletedNow);
+            const bestPercentage = Math.max(Number(existingProgress?.percentageWatched || 0), percentage);
+            const now = new Date();
             const progress = await WatchProgress.findOneAndUpdate({ studentId: user._id, courseId, lectureId }, {
                 $set: {
                     videoId: videoId || undefined,
                     lastPositionSeconds: positionSeconds,
                     totalDurationSeconds: durationSeconds,
-                    percentageWatched: percentage,
-                    isCompleted: isCompleted,
-                    lastWatchedAt: new Date(),
-                    ...(isCompleted ? { completedAt: new Date() } : {})
+                    percentageWatched: bestPercentage,
+                    isCompleted: keepCompleted,
+                    lastWatchedAt: now,
+                    ...(isCompletedNow && !existingProgress?.completedAt ? { completedAt: now } : {})
                 },
                 $inc: { watchHistoryCount: 1 }
             }, { upsert: true, returnDocument: 'after' });
@@ -710,23 +726,26 @@ export const lmsVideoController = {
                 res.status(401).json({ success: false, message: 'Unauthorized' });
                 return;
             }
+            const cIdStr = String(courseId);
+            const cQuery = mongoose.Types.ObjectId.isValid(cIdStr)
+                ? { $or: [{ _id: cIdStr }, { slug: cIdStr }] }
+                : { slug: cIdStr };
+            const course = await Course.findOne(cQuery).select('_id slug price isFree').lean().catch(() => null);
             const roleUpper = String(user.role || '').toUpperCase();
             const isStaff = ['ADMIN', 'SUPER_ADMIN', 'CMS_MANAGER', 'LEAD_MANAGER', 'TEACHER', 'DIRECTOR'].includes(roleUpper);
-            if (!isStaff) {
-                const cIdStr = String(courseId);
-                const cQuery = mongoose.Types.ObjectId.isValid(cIdStr)
-                    ? { $or: [{ _id: cIdStr }, { slug: cIdStr }] }
-                    : { slug: cIdStr };
-                const course = await Course.findOne(cQuery).select('_id slug price isFree').lean().catch(() => null);
-                if (course && Number(course.price) > 0 && !course.isFree) {
-                    const enrolled = (user.enrolledCourses || []).some((cId) => String(cId) === cIdStr || String(cId) === String(course._id) || String(cId) === course.slug || String(cId) === 'all-access');
-                    if (!enrolled) {
-                        res.status(403).json({ success: false, message: 'Enrollment required to access progress for this course' });
-                        return;
-                    }
+            if (!isStaff && course && Number(course.price) > 0 && !course.isFree) {
+                const enrolled = (user.enrolledCourses || []).some((cId) => String(cId) === cIdStr || String(cId) === String(course._id) || String(cId) === course.slug || String(cId) === 'all-access');
+                if (!enrolled) {
+                    res.status(403).json({ success: false, message: 'Enrollment required to access progress for this course' });
+                    return;
                 }
             }
-            const progressRecords = await WatchProgress.find({ studentId: user._id, courseId });
+            // Match progress stored under courseId param, canonical ObjectId, or slug
+            const candidateCourseIds = Array.from(new Set([cIdStr, course?._id ? String(course._id) : '', course?.slug ? String(course.slug) : ''].filter(Boolean)));
+            const progressRecords = await WatchProgress.find({
+                studentId: user._id,
+                courseId: { $in: candidateCourseIds }
+            });
             const progressMap = {};
             progressRecords.forEach((rec) => {
                 progressMap[rec.lectureId] = {
@@ -759,7 +778,11 @@ export const lmsVideoController = {
     // 11. Check Video Transcoding Status
     getVideoStatus: async (req, res) => {
         try {
-            const { id } = req.params;
+            const id = String(req.params.id || '');
+            if (!mongoose.Types.ObjectId.isValid(id)) {
+                res.status(400).json({ success: false, message: 'Invalid video ID format' });
+                return;
+            }
             const video = await Video.findById(id).select('status transcodeProgress durationSeconds masterPlaylistUrl errorMessage');
             if (!video) {
                 res.status(404).json({ success: false, message: 'Video not found' });
