@@ -1759,10 +1759,25 @@ export const createTestSeries = async (req, res) => {
                             imageUrl: opt.imageUrl
                         }))
                         : [],
-                    correctAnswer: String(q.correctAnswer || q.correctOption || q.correctKey || (cleanSection === 'B' ? '' : 'A')).trim(),
-                    numericalAnswer: q.numericalAnswer !== undefined && String(q.numericalAnswer).trim() !== ''
-                        ? q.numericalAnswer
-                        : (cleanSection === 'B' ? (q.correctKey || q.correctAnswer || undefined) : undefined),
+                    correctAnswer: (() => {
+                        const first = (...vals) => {
+                            for (const v of vals) {
+                                if (v !== undefined && v !== null && String(v).trim() !== '')
+                                    return String(v).trim();
+                            }
+                            return '';
+                        };
+                        return first(cleanSection === 'B' ? q.numericalAnswer : undefined, q.correctAnswer, q.correctKey, q.correctOption, cleanSection === 'B' ? '' : 'A');
+                    })(),
+                    numericalAnswer: (() => {
+                        if (cleanSection !== 'B')
+                            return undefined;
+                        for (const v of [q.numericalAnswer, q.correctAnswer, q.correctKey]) {
+                            if (v !== undefined && v !== null && String(v).trim() !== '')
+                                return String(v).trim();
+                        }
+                        return undefined;
+                    })(),
                     marks: typeof q.marks === 'number' && Number.isFinite(q.marks) && q.marks >= 0 ? q.marks : schemeCorrect,
                     negativeMarks: typeof q.negativeMarks === 'number' && Number.isFinite(q.negativeMarks)
                         ? Math.abs(q.negativeMarks)
@@ -1771,7 +1786,13 @@ export const createTestSeries = async (req, res) => {
                     explanation: normExplanation,
                     shortcutTrick: normShortcut,
                     videoSolutionUrl: q.videoSolutionUrl || '',
-                    pdfSolutionUrl: q.pdfSolutionUrl || ''
+                    pdfSolutionUrl: q.pdfSolutionUrl || '',
+                    diagramUrl: q.diagramUrl,
+                    structuredContent: q.structuredContent,
+                    originalSource: q.originalSource,
+                    mathValidation: q.mathValidation,
+                    isBonus: Boolean(q.isBonus),
+                    isCorrection: Boolean(q.isCorrection)
                 };
             });
             payload.totalQuestions = payload.questions.length;
@@ -2047,10 +2068,25 @@ export const updateTestSeries = async (req, res) => {
                             imageUrl: opt.imageUrl
                         }))
                         : [],
-                    correctAnswer: String(q.correctAnswer || q.correctOption || q.correctKey || (cleanSection === 'B' ? '' : 'A')).trim(),
-                    numericalAnswer: q.numericalAnswer !== undefined && String(q.numericalAnswer).trim() !== ''
-                        ? q.numericalAnswer
-                        : (cleanSection === 'B' ? (q.correctKey || q.correctAnswer || undefined) : undefined),
+                    correctAnswer: (() => {
+                        const first = (...vals) => {
+                            for (const v of vals) {
+                                if (v !== undefined && v !== null && String(v).trim() !== '')
+                                    return String(v).trim();
+                            }
+                            return '';
+                        };
+                        return first(cleanSection === 'B' ? q.numericalAnswer : undefined, q.correctAnswer, q.correctKey, q.correctOption, cleanSection === 'B' ? '' : 'A');
+                    })(),
+                    numericalAnswer: (() => {
+                        if (cleanSection !== 'B')
+                            return undefined;
+                        for (const v of [q.numericalAnswer, q.correctAnswer, q.correctKey]) {
+                            if (v !== undefined && v !== null && String(v).trim() !== '')
+                                return String(v).trim();
+                        }
+                        return undefined;
+                    })(),
                     marks: typeof q.marks === 'number' && Number.isFinite(q.marks) && q.marks >= 0 ? q.marks : updateSchemeCorrect,
                     negativeMarks: typeof q.negativeMarks === 'number' && Number.isFinite(q.negativeMarks)
                         ? Math.abs(q.negativeMarks)
@@ -2059,7 +2095,13 @@ export const updateTestSeries = async (req, res) => {
                     explanation: normExplanation,
                     shortcutTrick: normShortcut,
                     videoSolutionUrl: q.videoSolutionUrl || '',
-                    pdfSolutionUrl: q.pdfSolutionUrl || ''
+                    pdfSolutionUrl: q.pdfSolutionUrl || '',
+                    diagramUrl: q.diagramUrl,
+                    structuredContent: q.structuredContent,
+                    originalSource: q.originalSource,
+                    mathValidation: q.mathValidation,
+                    isBonus: Boolean(q.isBonus),
+                    isCorrection: Boolean(q.isCorrection)
                 };
             });
             updates.totalQuestions = updates.questions.length;
@@ -2334,9 +2376,10 @@ export const submitTestSeries = async (req, res) => {
                     .toUpperCase()
                     .replace(/^[(\[]?([A-D])[)\]\.\:]?$/, '$1');
                 if (isNum) {
-                    const studentVal = numValStr || selOptStr;
-                    const correctVal = String(q.numericalAnswer ?? q.correctAnswer ?? q.correctKey ?? '').trim();
-                    if (studentVal && correctVal && !isNaN(Number(studentVal)) && !isNaN(Number(correctVal))) {
+                    const studentVal = (numValStr || selOptStr).replace(/,/g, '').trim();
+                    const rawCorrect = [q.numericalAnswer, q.correctAnswer, q.correctKey].find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+                    const correctVal = rawCorrect !== undefined ? String(rawCorrect).replace(/,/g, '').trim() : '';
+                    if (studentVal !== '' && correctVal !== '' && !isNaN(Number(studentVal)) && !isNaN(Number(correctVal))) {
                         isCorrect = Math.abs(Number(studentVal) - Number(correctVal)) < 0.001;
                     }
                     else {
