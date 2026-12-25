@@ -137,7 +137,17 @@ export const createOrUpdateOffer = async (req: Request, res: Response): Promise<
     const offerData: Record<string, any> = {};
     for (const field of ALLOWED_OFFER_FIELDS) {
       if (req.body[field] !== undefined) {
-        offerData[field] = req.body[field];
+        if (field === 'startDate' || field === 'endDate') {
+          const rawDate = req.body[field];
+          if (!rawDate || (typeof rawDate === 'object' && !(rawDate instanceof Date))) {
+            continue;
+          }
+          const parsed = new Date(rawDate);
+          if (Number.isNaN(parsed.getTime())) continue;
+          offerData[field] = parsed;
+        } else {
+          offerData[field] = req.body[field];
+        }
       }
     }
 
@@ -155,18 +165,28 @@ export const createOrUpdateOffer = async (req: Request, res: Response): Promise<
     }
 
     if (existingOffer) {
-      Object.assign(existingOffer, offerData);
-      if (offerData.formConfig !== undefined) {
-        existingOffer.markModified('formConfig');
+      const now = new Date();
+      const setPayload: Record<string, any> = {
+        ...offerData,
+        updatedAt: now
+      };
+      // Repair legacy corrupted createdAt/updatedAt stored as {} in MongoDB
+      const rawCreated = (existingOffer as any)._doc?.createdAt ?? existingOffer.createdAt;
+      if (!(rawCreated instanceof Date) || Number.isNaN(rawCreated.getTime())) {
+        setPayload.createdAt = now;
       }
-      existingOffer.updatedAt = new Date();
-      await existingOffer.save();
+
+      const updatedOffer = await Offer.findByIdAndUpdate(
+        existingOffer._id,
+        { $set: setPayload },
+        { new: true, runValidators: true }
+      );
       if (offerData.offerType) {
         await Offer.deleteMany({ offerType: offerData.offerType as any, _id: { $ne: existingOffer._id } });
       }
       await invalidateOffersCache();
-      broadcastOfferUpdated(existingOffer);
-      res.status(200).json({ success: true, message: 'Offer updated successfully', data: existingOffer });
+      broadcastOfferUpdated(updatedOffer || existingOffer);
+      res.status(200).json({ success: true, message: 'Offer updated successfully', data: updatedOffer || existingOffer });
       return;
     }
 
@@ -212,16 +232,29 @@ export const toggleOfferStatus = async (req: Request, res: Response): Promise<vo
       return;
     }
 
-    offer.isActive = !offer.isActive;
-    offer.updatedAt = new Date();
-    await offer.save();
+    const now = new Date();
+    const nextActive = !offer.isActive;
+    const setPayload: Record<string, any> = {
+      isActive: nextActive,
+      updatedAt: now
+    };
+    const rawCreated = (offer as any)._doc?.createdAt ?? offer.createdAt;
+    if (!(rawCreated instanceof Date) || Number.isNaN(rawCreated.getTime())) {
+      setPayload.createdAt = now;
+    }
+
+    const updatedOffer = await Offer.findByIdAndUpdate(
+      offer._id,
+      { $set: setPayload },
+      { new: true }
+    );
     await invalidateOffersCache();
-    broadcastOfferUpdated(offer);
+    broadcastOfferUpdated(updatedOffer || offer);
 
     res.status(200).json({
       success: true,
-      message: `Offer "${offer.title}" is now ${offer.isActive ? 'Active' : 'Inactive'}`,
-      data: offer
+      message: `Offer "${(updatedOffer || offer).title}" is now ${nextActive ? 'Active' : 'Inactive'}`,
+      data: updatedOffer || offer
     });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
