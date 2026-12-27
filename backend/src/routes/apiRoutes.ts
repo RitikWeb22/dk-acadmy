@@ -16,6 +16,7 @@ import liveRoutes from './liveRoutes.js';
 import couponRoutes from './couponRoutes.js';
 import offerRoutes from './offerRoutes.js';
 import mathImportRoutes from './mathImportRoutes.js';
+import securityRoutes from './securityRoutes.js';
 import { getGeminiConfig, updateGeminiConfig } from '../controllers/aiFormatController.js';
 
 import mongoose from 'mongoose';
@@ -205,6 +206,7 @@ router.use('/analytics', analyticsRoutes);
 router.use('/coupons', couponRoutes);
 router.use('/offers', offerRoutes);
 router.use('/math-import', mathImportRoutes);
+router.use('/security', securityRoutes);
 
 // Gemini AI System Configuration (Restricted to SUPER_ADMIN & ADMIN)
 router.get('/system/gemini-config', protect, authorize('SUPER_ADMIN', 'ADMIN'), getGeminiConfig);

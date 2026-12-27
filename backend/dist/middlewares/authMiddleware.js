@@ -222,6 +222,8 @@ export const authorize = (...roles) => {
 const PUBLIC_API_ALLOWLIST = [
     // Health & Readiness Probes
     { method: 'GET', pattern: /^\/health(\/liveness|\/readiness)?$/ },
+    // Public Maintenance Status Check
+    { method: 'GET', pattern: /^\/security\/maintenance-status$/ },
     // Public Authentication & Recovery Endpoints
     { method: 'POST', pattern: /^\/auth\/(register|send-signup-otp|verify-signup-otp|login|google|admin-login|logout|refresh|forgot-password|verify-reset-otp|reset-password|check-recovery-phone|reset-password-firebase)$/ },
     // Public Lead & Contact Submission

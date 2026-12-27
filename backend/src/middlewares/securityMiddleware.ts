@@ -7,6 +7,7 @@ import rateLimit, {
 } from 'express-rate-limit';
 import { RedisStore, type RedisReply } from 'rate-limit-redis';
 import { verifyAccessToken } from '../utils/jwt.js';
+import { SecurityRule } from '../models/SecurityRule.js';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import {
@@ -114,6 +115,7 @@ export interface DistributedLimiterConfig {
   message: Record<string, any> | string;
   keyGenerator?: (req: Request, res: Response) => string;
   skip?: (req: Request, res: Response) => boolean | Promise<boolean>;
+  handler?: (req: Request, res: Response, next: NextFunction, options: any) => void;
 }
 
 /**
@@ -132,7 +134,8 @@ export const createDistributedRateLimiter = (config: DistributedLimiterConfig): 
     passOnStoreError: false,
     store: redisStore,
     keyGenerator: config.keyGenerator,
-    message: config.message
+    message: config.message,
+    handler: config.handler
   });
 
   // Used strictly in isolated `NODE_ENV=test` suites where `initRedis()` was never started
@@ -142,7 +145,8 @@ export const createDistributedRateLimiter = (config: DistributedLimiterConfig): 
     standardHeaders: true,
     legacyHeaders: false,
     keyGenerator: config.keyGenerator,
-    message: config.message
+    message: config.message,
+    handler: config.handler
   });
 
   const handleUnavailable = (req: Request, res: Response, next: NextFunction, reason: string) => {
@@ -220,6 +224,10 @@ export const globalApiLimiter = createDistributedRateLimiter({
   max: 1000, // Balanced production ceiling per IP
   failurePolicy: 'degraded-pass',
   skip: (req) => {
+    // Allow whitelisted / trusted IPs
+    const ip = extractClientIp(req);
+    if (whitelistedIpsCache.has(ip)) return true;
+
     // Only skip rate limiting for cryptographically verified administrative tokens
     const auth = req.headers.authorization;
     if (auth && auth.startsWith('Bearer ')) {
@@ -239,6 +247,11 @@ export const globalApiLimiter = createDistributedRateLimiter({
   message: {
     success: false,
     message: 'Rate limit exceeded: Too many requests from this IP address. Please try again later.'
+  },
+  handler: (req: Request, res: Response, _next: NextFunction, options: any) => {
+    const ip = extractClientIp(req);
+    recordRateLimitHit(ip, req.originalUrl || req.path || '/', String(req.headers['user-agent'] || ''), 'rl:global:');
+    res.status(options.statusCode || 429).json(options.message);
   }
 });
 
@@ -338,5 +351,208 @@ export const sanitizeInputs = (req: Request, _res: Response, next: NextFunction)
     sanitizeObject(req.params);
   }
   next();
+};
+
+// ============================================================================
+// IP Security Rules Cache, Live 429 Tracker & Admin Block/Unblock Controls
+// ============================================================================
+
+export interface RateLimitHitRecord {
+  ip: string;
+  count: number;
+  lastPath: string;
+  lastUserAgent: string;
+  lastLimiter: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+
+const MAX_TRACKED_IPS = 150;
+const RULE_SYNC_INTERVAL_MS = 30_000;
+const blockedIpsCache = new Map<string, { reason: string; expiresAt: number | null }>();
+const whitelistedIpsCache = new Set<string>();
+const recentRateLimitHits = new Map<string, RateLimitHitRecord>();
+let lastRuleSyncAt = 0;
+let isRuleSyncRunning = false;
+
+export const normalizeIp = (raw: string): string => {
+  const cleaned = String(raw || '').trim().split(',')[0].trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('::ffff:')) return cleaned.slice(7);
+  if (cleaned === '::1') return '127.0.0.1';
+  return cleaned;
+};
+
+export const extractClientIp = (req: Request): string => {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return normalizeIp(forwarded);
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return normalizeIp(realIp);
+  }
+  return normalizeIp(req.ip || req.socket?.remoteAddress || '');
+};
+
+export const recordRateLimitHit = (
+  ip: string,
+  path: string,
+  userAgent: string,
+  limiter: string
+): void => {
+  const normalized = normalizeIp(ip);
+  if (!normalized) return;
+  const nowIso = new Date().toISOString();
+  const existing = recentRateLimitHits.get(normalized);
+  if (existing) {
+    existing.count += 1;
+    existing.lastPath = path.slice(0, 180);
+    existing.lastUserAgent = userAgent.slice(0, 180);
+    existing.lastLimiter = limiter;
+    existing.lastSeenAt = nowIso;
+    recentRateLimitHits.delete(normalized);
+    recentRateLimitHits.set(normalized, existing);
+  } else {
+    if (recentRateLimitHits.size >= MAX_TRACKED_IPS) {
+      const oldestKey = recentRateLimitHits.keys().next().value;
+      if (oldestKey) recentRateLimitHits.delete(oldestKey);
+    }
+    recentRateLimitHits.set(normalized, {
+      ip: normalized,
+      count: 1,
+      lastPath: path.slice(0, 180),
+      lastUserAgent: userAgent.slice(0, 180),
+      lastLimiter: limiter,
+      firstSeenAt: nowIso,
+      lastSeenAt: nowIso
+    });
+  }
+};
+
+export const getRecentRateLimitHits = (): RateLimitHitRecord[] => {
+  return Array.from(recentRateLimitHits.values()).sort(
+    (a, b) => new Date(b.lastSeenAt).getTime() - new Date(a.lastSeenAt).getTime()
+  );
+};
+
+export const syncSecurityRulesCache = async (force = false): Promise<void> => {
+  const now = Date.now();
+  if (!force && (isRuleSyncRunning || now - lastRuleSyncAt < RULE_SYNC_INTERVAL_MS)) return;
+  isRuleSyncRunning = true;
+  try {
+    const docs: any[] = await SecurityRule.find({}).lean();
+    const nextBlocked = new Map<string, { reason: string; expiresAt: number | null }>();
+    const nextWhitelist = new Set<string>();
+    for (const doc of docs) {
+      const ip = normalizeIp(doc.ip);
+      if (!ip) continue;
+      if (doc.expiresAt && new Date(doc.expiresAt).getTime() <= now) {
+        continue;
+      }
+      if (doc.status === 'blocked') {
+        nextBlocked.set(ip, {
+          reason: doc.reason || 'Blocked by administrator',
+          expiresAt: doc.expiresAt ? new Date(doc.expiresAt).getTime() : null
+        });
+      } else if (doc.status === 'whitelisted') {
+        nextWhitelist.add(ip);
+      }
+    }
+    blockedIpsCache.clear();
+    nextBlocked.forEach((val, key) => blockedIpsCache.set(key, val));
+    whitelistedIpsCache.clear();
+    nextWhitelist.forEach((ip) => whitelistedIpsCache.add(ip));
+    lastRuleSyncAt = Date.now();
+  } catch (err) {
+    logger.warn({ err }, '[Security] Failed to sync IP security rules cache');
+  } finally {
+    isRuleSyncRunning = false;
+  }
+};
+
+export const clearIpRateLimit = async (rawIp: string): Promise<number> => {
+  const ip = normalizeIp(rawIp);
+  if (!ip) return 0;
+  recentRateLimitHits.delete(ip);
+  let deleted = 0;
+  if (isRedisReady()) {
+    try {
+      const client = getRedisClient();
+      if (client) {
+        const prefixes = ['rl:global:', 'rl:sensitive:', 'rl:payment:', 'rl:ai:', 'rl:verify-cert:'];
+        const candidates = [ip, `::ffff:${ip}`];
+        const keys: string[] = [];
+        for (const p of prefixes) {
+          for (const c of candidates) {
+            keys.push(`${p}${c}`);
+          }
+        }
+        if (keys.length > 0) {
+          const res = await client.del(keys);
+          deleted = Number(res) || 0;
+        }
+      }
+    } catch (err) {
+      logger.warn({ err, ip }, '[Security] Failed to clear Redis rate limit keys');
+    }
+  }
+  return deleted;
+};
+
+const isVerifiedAdminRequest = (req: Request): boolean => {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return false;
+  try {
+    const decoded = verifyAccessToken(auth.split(' ')[1]);
+    const role = String(decoded?.role || '').toUpperCase();
+    return ['SUPER_ADMIN', 'ADMIN', 'DIRECTOR'].includes(role);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Per-IP block gate mounted before API routes.
+ * Never blocks health checks, admin login, maintenance status, or verified admins.
+ */
+export const ipBlockGate = (req: Request, res: Response, next: NextFunction): void => {
+  void syncSecurityRulesCache(false);
+
+  const reqPath = req.path || '';
+  if (
+    reqPath.startsWith('/health') ||
+    reqPath === '/auth/admin-login' ||
+    reqPath === '/security/maintenance-status' ||
+    isVerifiedAdminRequest(req)
+  ) {
+    next();
+    return;
+  }
+
+  const ip = extractClientIp(req);
+  if (!ip || whitelistedIpsCache.has(ip)) {
+    next();
+    return;
+  }
+
+  const blockEntry = blockedIpsCache.get(ip);
+  if (!blockEntry) {
+    next();
+    return;
+  }
+
+  if (blockEntry.expiresAt && blockEntry.expiresAt <= Date.now()) {
+    blockedIpsCache.delete(ip);
+    next();
+    return;
+  }
+
+  recordRateLimitHit(ip, req.originalUrl || reqPath, String(req.headers['user-agent'] || ''), 'manual-block');
+  res.status(403).json({
+    success: false,
+    code: 'IP_BLOCKED',
+    message: 'Access from your IP address has been temporarily restricted by the administrator.'
+  });
 };
 

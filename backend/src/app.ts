@@ -10,7 +10,7 @@ import { env } from './config/env.js';
 import apiRoutes from './routes/apiRoutes.js';
 import { handleRazorpayWebhook } from './controllers/paymentController.js';
 import { notFound, errorHandler } from './middlewares/errorMiddleware.js';
-import { sanitizeInputs, globalApiLimiter } from './middlewares/securityMiddleware.js';
+import { sanitizeInputs, globalApiLimiter, ipBlockGate } from './middlewares/securityMiddleware.js';
 import { requestLogger } from './middlewares/loggerMiddleware.js';
 import { requestTimeout } from './middlewares/timeoutMiddleware.js';
 import {
@@ -338,9 +338,9 @@ app.use(
   })
 );
 
-// Mount Rate-Limited API Routes (supports both /api/v1 and /api)
-app.use('/api/v1', globalApiLimiter, apiRoutes);
-app.use('/api', globalApiLimiter, apiRoutes);
+// Mount Rate-Limited & IP-Block-Gated API Routes (supports both /api/v1 and /api)
+app.use('/api/v1', ipBlockGate, globalApiLimiter, apiRoutes);
+app.use('/api', ipBlockGate, globalApiLimiter, apiRoutes);
 
 // Candidate directories for static React frontend build (prefer unified build output in backend/public)
 const candidateFrontendDirs = [

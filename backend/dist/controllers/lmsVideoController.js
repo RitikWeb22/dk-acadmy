@@ -2394,18 +2394,28 @@ export const lmsVideoController = {
             const cId = String(course._id);
             const cSlug = String(course.slug || cId);
             const candidateCourseIds = Array.from(new Set([cId, cSlug, ...(course.id ? [String(course.id)] : [])]));
-            // Lecture points lookup
+            // Unified item points lookup (Lectures 40 pts + MCQs 10 pts)
             const lecturePointsMap = new Map();
             let maxScore = 0;
             let totalLectures = 0;
             const collectLectures = (lecs) => {
-                (lecs || []).forEach((l) => {
-                    const id = String(l.id || l._id || '');
+                (lecs || []).forEach((l, idx) => {
+                    const id = String(l.id || l._id || `fl-${idx + 1}`);
                     const pts = Math.max(1, Number(l.points) || 40);
                     if (id && !lecturePointsMap.has(id)) {
-                        lecturePointsMap.set(id, pts);
+                        lecturePointsMap.set(id, { pts, isLecture: true });
                         maxScore += pts;
                         totalLectures += 1;
+                    }
+                    if (Array.isArray(l.mcqs)) {
+                        l.mcqs.forEach((m, mIdx) => {
+                            const mid = String(m.id || `${id}-mcq-${mIdx}`);
+                            const mPts = Math.max(1, Number(m.points) || 10);
+                            if (mid && !lecturePointsMap.has(mid)) {
+                                lecturePointsMap.set(mid, { pts: mPts, isLecture: false });
+                                maxScore += mPts;
+                            }
+                        });
                     }
                 });
             };
@@ -2537,13 +2547,16 @@ export const lmsVideoController = {
                 let lastWatchedAt = null;
                 if (lecMap) {
                     lecMap.forEach((v, lecId) => {
-                        const pts = lecturePointsMap.get(lecId) ?? 40;
+                        const item = lecturePointsMap.get(lecId);
+                        if (!item)
+                            return; // Ignore stale/unknown IDs so score never exceeds maxScore
                         if (v.isCompleted) {
-                            completedLectures += 1;
-                            score += pts;
+                            if (item.isLecture)
+                                completedLectures += 1;
+                            score += item.pts;
                         }
                         else {
-                            score += Math.round((pts * v.pct) / 100);
+                            score += Math.round((item.pts * v.pct) / 100);
                         }
                         if (v.lastWatchedAt && (!lastWatchedAt || v.lastWatchedAt > lastWatchedAt)) {
                             lastWatchedAt = v.lastWatchedAt;
