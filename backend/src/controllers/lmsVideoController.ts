@@ -6,9 +6,19 @@ import { Course } from '../models/Course.js';
 import { WatchProgress } from '../models/WatchProgress.js';
 import { PlaybackSession } from '../models/PlaybackSession.js';
 import { User } from '../models/User.js';
+import { Order } from '../models/Order.js';
+import { Doubt } from '../models/Doubt.js';
+import { TestSubmission } from '../models/TestSubmission.js';
+import { LiveSession } from '../models/LiveSession.js';
+import { FreeLecture } from '../models/FreeLecture.js';
+import { CMSConfig } from '../models/CMS.js';
+import { Certificate } from '../models/Certificate.js';
+import { BatchAnnouncement } from '../models/BatchAnnouncement.js';
+import { broadcastAnnouncement } from '../sockets/socket.js';
 import { videoTranscodeService } from '../services/videoTranscodeService.js';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
 import { signHlsPlaybackToken, verifyHlsPlaybackToken } from '../utils/jwt.js';
@@ -70,11 +80,202 @@ export const watchProgressSchema = z.object({
   durationSeconds: z.number().min(0)
 });
 
+const toISTDateKey = (rawDate: any): string | null => {
+  if (!rawDate) return null;
+  const dt = new Date(rawDate);
+  if (Number.isNaN(dt.getTime())) return null;
+  // Shift by +5h30m (IST) before slicing YYYY-MM-DD
+  const istMs = dt.getTime() + 5.5 * 60 * 60 * 1000;
+  return new Date(istMs).toISOString().slice(0, 10);
+};
+
+const formatISTRangeLabel = (startKey: string, endKey: string): string => {
+  const s = new Date(`${startKey}T00:00:00Z`);
+  const e = new Date(`${endKey}T00:00:00Z`);
+  if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) return '';
+  const fmt = (d: Date) => d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  return `${fmt(s)} – ${fmt(e)}`;
+};
+
 export const lectureNotesSchema = z.object({
   courseId: z.string().min(1),
   lectureId: z.string().min(1),
   notes: z.string().max(50000, 'Notes exceed maximum length')
 });
+
+/**
+ * Checks whether a student has reached the required completion threshold for a course
+ * and immediately issues a permanent Certificate in MongoDB with that exact completion date.
+ * Uses $setOnInsert so `issuedAt` and `certificateId` NEVER change once issued.
+ */
+async function maybeIssueCertificateForStudent(params: {
+  userId: any;
+  studentName: string;
+  courseIdOrSlug: string;
+}): Promise<{ certificateId: string; issuedAt: string; newlyIssued: boolean } | null> {
+  try {
+    const { userId, studentName, courseIdOrSlug } = params;
+    const isOid = mongoose.Types.ObjectId.isValid(courseIdOrSlug);
+    const course: any = await Course.findOne(
+      isOid
+        ? { $or: [{ _id: courseIdOrSlug }, { slug: courseIdOrSlug }, { id: courseIdOrSlug }] }
+        : { $or: [{ slug: courseIdOrSlug }, { id: courseIdOrSlug }] }
+    )
+      .select('_id slug id title instructor leadFaculty curriculumSections curriculumSubjects certificateConfig')
+      .lean();
+
+    if (!course) return null;
+    const rawCert = course.certificateConfig || {};
+    if (rawCert.enabled === false) return null;
+
+    const cId = String(course._id);
+    const cSlug = String(course.slug || course.id || cId);
+
+    // If certificate already exists, return its permanent ID & original completion date untouched
+    // (Auto-upgrade any legacy slug-based ID like DKA-2026-FREE-XXXX to a proper unique crypto ID)
+    const existing: any = await Certificate.findOne({ userId, courseId: cId })
+      .select('certificateId issuedAt')
+      .lean();
+    if (existing) {
+      let validId = String(existing.certificateId || '').toUpperCase();
+      const isLegacySlugId = /^DKA-\d{4}-[A-Z0-9]{1,6}-[A-Z0-9]{4}$/.test(validId) || validId.includes('FREE');
+      if (isLegacySlugId) {
+        const certYear = new Date(existing.issuedAt || Date.now()).getFullYear();
+        const freshUniqueId = `DKA-${certYear}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        const updatedCert: any = await Certificate.findOneAndUpdate(
+          { _id: existing._id },
+          { $set: { certificateId: freshUniqueId } },
+          { new: true }
+        )
+          .select('certificateId')
+          .lean()
+          .catch(() => null);
+        if (updatedCert?.certificateId) validId = updatedCert.certificateId;
+      }
+      return {
+        certificateId: validId,
+        issuedAt: new Date(existing.issuedAt).toISOString(),
+        newlyIssued: false
+      };
+    }
+
+    // Collect lecture + MCQ weights so videos (40 pts) AND MCQs (10 pts) count identically to LMS
+    const lecturePoints = new Map<string, number>();
+    let totalPossible = 0;
+    const collect = (lecs: any[]) => {
+      (lecs || []).forEach((l: any) => {
+        const lid = String(l.id || l._id || '');
+        const pts = Math.max(1, Number(l.points) || 40);
+        if (lid && !lecturePoints.has(lid)) {
+          lecturePoints.set(lid, pts);
+          totalPossible += pts;
+        }
+        if (Array.isArray(l.mcqs)) {
+          l.mcqs.forEach((m: any, mIdx: number) => {
+            const mid = String(m.id || `${lid}-mcq-${mIdx}`);
+            const mPts = Math.max(1, Number(m.points) || 10);
+            if (mid && !lecturePoints.has(mid)) {
+              lecturePoints.set(mid, mPts);
+              totalPossible += mPts;
+            }
+          });
+        }
+      });
+    };
+    if (Array.isArray(course.curriculumSections) && course.curriculumSections.length > 0) {
+      course.curriculumSections.forEach((s: any) => collect(s.lectures));
+    } else if (Array.isArray(course.curriculumSubjects)) {
+      course.curriculumSubjects.forEach((subj: any) => {
+        (subj.units || []).forEach((u: any) => {
+          (u.chapters || []).forEach((ch: any) => collect(ch.lectures));
+        });
+      });
+    }
+    if (totalPossible <= 0) return null;
+
+    const candidateIds = Array.from(new Set([cId, cSlug, ...(course.id ? [String(course.id)] : [])]));
+    const progressRows = await WatchProgress.find({
+      studentId: userId,
+      courseId: { $in: candidateIds }
+    })
+      .select('lectureId percentageWatched isCompleted')
+      .lean();
+
+    const bestByLecture = new Map<string, { pct: number; done: boolean }>();
+    for (const wp of progressRows as any[]) {
+      const lid = String(wp.lectureId || '');
+      if (!lid) continue;
+      const pct = Math.max(0, Math.min(100, Number(wp.percentageWatched) || 0));
+      const done = Boolean(wp.isCompleted || pct >= 90);
+      const prev = bestByLecture.get(lid);
+      if (!prev || pct > prev.pct || (done && !prev.done)) {
+        bestByLecture.set(lid, { pct: done ? 100 : pct, done });
+      }
+    }
+
+    let score = 0;
+    bestByLecture.forEach((val, lid) => {
+      const pts = lecturePoints.get(lid);
+      if (pts === undefined) return;
+      score += val.done ? pts : Math.round((pts * val.pct) / 100);
+    });
+
+    const progressPercent = Math.min(100, Number(((score / totalPossible) * 100).toFixed(2)));
+    const minPct = Math.max(1, Math.min(100, Number(rawCert.minProgressPercent) || 100));
+    if (progressPercent < minPct) return null;
+
+    // Issue certificate immediately using today's exact completion timestamp
+    const certYear = new Date().getFullYear();
+    const uniqueHex = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const generatedId = `DKA-${certYear}-${uniqueHex}`;
+    const issuedAt = new Date();
+
+    let created: any = null;
+    try {
+      created = await Certificate.findOneAndUpdate(
+        { userId, courseId: cId },
+        {
+          $setOnInsert: {
+            certificateId: generatedId,
+            userId,
+            studentName: studentName || 'Student',
+            courseId: cId,
+            courseSlug: cSlug,
+            courseTitle: course.title || 'DK Academy Batch',
+            issuerName: String(rawCert.issuerName || course.leadFaculty?.name || course.instructor || 'Dharmendra Kumar (DK Sir)'),
+            issuerDesignation: String(rawCert.issuerDesignation || 'Founder & Director'),
+            issuedAt,
+            isRevoked: false
+          },
+          $set: {
+            progressPercent,
+            score,
+            maxScore: totalPossible
+          }
+        },
+        { upsert: true, new: true }
+      ).lean();
+    } catch (dupErr: any) {
+      if (dupErr?.code === 11000) {
+        created = await Certificate.findOne({ userId, courseId: cId })
+          .select('certificateId issuedAt')
+          .lean();
+      } else {
+        throw dupErr;
+      }
+    }
+
+    if (!created) return null;
+    return {
+      certificateId: created.certificateId,
+      issuedAt: new Date(created.issuedAt).toISOString(),
+      newlyIssued: created.certificateId === generatedId
+    };
+  } catch (err: any) {
+    logger.warn({ err: err?.message || err }, '[Certificate Auto-Issue Warning]');
+    return null;
+  }
+}
 
 
 export const lmsVideoController = {
@@ -761,9 +962,22 @@ export const lmsVideoController = {
           : { slug: courseId };
         const course = await Course.findOne(cQuery).lean().catch(() => null);
         if (course && Number(course.price) > 0 && !(course as any).isFree) {
-          const enrolled = (user.enrolledCourses || []).some(
+          let enrolled = (user.enrolledCourses || []).some(
             (cId: any) => String(cId) === courseId || String(cId) === String(course._id) || String(cId) === course.slug || String(cId) === 'all-access'
           );
+          if (!enrolled) {
+            const candidateIds = Array.from(new Set([courseId, String(course._id), String(course.slug || '')].filter(Boolean)));
+            const uEmail = String(user.email || '').trim().toLowerCase();
+            const paidOrder = await Order.findOne({
+              status: 'SUCCESS',
+              courseId: { $in: candidateIds },
+              $or: [{ userId: user._id }, ...(uEmail ? [{ studentEmail: uEmail }] : [])]
+            })
+              .select('_id')
+              .lean()
+              .catch(() => null);
+            enrolled = Boolean(paidOrder);
+          }
           const isFreeLec = (course.curriculumSections || []).some((sec: any) =>
             (sec.lectures || []).some((l: any) => l.id === lectureId && (l.isFreePreview || l.isFree || l.isPreview))
           );
@@ -788,6 +1002,7 @@ export const lmsVideoController = {
       const keepCompleted = Boolean(existingProgress?.isCompleted || isCompletedNow);
       const bestPercentage = Math.max(Number(existingProgress?.percentageWatched || 0), percentage);
       const now = new Date();
+      const todayKey = toISTDateKey(now) || now.toISOString().slice(0, 10);
 
       const progress = await WatchProgress.findOneAndUpdate(
         { studentId: user._id, courseId, lectureId },
@@ -801,12 +1016,34 @@ export const lmsVideoController = {
             lastWatchedAt: now,
             ...(isCompletedNow && !existingProgress?.completedAt ? { completedAt: now } : {})
           },
+          $addToSet: { activityDates: todayKey },
           $inc: { watchHistoryCount: 1 }
         },
         { upsert: true, returnDocument: 'after' }
       );
 
-      res.status(200).json({ success: true, data: progress });
+      // Immediately issue Certificate with today's exact completion date once threshold is crossed
+      let issuedCertificate: { certificateId: string; issuedAt: string; newlyIssued: boolean } | null = null;
+      if (keepCompleted) {
+        issuedCertificate = await maybeIssueCertificateForStudent({
+          userId: user._id,
+          studentName: user.name || 'Student',
+          courseIdOrSlug: courseId
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        data: progress,
+        ...(issuedCertificate
+          ? {
+              certificateUnlocked: true,
+              certificateId: issuedCertificate.certificateId,
+              certificateIssuedAt: issuedCertificate.issuedAt,
+              certificateNewlyIssued: issuedCertificate.newlyIssued
+            }
+          : {})
+      });
     } catch (error: any) {
       logger.error({ err: error?.message || error }, '[Progress Update Error]');
       res.status(500).json({ success: false, message: error.message });
@@ -1009,6 +1246,1829 @@ export const lmsVideoController = {
       });
     } catch (error: any) {
       res.status(500).json({ success: false, message: error.message || 'Failed to save lecture notes' });
+    }
+  },
+
+  // 10. Student Classroom Overview (Enrolled Courses, Real Progress, Notifications & Heatmap)
+  getClassroomOverview: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      if (!req.user?._id) {
+        res.status(401).json({ success: false, message: 'Authentication required' });
+        return;
+      }
+
+      const userId = req.user._id;
+      const userEmail = String(req.user.email || '').trim().toLowerCase();
+      const weekOffset = Math.max(0, Math.min(52, Number.parseInt(String(req.query.weekOffset || '0'), 10) || 0));
+
+      // 1. Fetch user's enrolled courses, successful orders, watch progress, doubts, test submissions & classroom settings in parallel
+      const [userDoc, orders, watchRecords, studentDoubts, testSubmissions, settingsDoc] = await Promise.all([
+        User.findById(userId).select('enrolledCourses name email createdAt').lean(),
+        Order.find({
+          status: 'SUCCESS',
+          $or: [
+            { userId },
+            ...(userEmail ? [{ studentEmail: userEmail }] : [])
+          ]
+        })
+          .sort({ createdAt: -1 })
+          .lean()
+          .catch(() => []),
+        WatchProgress.find({ studentId: userId })
+          .sort({ lastWatchedAt: -1 })
+          .lean()
+          .catch(() => []),
+        Doubt.find({
+          $or: [
+            { studentId: userId },
+            ...(userEmail ? [{ studentEmail: userEmail }] : [])
+          ]
+        })
+          .sort({ updatedAt: -1 })
+          .limit(30)
+          .lean()
+          .catch(() => []),
+        TestSubmission.find({
+          $or: [
+            { userId },
+            ...(userEmail ? [{ studentEmail: userEmail }] : [])
+          ]
+        })
+          .sort({ createdAt: -1 })
+          .limit(200)
+          .lean()
+          .catch(() => []),
+        CMSConfig.findOne({ key: 'classroom_settings' }).lean().catch(() => null)
+      ]);
+
+      // Build map of courseId -> earliest purchase date from real orders
+      const purchasedAtMap = new Map<string, Date>();
+      const candidateIds = new Set<string>();
+      const hasAllAccess = (userDoc?.enrolledCourses || []).some((c: any) => String(c) === 'all-access');
+
+      for (const c of (userDoc?.enrolledCourses || []) as any[]) {
+        const key = typeof c === 'string' ? c.trim() : String(c?.courseId || c?.id || c?._id || '').trim();
+        if (key && key !== 'all-access') candidateIds.add(key);
+      }
+
+      for (const order of orders as any[]) {
+        const cid = String(order.courseId || '').trim();
+        if (cid && cid !== 'general' && cid !== 'all-access') {
+          candidateIds.add(cid);
+          const existing = purchasedAtMap.get(cid);
+          const orderDate = order.createdAt ? new Date(order.createdAt) : new Date();
+          if (!existing || orderDate < existing) {
+            purchasedAtMap.set(cid, orderDate);
+          }
+        }
+      }
+
+      // Resolve courses from MongoDB
+      const idArray = Array.from(candidateIds);
+      const objectIds = idArray.filter((id) => mongoose.Types.ObjectId.isValid(id));
+      let courseDocs: any[] = [];
+      if (hasAllAccess) {
+        courseDocs = await Course.find({ status: { $nin: ['draft', 'archived'] } })
+          .sort({ createdAt: -1 })
+          .lean();
+      } else if (idArray.length > 0) {
+        courseDocs = await Course.find({
+          $or: [
+            ...(objectIds.length > 0 ? [{ _id: { $in: objectIds } }] : []),
+            { slug: { $in: idArray } },
+            { id: { $in: idArray } }
+          ]
+        })
+          .sort({ createdAt: -1 })
+          .lean();
+      }
+
+      // Group watch progress by courseId/slug/id
+      const progressByCourse = new Map<string, any[]>();
+      for (const wp of watchRecords as any[]) {
+        const key = String(wp.courseId || '').trim();
+        if (!key) continue;
+        if (!progressByCourse.has(key)) progressByCourse.set(key, []);
+        progressByCourse.get(key)!.push(wp);
+      }
+
+      const enrolledCourses = courseDocs.map((course: any) => {
+        const cId = String(course._id);
+        const cSlug = String(course.slug || course.id || cId);
+        const cLegacyId = course.id ? String(course.id) : '';
+
+        // Build unified Video (40 pts) + MCQ (10 pts) points map so Classroom matches Batch Dashboard & LMS 1:1
+        const itemPointsMap = new Map<string, number>();
+        let totalPossiblePoints = 0;
+        let totalLectures = 0;
+        const collectItems = (lecs: any[]) => {
+          (lecs || []).forEach((l: any) => {
+            const lid = String(l.id || l._id || '');
+            const lPts = Math.max(1, Number(l.points) || 40);
+            if (lid && !itemPointsMap.has(lid)) {
+              itemPointsMap.set(lid, lPts);
+              totalPossiblePoints += lPts;
+              totalLectures += 1;
+            }
+            if (Array.isArray(l.mcqs)) {
+              l.mcqs.forEach((m: any, mIdx: number) => {
+                const mid = String(m.id || `${lid}-mcq-${mIdx}`);
+                const mPts = Math.max(1, Number(m.points) || 10);
+                if (mid && !itemPointsMap.has(mid)) {
+                  itemPointsMap.set(mid, mPts);
+                  totalPossiblePoints += mPts;
+                }
+              });
+            }
+          });
+        };
+        if (Array.isArray(course.curriculumSections) && course.curriculumSections.length > 0) {
+          course.curriculumSections.forEach((sec: any) => collectItems(sec.lectures));
+        } else if (Array.isArray(course.curriculumSubjects) && course.curriculumSubjects.length > 0) {
+          course.curriculumSubjects.forEach((subj: any) => {
+            (subj.units || []).forEach((u: any) => {
+              (u.chapters || []).forEach((ch: any) => collectItems(ch.lectures));
+            });
+          });
+        }
+
+        // Gather all matching WatchProgress records for this course
+        const matchedProgress = [
+          ...(progressByCourse.get(cId) || []),
+          ...(cSlug !== cId ? progressByCourse.get(cSlug) || [] : []),
+          ...(cLegacyId && cLegacyId !== cId && cLegacyId !== cSlug ? progressByCourse.get(cLegacyId) || [] : [])
+        ];
+
+        const bestByItem = new Map<string, { pct: number; done: boolean }>();
+        let lastLectureId = '';
+        let lastWatchedAt: Date | null = null;
+
+        for (const wp of matchedProgress) {
+          const itemKey = String(wp.lectureId || '');
+          if (!itemKey || !itemPointsMap.has(itemKey)) continue;
+          const pct = Math.max(0, Math.min(100, Number(wp.percentageWatched) || 0));
+          const done = Boolean(wp.isCompleted || pct >= 90);
+          const prev = bestByItem.get(itemKey);
+          if (!prev || pct > prev.pct || (done && !prev.done)) {
+            bestByItem.set(itemKey, { pct: done ? 100 : pct, done });
+          }
+          const wpDate = wp.lastWatchedAt ? new Date(wp.lastWatchedAt) : null;
+          if (wpDate && (!lastWatchedAt || wpDate > lastWatchedAt)) {
+            lastWatchedAt = wpDate;
+            lastLectureId = itemKey;
+          }
+        }
+
+        let completedLectures = 0;
+        let earnedPoints = 0;
+        bestByItem.forEach((val, itemKey) => {
+          const pts = itemPointsMap.get(itemKey) || 0;
+          if (val.done) {
+            earnedPoints += pts;
+            if (pts >= 20) completedLectures += 1;
+          } else {
+            earnedPoints += Math.round((pts * val.pct) / 100);
+          }
+        });
+
+        const effectiveTotal = totalLectures;
+        const progressPercent =
+          totalPossiblePoints > 0 ? Math.min(100, Number(((earnedPoints / totalPossiblePoints) * 100).toFixed(2))) : 0;
+
+        const purchasedAt =
+          purchasedAtMap.get(cId) ||
+          purchasedAtMap.get(cSlug) ||
+          (cLegacyId ? purchasedAtMap.get(cLegacyId) : undefined) ||
+          (userDoc?.createdAt ? new Date(userDoc.createdAt) : new Date());
+
+        return {
+          id: cId,
+          slug: cSlug,
+          title: course.title || 'DK Academy Course',
+          coverImage: course.coverImage || '/img/dk-results-banner.jpeg',
+          category: course.category || 'JEE Main & Advanced',
+          instructor: course.leadFaculty?.name || course.instructor || 'DK Sir',
+          purchasedAt: purchasedAt.toISOString(),
+          totalLectures: effectiveTotal,
+          completedLectures,
+          progressPercent,
+          lastLectureId,
+          lastWatchedAt: lastWatchedAt ? lastWatchedAt.toISOString() : null,
+          learnUrl: lastLectureId
+            ? `/lms/course/${cSlug}?lecture=${encodeURIComponent(lastLectureId)}`
+            : `/lms/course/${cSlug}`
+        };
+      });
+
+      // Also include any FreeLecture tracks the student enrolled in OR actively watched
+      const resolvedCourseAliases = new Set<string>();
+      for (const c of courseDocs as any[]) {
+        resolvedCourseAliases.add(String(c._id));
+        if (c.slug) resolvedCourseAliases.add(String(c.slug));
+        if (c.id) resolvedCourseAliases.add(String(c.id));
+      }
+
+      const freeCandidateIds = new Set<string>();
+      candidateIds.forEach((cid) => {
+        if (!resolvedCourseAliases.has(cid)) freeCandidateIds.add(cid);
+      });
+      for (const wp of watchRecords as any[]) {
+        const wcid = String(wp.courseId || '').trim();
+        if (wcid && !resolvedCourseAliases.has(wcid)) freeCandidateIds.add(wcid);
+      }
+
+      if (freeCandidateIds.size > 0) {
+        const freeLecturesMatched: any[] = await FreeLecture.find({
+          trackId: { $in: Array.from(freeCandidateIds) },
+          status: 'Published'
+        })
+          .sort({ order: 1, createdAt: 1 })
+          .lean()
+          .catch(() => []);
+
+        const groupedFree = new Map<string, any[]>();
+        for (const fl of freeLecturesMatched) {
+          const tid = String(fl.trackId || '').trim();
+          if (!tid) continue;
+          if (!groupedFree.has(tid)) groupedFree.set(tid, []);
+          groupedFree.get(tid)!.push(fl);
+        }
+
+        groupedFree.forEach((lecs, tid) => {
+          const first = lecs[0];
+          const itemPointsMap = new Map<string, number>();
+          let totalPossiblePoints = 0;
+          lecs.forEach((fl: any, idx: number) => {
+            const lid = String(fl.id || fl._id || `fl-${idx + 1}`);
+            const lPts = Math.max(1, Number(fl.points) || 40);
+            if (lid && !itemPointsMap.has(lid)) {
+              itemPointsMap.set(lid, lPts);
+              totalPossiblePoints += lPts;
+            }
+            if (Array.isArray(fl.mcqs)) {
+              fl.mcqs.forEach((m: any, mIdx: number) => {
+                const mid = String(m.id || `${lid}-mcq-${mIdx}`);
+                const mPts = Math.max(1, Number(m.points) || 10);
+                if (mid && !itemPointsMap.has(mid)) {
+                  itemPointsMap.set(mid, mPts);
+                  totalPossiblePoints += mPts;
+                }
+              });
+            }
+          });
+
+          const matchedProgress = progressByCourse.get(tid) || [];
+          const bestByItem = new Map<string, { pct: number; done: boolean }>();
+          let lastLectureId = '';
+          let lastWatchedAt: Date | null = null;
+
+          for (const wp of matchedProgress) {
+            const itemKey = String(wp.lectureId || '');
+            if (!itemKey || !itemPointsMap.has(itemKey)) continue;
+            const pct = Math.max(0, Math.min(100, Number(wp.percentageWatched) || 0));
+            const done = Boolean(wp.isCompleted || pct >= 90);
+            const prev = bestByItem.get(itemKey);
+            if (!prev || pct > prev.pct || (done && !prev.done)) {
+              bestByItem.set(itemKey, { pct: done ? 100 : pct, done });
+            }
+            const wpDate = wp.lastWatchedAt ? new Date(wp.lastWatchedAt) : null;
+            if (wpDate && (!lastWatchedAt || wpDate > lastWatchedAt)) {
+              lastWatchedAt = wpDate;
+              lastLectureId = itemKey;
+            }
+          }
+
+          let completedLectures = 0;
+          let earnedPoints = 0;
+          bestByItem.forEach((val, itemKey) => {
+            const pts = itemPointsMap.get(itemKey) || 0;
+            if (val.done) {
+              earnedPoints += pts;
+              if (pts >= 20) completedLectures += 1;
+            } else {
+              earnedPoints += Math.round((pts * val.pct) / 100);
+            }
+          });
+
+          const effectiveTotal = lecs.length;
+          const progressPercent =
+            totalPossiblePoints > 0 ? Math.min(100, Number(((earnedPoints / totalPossiblePoints) * 100).toFixed(2))) : 0;
+
+          enrolledCourses.push({
+            id: tid,
+            slug: tid,
+            title: first.trackTitle || first.title || 'Free Lecture Series',
+            coverImage: first.thumbnailUrl || '/img/dk-sir-real.jpg',
+            category: first.subject ? `${first.subject} · Free Series` : 'Free Lectures',
+            instructor: first.facultyName || 'Dharmendra Kumar (DK Sir)',
+            purchasedAt: (lastWatchedAt || first.createdAt || userDoc?.createdAt || new Date()).toISOString(),
+            totalLectures: effectiveTotal,
+            completedLectures,
+            progressPercent,
+            lastLectureId,
+            lastWatchedAt: lastWatchedAt ? lastWatchedAt.toISOString() : null,
+            learnUrl: lastLectureId
+              ? `/lms/course/${encodeURIComponent(tid)}?lesson=${encodeURIComponent(lastLectureId)}&from=classroom`
+              : `/lms/course/${encodeURIComponent(tid)}?from=classroom`
+          });
+        });
+      }
+
+      // 2. Build real Notifications (live sessions + course announcements + answered doubts + order confirmations)
+      const courseSlugsAndIds = enrolledCourses.flatMap((c) => [c.id, c.slug]);
+      const [liveSessions, batchAnnouncements] = await Promise.all([
+        courseSlugsAndIds.length > 0
+          ? LiveSession.find({
+              status: 'LIVE',
+              $or: [
+                { courseId: { $in: courseSlugsAndIds } },
+                { courseSlug: { $in: courseSlugsAndIds } },
+                { batchId: { $in: courseSlugsAndIds } }
+              ]
+            })
+              .sort({ startedAt: -1 })
+              .limit(5)
+              .lean()
+              .catch(() => [])
+          : Promise.resolve([]),
+        BatchAnnouncement.find({
+          courseId: { $in: ['all', ...courseSlugsAndIds] }
+        })
+          .sort({ createdAt: -1 })
+          .limit(10)
+          .lean()
+          .catch(() => [])
+      ]);
+
+      const notifications: Array<{
+        id: string;
+        type: 'live' | 'announcement' | 'doubt' | 'enrollment';
+        title: string;
+        message: string;
+        timestamp: string;
+        link?: string;
+      }> = [];
+
+      for (const ba of batchAnnouncements as any[]) {
+        notifications.push({
+          id: `ann-${ba._id}`,
+          type: 'announcement',
+          title: ba.title || 'Course Announcement',
+          message: ba.message || '',
+          timestamp: new Date(ba.createdAt || Date.now()).toISOString(),
+          link: ba.courseId && ba.courseId !== 'all' ? `/classroom/batch/${encodeURIComponent(ba.courseId)}` : '/classroom'
+        });
+      }
+
+      for (const ls of liveSessions as any[]) {
+        notifications.push({
+          id: `live-${ls._id}`,
+          type: 'live',
+          title: 'Live Class In Progress',
+          message: `${ls.title} by ${ls.teacherName || 'DK Sir'}`,
+          timestamp: (ls.startedAt || ls.createdAt || new Date()).toISOString(),
+          link: ls.courseSlug ? `/lms/course/${ls.courseSlug}` : '/dashboard'
+        });
+      }
+
+      for (const d of studentDoubts as any[]) {
+        if (d.status === 'ANSWERED' && d.answer?.answerText) {
+          notifications.push({
+            id: `doubt-${d._id}`,
+            type: 'doubt',
+            title: 'Your doubt was answered:',
+            message: `${d.answer.adminName || 'Faculty'} replied to "${String(d.doubtTitle || d.question || '').slice(0, 60)}"`,
+            timestamp: new Date(d.answer.answeredAt || d.updatedAt || Date.now()).toISOString(),
+            link: '/dashboard?tab=support'
+          });
+        }
+      }
+
+      for (const ord of (orders as any[]).slice(0, 5)) {
+        notifications.push({
+          id: `order-${ord._id}`,
+          type: 'enrollment',
+          title: 'Enrollment Confirmed',
+          message: `You now have access to ${ord.courseTitle || 'your batch'}.`,
+          timestamp: new Date(ord.createdAt || Date.now()).toISOString(),
+          link: ord.courseId ? `/lms/course/${ord.courseId}` : '/classroom'
+        });
+      }
+
+      notifications.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+      // 3. Build real, deduplicated IST Daily Activity Heatmap (12 cols x 7 rows = 84 days window)
+      const seenEventDay = new Set<string>();
+      const activityByDay = new Map<string, number>();
+      const addUniqueActivity = (eventId: string, key: string | null) => {
+        if (!key) return;
+        const dedupeKey = `${eventId}::${key}`;
+        if (seenEventDay.has(dedupeKey)) return;
+        seenEventDay.add(dedupeKey);
+        activityByDay.set(key, (activityByDay.get(key) || 0) + 1);
+      };
+
+      for (const wp of watchRecords as any[]) {
+        const lid = String(wp.lectureId || wp._id || '');
+        const recordedDates: string[] = Array.isArray(wp.activityDates) ? wp.activityDates : [];
+        if (recordedDates.length > 0) {
+          for (const dk of recordedDates) addUniqueActivity(`w:${lid}`, String(dk));
+        } else {
+          addUniqueActivity(`w:${lid}`, toISTDateKey(wp.lastWatchedAt || wp.completedAt));
+        }
+      }
+      for (const ts of testSubmissions as any[]) {
+        addUniqueActivity(`t:${String(ts._id || '')}`, toISTDateKey(ts.createdAt || ts.submittedAt));
+      }
+      for (const d of studentDoubts as any[]) {
+        addUniqueActivity(`d:${String(d._id || '')}`, toISTDateKey(d.createdAt));
+      }
+
+      let totalActivities = 0;
+      activityByDay.forEach((count) => {
+        totalActivities += count;
+      });
+
+      // Calculate real consecutive study streak ending today (or yesterday) in IST
+      const todayKey = toISTDateKey(new Date()) || new Date().toISOString().slice(0, 10);
+      const shiftDayKey = (baseKey: string, deltaDays: number): string => {
+        const dt = new Date(`${baseKey}T00:00:00Z`);
+        dt.setUTCDate(dt.getUTCDate() + deltaDays);
+        return dt.toISOString().slice(0, 10);
+      };
+      let currentStreak = 0;
+      let cursorKey = activityByDay.has(todayKey) ? todayKey : shiftDayKey(todayKey, -1);
+      while (activityByDay.has(cursorKey) && (activityByDay.get(cursorKey) || 0) > 0) {
+        currentStreak += 1;
+        cursorKey = shiftDayKey(cursorKey, -1);
+      }
+
+      const WINDOW_DAYS = 84; // 12 weeks x 7 days
+      const endKey = shiftDayKey(todayKey, -(weekOffset * 28));
+      const days: Array<{ date: string; count: number; level: 0 | 1 | 2 | 3 | 4 }> = [];
+      for (let i = WINDOW_DAYS - 1; i >= 0; i--) {
+        const key = shiftDayKey(endKey, -i);
+        const count = activityByDay.get(key) || 0;
+        const level: 0 | 1 | 2 | 3 | 4 =
+          count === 0 ? 0 : count === 1 ? 1 : count <= 3 ? 2 : count <= 6 ? 3 : 4;
+        days.push({ date: key, count, level });
+      }
+      const dateRangeLabel = days.length > 0 ? formatISTRangeLabel(days[0].date, days[days.length - 1].date) : '';
+
+      const rawSettings: any = (settingsDoc as any)?.data || {};
+      res.status(200).json({
+        success: true,
+        data: {
+          enrolledCourses,
+          hasEnrollments: enrolledCourses.length > 0,
+          settings: {
+            overviewVideoUrl: String(rawSettings.overviewVideoUrl || '').trim(),
+            enableLeaderboard: rawSettings.enableLeaderboard !== false,
+            enableHeatmap: rawSettings.enableHeatmap !== false
+          },
+          notifications: notifications.slice(0, 15),
+          heatmap: {
+            totalActivities,
+            activeDays: activityByDay.size,
+            currentStreak,
+            dateRangeLabel,
+            weekOffset,
+            days
+          }
+        }
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Classroom Overview Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to load classroom overview' });
+    }
+  },
+
+  // 11. Batch Overview Dashboard (Modules, Sub-Modules, Score, Announcements & Real Leaderboard)
+  getBatchDashboard: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      if (!req.user?._id) {
+        res.status(401).json({ success: false, message: 'Authentication required' });
+        return;
+      }
+
+      const courseIdParam = String(req.params.courseId || '').trim();
+      if (!courseIdParam) {
+        res.status(400).json({ success: false, message: 'Course ID is required' });
+        return;
+      }
+
+      const isOid = mongoose.Types.ObjectId.isValid(courseIdParam);
+      let course: any = await Course.findOne(
+        isOid
+          ? { $or: [{ _id: courseIdParam }, { slug: courseIdParam }, { id: courseIdParam }] }
+          : { $or: [{ slug: courseIdParam }, { id: courseIdParam }] }
+      ).lean();
+
+      // Fallback: resolve Free Lecture track (e.g. /classroom/batch/free-math-coordinate-geometry)
+      if (!course) {
+        const freeLectures: any[] = await FreeLecture.find({
+          $or: [{ trackId: courseIdParam }, { id: courseIdParam }],
+          status: 'Published'
+        })
+          .sort({ order: 1, createdAt: 1 })
+          .lean()
+          .catch(() => []);
+
+        if (freeLectures.length > 0) {
+          const first = freeLectures[0];
+          const resolvedTrackId = String(first.trackId || courseIdParam);
+          course = {
+            _id: resolvedTrackId,
+            id: resolvedTrackId,
+            slug: resolvedTrackId,
+            title: first.trackTitle || first.title || 'Free Lecture Series',
+            category: first.subject ? `${first.subject} · Free Series` : 'Free Lectures',
+            instructor: first.facultyName || 'Dharmendra Kumar (DK Sir)',
+            price: 0,
+            isFree: true,
+            coverImage: first.thumbnailUrl || '/img/dk-sir-real.jpg',
+            curriculumSections: [
+              {
+                id: `track-${resolvedTrackId}`,
+                title: first.trackTitle || 'All Video Lectures',
+                description: first.description || 'Complete free lecture series with practice sheets.',
+                lectures: freeLectures.map((fl: any, idx: number) => ({
+                  id: String(fl.id || fl._id || `fl-${idx + 1}`),
+                  title: String(fl.title || `Lecture ${idx + 1}`),
+                  duration: String(fl.duration || '45 min'),
+                  points: Math.max(1, Number(fl.points) || 40),
+                  mcqs: Array.isArray(fl.mcqs) ? fl.mcqs : []
+                }))
+              }
+            ]
+          };
+        }
+      }
+
+      if (!course) {
+        res.status(404).json({ success: false, message: 'Course not found' });
+        return;
+      }
+
+      const userId = req.user._id;
+      const roleUpper = String(req.user.role || '').toUpperCase();
+      const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER', 'FACULTY', 'DIRECTOR'].includes(roleUpper);
+      const cId = String(course._id);
+      const cSlug = String(course.slug || course.id || cId);
+      const candidateCourseIds = Array.from(new Set([cId, cSlug, ...(course.id ? [String(course.id)] : [])]));
+
+      // Verify enrollment via User.enrolledCourses OR successful Order (unless free or staff)
+      const isFreeCourse = Number(course.price) === 0 || course.isFree === true;
+      const userEmail = String(req.user.email || '').trim().toLowerCase();
+      if (!isStaff && !isFreeCourse) {
+        const enrolled: any[] = Array.isArray(req.user.enrolledCourses) ? req.user.enrolledCourses : [];
+        let hasAccess = enrolled.some((c: any) => {
+          const idVal = typeof c === 'string' ? c : c?.courseId || c?.id || c?._id || String(c);
+          return idVal === 'all-access' || candidateCourseIds.includes(String(idVal));
+        });
+        if (!hasAccess) {
+          const paidOrder = await Order.findOne({
+            status: 'SUCCESS',
+            courseId: { $in: candidateCourseIds },
+            $or: [
+              { userId },
+              ...(userEmail ? [{ studentEmail: userEmail }] : [])
+            ]
+          })
+            .select('_id')
+            .lean()
+            .catch(() => null);
+          hasAccess = Boolean(paidOrder);
+        }
+        if (!hasAccess) {
+          res.status(403).json({ success: false, message: 'Please enroll in this batch to open its dashboard.' });
+          return;
+        }
+      }
+
+      // Fetch ALL enrolled students (User.enrolledCourses + SUCCESS Orders), WatchProgress, LiveSessions, and Settings
+      const [allProgress, liveSessions, enrolledUsersDirect, paidOrders, settingsDoc] = await Promise.all([
+        WatchProgress.find({ courseId: { $in: candidateCourseIds } })
+          .select('studentId lectureId percentageWatched isCompleted lastWatchedAt')
+          .lean()
+          .catch(() => []),
+        LiveSession.find({
+          $or: [
+            { courseId: { $in: candidateCourseIds } },
+            { courseSlug: { $in: candidateCourseIds } },
+            { batchId: { $in: candidateCourseIds } }
+          ]
+        })
+          .sort({ startedAt: -1, createdAt: -1 })
+          .limit(10)
+          .lean()
+          .catch(() => []),
+        User.find({
+          role: 'STUDENT',
+          $or: [
+            { enrolledCourses: { $in: candidateCourseIds } },
+            { 'enrolledCourses.courseId': { $in: candidateCourseIds } },
+            { 'enrolledCourses.id': { $in: candidateCourseIds } },
+            { enrolledCourses: 'all-access' }
+          ]
+        })
+          .select('name avatarUrl studentId')
+          .lean()
+          .catch(() => []),
+        Order.find({
+          status: 'SUCCESS',
+          courseId: { $in: candidateCourseIds }
+        })
+          .select('userId studentName studentEmail createdAt')
+          .lean()
+          .catch(() => []),
+        CMSConfig.findOne({ key: 'classroom_settings' }).lean().catch(() => null)
+      ]);
+
+      // Normalize modules (from curriculumSections or curriculumSubjects) including MCQs
+      const rawModules: Array<{
+        id: string;
+        title: string;
+        description: string;
+        lectures: Array<{
+          id: string;
+          title: string;
+          duration: string;
+          points: number;
+          mcqs: Array<{ id: string; points: number }>;
+        }>;
+      }> = [];
+
+      const mapMcqList = (l: any, lecId: string): Array<{ id: string; points: number }> => {
+        if (!Array.isArray(l?.mcqs)) return [];
+        return l.mcqs.map((m: any, mIdx: number) => ({
+          id: String(m.id || `${lecId}-mcq-${mIdx}`),
+          points: Math.max(1, Number(m.points) || 10)
+        }));
+      };
+
+      if (Array.isArray(course.curriculumSections) && course.curriculumSections.length > 0) {
+        course.curriculumSections.forEach((sec: any, idx: number) => {
+          rawModules.push({
+            id: String(sec.id || `mod-${idx + 1}`),
+            title: String(sec.title || `Module ${idx + 1}`),
+            description: String(sec.description || ''),
+            lectures: (Array.isArray(sec.lectures) ? sec.lectures : []).map((l: any, lIdx: number) => {
+              const lid = String(l.id || `lec-${idx + 1}-${lIdx + 1}`);
+              return {
+                id: lid,
+                title: String(l.title || `Lecture ${lIdx + 1}`),
+                duration: String(l.duration || '45 min'),
+                points: Math.max(1, Number(l.points) || 40),
+                mcqs: mapMcqList(l, lid)
+              };
+            })
+          });
+        });
+      } else if (Array.isArray(course.curriculumSubjects) && course.curriculumSubjects.length > 0) {
+        course.curriculumSubjects.forEach((subj: any, sIdx: number) => {
+          (subj.units || []).forEach((u: any, uIdx: number) => {
+            (u.chapters || []).forEach((ch: any, cIdx: number) => {
+              rawModules.push({
+                id: String(ch.id || `mod-${sIdx}-${uIdx}-${cIdx}`),
+                title: String(ch.title || u.title || `${subj.name || 'Module'} ${cIdx + 1}`),
+                description: String(ch.description || u.description || ''),
+                lectures: (Array.isArray(ch.lectures) ? ch.lectures : []).map((l: any, lIdx: number) => {
+                  const lid = String(l.id || `lec-${sIdx}-${uIdx}-${cIdx}-${lIdx}`);
+                  return {
+                    id: lid,
+                    title: String(l.title || `Lecture ${lIdx + 1}`),
+                    duration: String(l.duration || '45 min'),
+                    points: Math.max(1, Number(l.points) || 40),
+                    mcqs: mapMcqList(l, lid)
+                  };
+                })
+              });
+            });
+          });
+        });
+      }
+
+      // Build unified lecture + MCQ points lookup (exact match with CourseLmsPage!)
+      const lecturePointsMap = new Map<string, number>();
+      rawModules.forEach((m) => {
+        m.lectures.forEach((l) => {
+          lecturePointsMap.set(l.id, l.points);
+          l.mcqs.forEach((mcq) => lecturePointsMap.set(mcq.id, mcq.points));
+        });
+      });
+
+      // Build current student's per-lecture progress map + weighted score per student
+      const myProgressMap = new Map<string, { pct: number; isCompleted: boolean }>();
+      const bestByStudentLecture = new Map<string, Map<string, { pct: number; isCompleted: boolean }>>();
+
+      for (const wp of allProgress as any[]) {
+        const sid = String(wp.studentId || '');
+        const lecId = String(wp.lectureId || '');
+        if (!sid || !lecId) continue;
+        const pct = Math.max(0, Math.min(100, Number(wp.percentageWatched) || 0));
+        const done = Boolean(wp.isCompleted || pct >= 90);
+
+        if (sid === String(userId)) {
+          const prev = myProgressMap.get(lecId);
+          if (!prev || pct > prev.pct || done) {
+            myProgressMap.set(lecId, { pct: done ? 100 : pct, isCompleted: done });
+          }
+        }
+
+        if (!bestByStudentLecture.has(sid)) bestByStudentLecture.set(sid, new Map());
+        const lecMap = bestByStudentLecture.get(sid)!;
+        const prev = lecMap.get(lecId);
+        if (!prev || pct > prev.pct || (done && !prev.isCompleted)) {
+          lecMap.set(lecId, { pct: done ? 100 : pct, isCompleted: done });
+        }
+      }
+
+      // Compute weighted score per student strictly over existing course lectures & MCQs (no ghost points!)
+      const scoreByStudent = new Map<string, number>();
+      bestByStudentLecture.forEach((lecMap, sid) => {
+        let total = 0;
+        lecMap.forEach((val, itemId) => {
+          const maxPts = lecturePointsMap.get(itemId);
+          if (maxPts === undefined) return; // Ignore deleted/stale IDs!
+          total += val.isCompleted ? maxPts : Math.round((maxPts * val.pct) / 100);
+        });
+        scoreByStudent.set(sid, total);
+      });
+
+      // Build unified profile map of all enrolled students (User + Order + Progress)
+      const userMap = new Map<string, { name: string; avatar?: string; studentId?: string }>();
+      for (const u of enrolledUsersDirect as any[]) {
+        const sid = String(u._id);
+        userMap.set(sid, {
+          name: u.name || 'Student',
+          avatar: u.avatarUrl || '',
+          studentId: u.studentId || ''
+        });
+        if (!scoreByStudent.has(sid)) scoreByStudent.set(sid, 0);
+      }
+
+      const extraUserIds = new Set<string>();
+      for (const ord of paidOrders as any[]) {
+        if (ord.userId) {
+          const oid = String(ord.userId);
+          if (!scoreByStudent.has(oid)) scoreByStudent.set(oid, 0);
+          if (!userMap.has(oid) && mongoose.Types.ObjectId.isValid(oid)) extraUserIds.add(oid);
+          else if (!userMap.has(oid) && ord.studentName) {
+            userMap.set(oid, { name: ord.studentName, avatar: '' });
+          }
+        }
+      }
+
+      scoreByStudent.forEach((_pts, sid) => {
+        if (!userMap.has(sid) && mongoose.Types.ObjectId.isValid(sid)) extraUserIds.add(sid);
+      });
+
+      if (extraUserIds.size > 0) {
+        const extraDocs = await User.find({ _id: { $in: Array.from(extraUserIds) } })
+          .select('name avatarUrl studentId')
+          .lean()
+          .catch(() => []);
+        for (const u of extraDocs as any[]) {
+          userMap.set(String(u._id), {
+            name: u.name || 'Student',
+            avatar: u.avatarUrl || '',
+            studentId: u.studentId || ''
+          });
+        }
+      }
+
+      let totalLectures = 0;
+      let completedLectures = 0;
+      let completedModules = 0;
+      let totalMcqs = 0;
+      let solvedMcqs = 0;
+      let totalPossiblePoints = 0;
+      let myScore = 0;
+
+      const modules = rawModules.map((mod) => {
+        const lecs = mod.lectures.map((lec) => {
+          totalLectures += 1;
+          totalPossiblePoints += lec.points;
+          const prog = myProgressMap.get(lec.id);
+          const isCompleted = Boolean(prog?.isCompleted);
+          const pct = prog?.pct || 0;
+          let earnedLecturePts = 0;
+          if (isCompleted) {
+            completedLectures += 1;
+            earnedLecturePts = lec.points;
+            myScore += lec.points;
+          } else if (pct > 0) {
+            earnedLecturePts = Math.round((lec.points * pct) / 100);
+            myScore += earnedLecturePts;
+          }
+
+          let lecMcqTotal = 0;
+          let lecMcqSolved = 0;
+          let lecMcqEarnedPts = 0;
+          let lecMcqMaxPts = 0;
+          for (const mcq of lec.mcqs) {
+            totalMcqs += 1;
+            lecMcqTotal += 1;
+            totalPossiblePoints += mcq.points;
+            lecMcqMaxPts += mcq.points;
+            const mp = myProgressMap.get(mcq.id);
+            if (mp?.isCompleted) {
+              solvedMcqs += 1;
+              lecMcqSolved += 1;
+              lecMcqEarnedPts += mcq.points;
+              myScore += mcq.points;
+            }
+          }
+
+          return {
+            id: lec.id,
+            title: lec.title,
+            duration: lec.duration,
+            points: lec.points,
+            earnedPoints: earnedLecturePts + lecMcqEarnedPts,
+            maxPoints: lec.points + lecMcqMaxPts,
+            mcqCount: lecMcqTotal,
+            mcqSolvedCount: lecMcqSolved,
+            isCompleted,
+            percentageWatched: pct
+          };
+        });
+        const modCompletedCount = lecs.filter((l) => l.isCompleted).length;
+        const isModuleCompleted = lecs.length > 0 && modCompletedCount === lecs.length;
+        if (isModuleCompleted) completedModules += 1;
+
+        return {
+          id: mod.id,
+          title: mod.title,
+          description: mod.description,
+          completedCount: modCompletedCount,
+          totalCount: lecs.length,
+          isCompleted: isModuleCompleted,
+          lectures: lecs
+        };
+      });
+
+      const progressPercent =
+        totalPossiblePoints > 0 ? Math.min(100, Number(((myScore / totalPossiblePoints) * 100).toFixed(2))) : 0;
+
+      // Ensure current student appears in leaderboard calculation
+      const myKey = String(userId);
+      scoreByStudent.set(myKey, Math.max(scoreByStudent.get(myKey) || 0, myScore));
+      if (!userMap.has(myKey)) {
+        userMap.set(myKey, {
+          name: req.user.name || 'You',
+          avatar: req.user.avatarUrl || '',
+          studentId: req.user.studentId || ''
+        });
+      }
+
+      const rankedEntries = Array.from(scoreByStudent.entries()).sort((a, b) => {
+        if (b[1] !== a[1]) return b[1] - a[1];
+        return (userMap.get(a[0])?.name || '').localeCompare(userMap.get(b[0])?.name || '');
+      });
+
+      const leaderboard = rankedEntries.slice(0, 10).map(([sid, pts], idx) => ({
+        userId: sid,
+        name: userMap.get(sid)?.name || 'Aspirant',
+        avatar: userMap.get(sid)?.avatar || '',
+        studentId: userMap.get(sid)?.studentId || '',
+        rank: idx + 1,
+        points: pts,
+        isCurrentUser: sid === myKey
+      }));
+
+      const myRankIdx = rankedEntries.findIndex(([sid]) => sid === myKey);
+      const totalRanked = rankedEntries.length;
+      const aheadPercent =
+        totalRanked <= 1 ? 100 : Math.max(0, Math.round(((totalRanked - (myRankIdx + 1)) / (totalRanked - 1)) * 10000) / 100);
+
+      const [batchAnnouncements, freeCertDoc] = await Promise.all([
+        BatchAnnouncement.find({
+          courseId: { $in: ['all', ...candidateCourseIds] }
+        })
+          .sort({ createdAt: -1 })
+          .limit(30)
+          .lean()
+          .catch(() => []),
+        !course.certificateConfig
+          ? CMSConfig.findOne({ key: `free_cert_config_${cSlug}` }).lean().catch(() => null)
+          : Promise.resolve(null)
+      ]);
+
+      const announcements = [
+        ...(batchAnnouncements as any[]).map((ba) => ({
+          id: String(ba._id),
+          title: ba.title || 'Course Announcement',
+          message: ba.message || '',
+          status: (ba.priority || 'normal').toUpperCase(),
+          timestamp: new Date(ba.createdAt || Date.now()).toISOString()
+        })),
+        ...(liveSessions as any[]).map((ls) => ({
+          id: `live-${String(ls._id)}`,
+          title: ls.title || 'Live Class Update',
+          message: `${ls.status === 'LIVE' ? 'LIVE NOW' : ls.status} — ${ls.teacherName || 'DK Sir'}`,
+          status: ls.status,
+          timestamp: new Date(ls.startedAt || ls.createdAt || Date.now()).toISOString()
+        }))
+      ].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+      const rawCert = course.certificateConfig || (freeCertDoc as any)?.data || {};
+      const minPctForCert = Math.max(1, Math.min(100, Number(rawCert.minProgressPercent) || 100));
+      const isCertUnlocked = rawCert.enabled !== false && progressPercent >= minPctForCert;
+      let certificateId = '';
+      let issuedAtIso = '';
+
+      if (isCertUnlocked) {
+        const issued = await maybeIssueCertificateForStudent({
+          userId,
+          studentName: req.user.name || 'Student',
+          courseIdOrSlug: cId
+        });
+        if (issued) {
+          certificateId = issued.certificateId;
+          issuedAtIso = issued.issuedAt;
+        }
+      }
+
+      const certificateConfig = {
+        enabled: rawCert.enabled !== false,
+        title: String(rawCert.title || 'Certificate of Completion'),
+        subtitle: String(rawCert.subtitle || 'This is proudly presented to'),
+        bodyText: String(rawCert.bodyText || 'for successfully completing all required modules of'),
+        issuerName: String(rawCert.issuerName || course.leadFaculty?.name || course.instructor || 'Dharmendra Kumar (DK Sir)'),
+        issuerDesignation: String(rawCert.issuerDesignation || 'Founder & Director'),
+        signatureUrl: String(rawCert.signatureUrl || ''),
+        templateImageUrl: String(rawCert.templateImageUrl || ''),
+        minProgressPercent: minPctForCert,
+        brandTagline: String(rawCert.brandTagline || 'DK ACADEMY JEE'),
+        accentColor: String(rawCert.accentColor || '#2563eb'),
+        textColor: String(rawCert.textColor || '#0f172a'),
+        orientation: rawCert.orientation === 'portrait' ? 'portrait' : 'landscape',
+        showLogo: rawCert.showLogo !== false,
+        showDate: rawCert.showDate !== false,
+        showCertificateId: rawCert.showCertificateId !== false,
+        studentNameTopPercent: Math.max(10, Math.min(90, Number(rawCert.studentNameTopPercent) || 48)),
+        studentNameFontSize: Math.max(18, Math.min(96, Number(rawCert.studentNameFontSize) || 44)),
+        certificateId,
+        issuedAt: issuedAtIso,
+        verifyUrl: certificateId ? `/verify/${certificateId}` : ''
+      };
+
+      const rawSettings: any = (settingsDoc as any)?.data || {};
+
+      res.status(200).json({
+        success: true,
+        data: {
+          course: {
+            id: cId,
+            slug: cSlug,
+            title: course.title || 'DK Academy Batch',
+            category: course.category || 'JEE Main & Advanced',
+            instructor: course.leadFaculty?.name || course.instructor || 'DK Sir'
+          },
+          summary: {
+            progressPercent,
+            completedModules,
+            totalModules: modules.length,
+            completedSubModules: completedLectures,
+            totalSubModules: totalLectures,
+            solvedMcqs,
+            totalMcqs,
+            score: myScore,
+            maxScore: totalPossiblePoints,
+            enrolledCount: totalRanked
+          },
+          modules,
+          announcements,
+          leaderboard,
+          aheadPercent,
+          certificateConfig,
+          settings: {
+            enableLeaderboard: rawSettings.enableLeaderboard !== false,
+            enableHeatmap: rawSettings.enableHeatmap !== false
+          }
+        }
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Batch Dashboard Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to load batch dashboard' });
+    }
+  },
+
+  // 12. Admin: Classroom Overview (All courses with exact enrolled counts, avg progress & certificate configs)
+  adminGetClassroomOverview: async (_req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const [courses, freeLecturesAll, students, orders, allProgress, settingsDoc] = await Promise.all([
+        Course.find({ status: { $ne: 'archived' } })
+          .select('title slug category instructor leadFaculty coverImage price status isPublished curriculumSections curriculumSubjects certificateConfig enrolmentCount createdAt')
+          .sort({ sortOrder: 1, createdAt: -1 })
+          .lean(),
+        FreeLecture.find({ status: 'Published' })
+          .select('id trackId trackTitle subject facultyName thumbnailUrl points order createdAt')
+          .sort({ order: 1, createdAt: 1 })
+          .lean()
+          .catch(() => []),
+        User.find({ role: 'STUDENT' })
+          .select('_id enrolledCourses')
+          .lean()
+          .catch(() => []),
+        Order.find({ status: 'SUCCESS' })
+          .select('userId courseId studentEmail')
+          .lean()
+          .catch(() => []),
+        WatchProgress.find({})
+          .select('studentId courseId lectureId percentageWatched isCompleted')
+          .lean()
+          .catch(() => []),
+        CMSConfig.findOne({ key: 'classroom_settings' }).lean().catch(() => null)
+      ]);
+
+      // Map each course identifier -> canonical course _id
+      const aliasToCourseId = new Map<string, string>();
+      const lectureCountByCourse = new Map<string, number>();
+      const lectureIdsByCourse = new Map<string, Set<string>>();
+
+      for (const c of courses as any[]) {
+        const cid = String(c._id);
+        aliasToCourseId.set(cid, cid);
+        if (c.slug) aliasToCourseId.set(String(c.slug), cid);
+        if (c.id) aliasToCourseId.set(String(c.id), cid);
+
+        const lecSet = new Set<string>();
+        if (Array.isArray(c.curriculumSections)) {
+          c.curriculumSections.forEach((sec: any) => {
+            (sec.lectures || []).forEach((l: any) => lecSet.add(String(l.id || l._id || Math.random())));
+          });
+        }
+        if (lecSet.size === 0 && Array.isArray(c.curriculumSubjects)) {
+          c.curriculumSubjects.forEach((subj: any) => {
+            (subj.units || []).forEach((u: any) => {
+              (u.chapters || []).forEach((ch: any) => {
+                (ch.lectures || []).forEach((l: any) => lecSet.add(String(l.id || l._id || Math.random())));
+              });
+            });
+          });
+        }
+        lectureCountByCourse.set(cid, lecSet.size);
+        lectureIdsByCourse.set(cid, lecSet);
+      }
+
+      const enrolledStudentsByCourse = new Map<string, Set<string>>();
+      const allUniqueEnrolled = new Set<string>();
+      const addEnrollment = (courseAlias: string, studentKey: string) => {
+        const cid = aliasToCourseId.get(String(courseAlias || '').trim());
+        if (!cid || !studentKey) return;
+        if (!enrolledStudentsByCourse.has(cid)) enrolledStudentsByCourse.set(cid, new Set());
+        enrolledStudentsByCourse.get(cid)!.add(studentKey);
+        allUniqueEnrolled.add(studentKey);
+      };
+
+      const allCourseIds = (courses as any[]).map((c) => String(c._id));
+      for (const s of students as any[]) {
+        const sid = String(s._id);
+        const list = Array.isArray(s.enrolledCourses) ? s.enrolledCourses : [];
+        for (const item of list) {
+          const val = typeof item === 'string' ? item : item?.courseId || item?.id || item?._id || '';
+          if (val === 'all-access') {
+            allCourseIds.forEach((cid) => addEnrollment(cid, sid));
+          } else if (val) {
+            addEnrollment(String(val), sid);
+          }
+        }
+      }
+
+      for (const ord of orders as any[]) {
+        const key = ord.userId ? String(ord.userId) : String(ord.studentEmail || '').trim().toLowerCase();
+        if (ord.courseId && key) addEnrollment(String(ord.courseId), key);
+      }
+
+      // Compute average progress & completed counts per course
+      const completedByCourseStudent = new Map<string, Set<string>>();
+      for (const wp of allProgress as any[]) {
+        const cid = aliasToCourseId.get(String(wp.courseId || '').trim());
+        const sid = String(wp.studentId || '');
+        if (!cid || !sid) continue;
+        const pct = Number(wp.percentageWatched) || 0;
+        if (wp.isCompleted || pct >= 90) {
+          const k = `${cid}::${sid}`;
+          if (!completedByCourseStudent.has(k)) completedByCourseStudent.set(k, new Set());
+          completedByCourseStudent.get(k)!.add(String(wp.lectureId || ''));
+        }
+      }
+
+      let totalEnrollments = 0;
+      let certificatesEnabledCount = 0;
+
+      const courseSummaries = (courses as any[]).map((c) => {
+        const cid = String(c._id);
+        const enrolledSet = enrolledStudentsByCourse.get(cid) || new Set<string>();
+        const enrolledCount = enrolledSet.size;
+        totalEnrollments += enrolledCount;
+
+        const totalLectures = lectureCountByCourse.get(cid) || 0;
+        const rawCert = c.certificateConfig || {};
+        const minPct = Math.max(1, Math.min(100, Number(rawCert.minProgressPercent) || 100));
+        const certEnabled = rawCert.enabled !== false;
+        if (certEnabled) certificatesEnabledCount += 1;
+
+        let pctSum = 0;
+        let completedStudentsCount = 0;
+        if (enrolledCount > 0 && totalLectures > 0) {
+          enrolledSet.forEach((sid) => {
+            const doneCount = completedByCourseStudent.get(`${cid}::${sid}`)?.size || 0;
+            const p = Math.min(100, (doneCount / totalLectures) * 100);
+            pctSum += p;
+            if (p >= minPct) completedStudentsCount += 1;
+          });
+        }
+
+        return {
+          id: cid,
+          slug: String(c.slug || cid),
+          title: c.title || 'Untitled Course',
+          category: c.category || 'JEE Main & Advanced',
+          instructor: c.leadFaculty?.name || c.instructor || 'DK Sir',
+          coverImage: c.coverImage || '/img/dk-sir-real.jpg',
+          price: Number(c.price) || 0,
+          courseType: Number(c.price) === 0 ? 'free' : 'paid',
+          status: c.status || 'published',
+          isPublished: c.isPublished !== false,
+          enrolledCount,
+          totalLectures,
+          avgProgressPercent: enrolledCount > 0 ? Number((pctSum / enrolledCount).toFixed(1)) : 0,
+          completedStudentsCount,
+          certificateConfig: {
+            enabled: certEnabled,
+            title: String(rawCert.title || 'Certificate of Completion'),
+            subtitle: String(rawCert.subtitle || 'This is proudly presented to'),
+            bodyText: String(rawCert.bodyText || 'for successfully completing all required modules of'),
+            issuerName: String(rawCert.issuerName || c.leadFaculty?.name || c.instructor || 'Dharmendra Kumar (DK Sir)'),
+            issuerDesignation: String(rawCert.issuerDesignation || 'Founder & Director'),
+            signatureUrl: String(rawCert.signatureUrl || ''),
+            templateImageUrl: String(rawCert.templateImageUrl || ''),
+            minProgressPercent: minPct,
+            brandTagline: String(rawCert.brandTagline || 'DK ACADEMY JEE'),
+            accentColor: String(rawCert.accentColor || '#2563eb'),
+            textColor: String(rawCert.textColor || '#0f172a'),
+            orientation: rawCert.orientation === 'portrait' ? 'portrait' : 'landscape',
+            showLogo: rawCert.showLogo !== false,
+            showDate: rawCert.showDate !== false,
+            showCertificateId: rawCert.showCertificateId !== false,
+            studentNameTopPercent: Math.max(10, Math.min(90, Number(rawCert.studentNameTopPercent) || 48)),
+            studentNameFontSize: Math.max(18, Math.min(96, Number(rawCert.studentNameFontSize) || 44))
+          }
+        };
+      });
+
+      // Include FreeLecture tracks (grouped by trackId) not already represented in Course collection
+      const existingAliases = new Set(aliasToCourseId.keys());
+      const freeTrackMap = new Map<string, any[]>();
+      for (const fl of freeLecturesAll as any[]) {
+        const tId = String(fl.trackId || '').trim();
+        if (!tId || existingAliases.has(tId)) continue;
+        if (!freeTrackMap.has(tId)) freeTrackMap.set(tId, []);
+        freeTrackMap.get(tId)!.push(fl);
+      }
+
+      // Preload saved certificate configs for FreeLecture tracks
+      const freeTrackIds = Array.from(freeTrackMap.keys());
+      const freeCertConfigs = freeTrackIds.length > 0
+        ? await CMSConfig.find({ key: { $in: freeTrackIds.map((tid) => `free_cert_config_${tid}`) } })
+            .lean()
+            .catch(() => [])
+        : [];
+      const freeCertMap = new Map<string, any>();
+      for (const cfg of freeCertConfigs as any[]) {
+        freeCertMap.set(String(cfg.key || '').replace('free_cert_config_', ''), cfg.data || {});
+      }
+
+      freeTrackMap.forEach((lecs, tId) => {
+        const first = lecs[0];
+        const savedFreeCert = freeCertMap.get(tId) || {};
+        const enrolledSet = new Set<string>();
+        for (const s of students as any[]) {
+          const sid = String(s._id);
+          const list = Array.isArray(s.enrolledCourses) ? s.enrolledCourses : [];
+          if (list.some((item: any) => String(typeof item === 'string' ? item : item?.courseId || item?.id || '') === tId)) {
+            enrolledSet.add(sid);
+            allUniqueEnrolled.add(sid);
+          }
+        }
+        const completedByStudent = new Map<string, Set<string>>();
+        for (const wp of allProgress as any[]) {
+          if (String(wp.courseId || '') !== tId) continue;
+          const sid = String(wp.studentId || '');
+          if (!sid) continue;
+          enrolledSet.add(sid);
+          allUniqueEnrolled.add(sid);
+          if (wp.isCompleted || Number(wp.percentageWatched) >= 90) {
+            if (!completedByStudent.has(sid)) completedByStudent.set(sid, new Set());
+            completedByStudent.get(sid)!.add(String(wp.lectureId || ''));
+          }
+        }
+        const enrolledCount = enrolledSet.size;
+        totalEnrollments += enrolledCount;
+        const totalLectures = lecs.length;
+        let pctSum = 0;
+        let completedStudentsCount = 0;
+        const freeMinPct = Math.max(1, Math.min(100, Number(savedFreeCert.minProgressPercent) || 100));
+        if (enrolledCount > 0 && totalLectures > 0) {
+          enrolledSet.forEach((sid) => {
+            const p = Math.min(100, ((completedByStudent.get(sid)?.size || 0) / totalLectures) * 100);
+            pctSum += p;
+            if (p >= freeMinPct) completedStudentsCount += 1;
+          });
+        }
+        courseSummaries.push({
+          id: tId,
+          slug: tId,
+          title: first.trackTitle || first.title || tId,
+          category: first.subject ? `${first.subject} · Free Series` : 'Free Lectures',
+          instructor: first.facultyName || 'Dharmendra Kumar (DK Sir)',
+          coverImage: first.thumbnailUrl || '/img/dk-sir-real.jpg',
+          price: 0,
+          courseType: 'free',
+          status: 'published',
+          isPublished: true,
+          enrolledCount,
+          totalLectures,
+          avgProgressPercent: enrolledCount > 0 ? Number((pctSum / enrolledCount).toFixed(1)) : 0,
+          completedStudentsCount,
+          certificateConfig: {
+            enabled: savedFreeCert.enabled === true,
+            title: String(savedFreeCert.title || 'Certificate of Completion'),
+            subtitle: String(savedFreeCert.subtitle || 'This is proudly presented to'),
+            bodyText: String(savedFreeCert.bodyText || 'for successfully completing all required modules of'),
+            issuerName: String(savedFreeCert.issuerName || first.facultyName || 'Dharmendra Kumar (DK Sir)'),
+            issuerDesignation: String(savedFreeCert.issuerDesignation || 'Founder & Director'),
+            signatureUrl: String(savedFreeCert.signatureUrl || ''),
+            templateImageUrl: String(savedFreeCert.templateImageUrl || ''),
+            minProgressPercent: Math.max(1, Math.min(100, Number(savedFreeCert.minProgressPercent) || 100)),
+            brandTagline: String(savedFreeCert.brandTagline || 'DK ACADEMY JEE'),
+            accentColor: String(savedFreeCert.accentColor || '#1e40af'),
+            textColor: String(savedFreeCert.textColor || '#0f172a'),
+            orientation: savedFreeCert.orientation === 'portrait' ? 'portrait' : 'landscape',
+            showLogo: savedFreeCert.showLogo !== false,
+            showDate: savedFreeCert.showDate !== false,
+            showCertificateId: savedFreeCert.showCertificateId !== false,
+            studentNameTopPercent: Math.max(10, Math.min(90, Number(savedFreeCert.studentNameTopPercent) || 48)),
+            studentNameFontSize: Math.max(18, Math.min(96, Number(savedFreeCert.studentNameFontSize) || 44))
+          }
+        });
+      });
+
+      const rawSettings: any = (settingsDoc as any)?.data || {};
+      res.status(200).json({
+        success: true,
+        data: {
+          kpis: {
+            totalCourses: courseSummaries.length,
+            totalEnrollments,
+            uniqueEnrolledStudents: allUniqueEnrolled.size,
+            certificatesEnabledCount
+          },
+          courses: courseSummaries,
+          settings: {
+            overviewVideoUrl: String(rawSettings.overviewVideoUrl || ''),
+            enableLeaderboard: rawSettings.enableLeaderboard !== false,
+            enableHeatmap: rawSettings.enableHeatmap !== false
+          }
+        }
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Admin Classroom Overview Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to load admin classroom overview' });
+    }
+  },
+
+  // 13. Admin: Enrolled students roster with real-time score & progress for a specific course
+  adminGetCourseEnrolledStudents: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const courseIdParam = String(req.params.courseId || '').trim();
+      if (!courseIdParam) {
+        res.status(400).json({ success: false, message: 'Course ID is required' });
+        return;
+      }
+
+      const isOid = mongoose.Types.ObjectId.isValid(courseIdParam);
+      let course: any = await Course.findOne(
+        isOid
+          ? { $or: [{ _id: courseIdParam }, { slug: courseIdParam }, { id: courseIdParam }] }
+          : { $or: [{ slug: courseIdParam }, { id: courseIdParam }] }
+      ).lean();
+
+      // Fallback: resolve Free Lecture track (e.g. /classroom/batch/free-math-coordinate-geometry)
+      if (!course) {
+        const freeLectures: any[] = await FreeLecture.find({
+          $or: [{ trackId: courseIdParam }, { id: courseIdParam }],
+          status: 'Published'
+        })
+          .sort({ order: 1, createdAt: 1 })
+          .lean()
+          .catch(() => []);
+
+        if (freeLectures.length > 0) {
+          const first = freeLectures[0];
+          const resolvedTrackId = String(first.trackId || courseIdParam);
+          course = {
+            _id: resolvedTrackId,
+            id: resolvedTrackId,
+            slug: resolvedTrackId,
+            title: first.trackTitle || first.title || 'Free Lecture Series',
+            category: first.subject ? `${first.subject} · Free Series` : 'Free Lectures',
+            instructor: first.facultyName || 'Dharmendra Kumar (DK Sir)',
+            price: 0,
+            isFree: true,
+            coverImage: first.thumbnailUrl || '/img/dk-sir-real.jpg',
+            curriculumSections: [
+              {
+                id: `track-${resolvedTrackId}`,
+                title: first.trackTitle || 'All Video Lectures',
+                description: first.description || 'Complete free lecture series with practice sheets.',
+                lectures: freeLectures.map((fl: any, idx: number) => ({
+                  id: String(fl.id || fl._id || `fl-${idx + 1}`),
+                  title: String(fl.title || `Lecture ${idx + 1}`),
+                  duration: String(fl.duration || '45 min'),
+                  points: Math.max(1, Number(fl.points) || 40),
+                  mcqs: Array.isArray(fl.mcqs) ? fl.mcqs : []
+                }))
+              }
+            ]
+          };
+        }
+      }
+
+      if (!course) {
+        res.status(404).json({ success: false, message: 'Course not found' });
+        return;
+      }
+
+      const cId = String(course._id);
+      const cSlug = String(course.slug || cId);
+      const candidateCourseIds = Array.from(new Set([cId, cSlug, ...(course.id ? [String(course.id)] : [])]));
+
+      // Lecture points lookup
+      const lecturePointsMap = new Map<string, number>();
+      let maxScore = 0;
+      let totalLectures = 0;
+      const collectLectures = (lecs: any[]) => {
+        (lecs || []).forEach((l: any) => {
+          const id = String(l.id || l._id || '');
+          const pts = Math.max(1, Number(l.points) || 40);
+          if (id && !lecturePointsMap.has(id)) {
+            lecturePointsMap.set(id, pts);
+            maxScore += pts;
+            totalLectures += 1;
+          }
+        });
+      };
+      if (Array.isArray(course.curriculumSections) && course.curriculumSections.length > 0) {
+        course.curriculumSections.forEach((s: any) => collectLectures(s.lectures));
+      } else if (Array.isArray(course.curriculumSubjects)) {
+        course.curriculumSubjects.forEach((subj: any) => {
+          (subj.units || []).forEach((u: any) => {
+            (u.chapters || []).forEach((ch: any) => collectLectures(ch.lectures));
+          });
+        });
+      }
+
+      const [directUsers, paidOrders, progressRows] = await Promise.all([
+        User.find({
+          role: 'STUDENT',
+          $or: [
+            { enrolledCourses: { $in: candidateCourseIds } },
+            { 'enrolledCourses.courseId': { $in: candidateCourseIds } },
+            { 'enrolledCourses.id': { $in: candidateCourseIds } },
+            { enrolledCourses: 'all-access' }
+          ]
+        })
+          .select('name email phone studentId avatarUrl createdAt')
+          .lean()
+          .catch(() => []),
+        Order.find({
+          status: 'SUCCESS',
+          courseId: { $in: candidateCourseIds }
+        })
+          .select('userId studentName studentEmail studentPhone createdAt')
+          .lean()
+          .catch(() => []),
+        WatchProgress.find({ courseId: { $in: candidateCourseIds } })
+          .select('studentId lectureId percentageWatched isCompleted lastWatchedAt')
+          .lean()
+          .catch(() => [])
+      ]);
+
+      const rosterMap = new Map<string, {
+        userId: string;
+        studentId: string;
+        name: string;
+        email: string;
+        phone: string;
+        avatarUrl: string;
+        enrolledAt: string;
+      }>();
+
+      for (const u of directUsers as any[]) {
+        const sid = String(u._id);
+        rosterMap.set(sid, {
+          userId: sid,
+          studentId: u.studentId || '',
+          name: u.name || 'Student',
+          email: u.email || '',
+          phone: u.phone || '',
+          avatarUrl: u.avatarUrl || '',
+          enrolledAt: new Date(u.createdAt || Date.now()).toISOString()
+        });
+      }
+
+      for (const ord of paidOrders as any[]) {
+        const sid = ord.userId ? String(ord.userId) : String(ord.studentEmail || '').toLowerCase();
+        if (!sid) continue;
+        const ordDate = new Date(ord.createdAt || Date.now()).toISOString();
+        const existing = rosterMap.get(sid);
+        if (existing) {
+          if (ordDate < existing.enrolledAt) existing.enrolledAt = ordDate;
+        } else {
+          rosterMap.set(sid, {
+            userId: sid,
+            studentId: '',
+            name: ord.studentName || 'Student',
+            email: ord.studentEmail || '',
+            phone: ord.studentPhone || '',
+            avatarUrl: '',
+            enrolledAt: ordDate
+          });
+        }
+      }
+
+      // Compute progress per student
+      const byStudentLec = new Map<string, Map<string, { pct: number; isCompleted: boolean; lastWatchedAt: Date | null }>>();
+      for (const wp of progressRows as any[]) {
+        const sid = String(wp.studentId || '');
+        const lecId = String(wp.lectureId || '');
+        if (!sid || !lecId) continue;
+        const pct = Math.max(0, Math.min(100, Number(wp.percentageWatched) || 0));
+        const done = Boolean(wp.isCompleted || pct >= 90);
+        const dt = wp.lastWatchedAt ? new Date(wp.lastWatchedAt) : null;
+        if (!byStudentLec.has(sid)) byStudentLec.set(sid, new Map());
+        const map = byStudentLec.get(sid)!;
+        const prev = map.get(lecId);
+        if (!prev || pct > prev.pct || (done && !prev.isCompleted)) {
+          map.set(lecId, { pct: done ? 100 : pct, isCompleted: done, lastWatchedAt: dt });
+        }
+      }
+
+      // Also include any student who has WatchProgress in this course/track so table count === modal roster count
+      const missingProgressUserIds: string[] = [];
+      for (const wp of progressRows as any[]) {
+        const sid = String(wp.studentId || '').trim();
+        if (sid && !rosterMap.has(sid) && mongoose.Types.ObjectId.isValid(sid)) {
+          if (!missingProgressUserIds.includes(sid)) missingProgressUserIds.push(sid);
+        }
+      }
+      if (missingProgressUserIds.length > 0) {
+        const extraUsers = await User.find({ _id: { $in: missingProgressUserIds } })
+          .select('name email phone studentId avatarUrl createdAt')
+          .lean()
+          .catch(() => []);
+        for (const u of extraUsers as any[]) {
+          const sid = String(u._id);
+          rosterMap.set(sid, {
+            userId: sid,
+            studentId: u.studentId || '',
+            name: u.name || 'Student',
+            email: u.email || '',
+            phone: u.phone || '',
+            avatarUrl: u.avatarUrl || '',
+            enrolledAt: new Date(u.createdAt || Date.now()).toISOString()
+          });
+        }
+      }
+
+      const freeCertDocForRoster: any = !course.certificateConfig
+        ? await CMSConfig.findOne({ key: `free_cert_config_${cSlug}` }).lean().catch(() => null)
+        : null;
+      const effectiveRosterCert = course.certificateConfig || freeCertDocForRoster?.data || {};
+      const certMinPct = Math.max(1, Math.min(100, Number(effectiveRosterCert.minProgressPercent) || 100));
+      const certEnabled = course.certificateConfig ? effectiveRosterCert.enabled !== false : effectiveRosterCert.enabled === true;
+
+      const studentsList = Array.from(rosterMap.values()).map((entry) => {
+        const lecMap = byStudentLec.get(entry.userId);
+        let score = 0;
+        let completedLectures = 0;
+        let lastWatchedAt: Date | null = null;
+        if (lecMap) {
+          lecMap.forEach((v, lecId) => {
+            const pts = lecturePointsMap.get(lecId) ?? 40;
+            if (v.isCompleted) {
+              completedLectures += 1;
+              score += pts;
+            } else {
+              score += Math.round((pts * v.pct) / 100);
+            }
+            if (v.lastWatchedAt && (!lastWatchedAt || v.lastWatchedAt > lastWatchedAt)) {
+              lastWatchedAt = v.lastWatchedAt;
+            }
+          });
+        }
+        const progressPercent = maxScore > 0 ? Math.min(100, Number(((score / maxScore) * 100).toFixed(1))) : 0;
+        return {
+          ...entry,
+          score,
+          maxScore,
+          completedLectures,
+          totalLectures,
+          progressPercent,
+          isCertificateEligible: certEnabled && progressPercent >= certMinPct,
+          lastWatchedAt: lastWatchedAt ? (lastWatchedAt as Date).toISOString() : null
+        };
+      });
+
+      studentsList.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.name.localeCompare(b.name);
+      });
+
+      const rankedStudents = studentsList.map((s, idx) => ({ ...s, rank: idx + 1 }));
+
+      res.status(200).json({
+        success: true,
+        data: {
+          course: { id: cId, slug: cSlug, title: course.title, totalLectures, maxScore },
+          students: rankedStudents
+        }
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Admin Course Students Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to load enrolled students' });
+    }
+  },
+
+  // 14. Admin: Update course certificate configuration
+  adminUpdateCourseCertificate: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const courseIdParam = String(req.params.courseId || '').trim();
+      if (!courseIdParam) {
+        res.status(400).json({ success: false, message: 'Course ID is required' });
+        return;
+      }
+
+      const certSchema = z.object({
+        enabled: z.boolean().default(true),
+        title: z.string().trim().min(2).max(120).default('Certificate of Completion'),
+        subtitle: z.string().trim().max(180).default('This is proudly presented to'),
+        bodyText: z.string().trim().max(240).optional().default('for successfully completing all required modules of'),
+        issuerName: z.string().trim().min(2).max(120).default('Dharmendra Kumar (DK Sir)'),
+        issuerDesignation: z.string().trim().max(120).default('Founder & Director'),
+        signatureUrl: z.string().trim().max(1024).optional().default(''),
+        templateImageUrl: z.string().trim().max(1024).optional().default(''),
+        minProgressPercent: z.coerce.number().min(1).max(100).default(100),
+        brandTagline: z.string().trim().max(80).default('DK ACADEMY JEE'),
+        accentColor: z.string().trim().regex(/^#[0-9a-fA-F]{3,8}$/).optional().default('#2563eb'),
+        textColor: z.string().trim().regex(/^#[0-9a-fA-F]{3,8}$/).optional().default('#0f172a'),
+        orientation: z.enum(['landscape', 'portrait']).optional().default('landscape'),
+        showLogo: z.boolean().optional().default(true),
+        showDate: z.boolean().optional().default(true),
+        showCertificateId: z.boolean().optional().default(true),
+        studentNameTopPercent: z.coerce.number().min(10).max(90).optional().default(48),
+        studentNameFontSize: z.coerce.number().min(18).max(96).optional().default(44)
+      });
+
+      const parsed = certSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ success: false, message: parsed.error.issues[0]?.message || 'Invalid certificate configuration' });
+        return;
+      }
+
+      const isOid = mongoose.Types.ObjectId.isValid(courseIdParam);
+      let course: any = await Course.findOneAndUpdate(
+        isOid
+          ? { $or: [{ _id: courseIdParam }, { slug: courseIdParam }, { id: courseIdParam }] }
+          : { $or: [{ slug: courseIdParam }, { id: courseIdParam }] },
+        { $set: { certificateConfig: parsed.data } },
+        { new: true }
+      ).select('title slug certificateConfig');
+
+      let resolvedCourseId = course ? String(course._id) : '';
+      let resolvedCourseTitle = course ? String(course.title) : '';
+
+      // Support FreeLecture tracks (persist certificate config in CMSConfig so signature/design updates apply to old & new certificates!)
+      if (!course) {
+        const fl = await FreeLecture.findOne({ trackId: courseIdParam }).select('trackTitle title').lean().catch(() => null);
+        if (!fl) {
+          res.status(404).json({ success: false, message: 'Course not found' });
+          return;
+        }
+        await CMSConfig.findOneAndUpdate(
+          { key: `free_cert_config_${courseIdParam}` },
+          { $set: { data: parsed.data, updatedBy: req.user?.name || req.user?.email || 'Admin' } },
+          { upsert: true, new: true }
+        );
+        resolvedCourseId = courseIdParam;
+        resolvedCourseTitle = String((fl as any).trackTitle || (fl as any).title || courseIdParam);
+      }
+
+      // Sync updated issuer details to any already-issued Certificate docs so /verify/:id reflects latest details too
+      if (resolvedCourseId) {
+        await Certificate.updateMany(
+          { courseId: { $in: [resolvedCourseId, courseIdParam] } },
+          {
+            $set: {
+              issuerName: parsed.data.issuerName,
+              issuerDesignation: parsed.data.issuerDesignation
+            }
+          }
+        ).catch(() => {});
+      }
+
+      res.status(200).json({
+        success: true,
+        message: `Certificate configuration updated for ${resolvedCourseTitle} (applies to existing & new certificates)`,
+        data: parsed.data
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Admin Update Certificate Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to update certificate configuration' });
+    }
+  },
+
+  // 15. Admin: Save global Classroom settings (Platform Overview Video, Leaderboard & Heatmap toggles)
+  adminUpdateClassroomSettings: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const settingsSchema = z.object({
+        overviewVideoUrl: z.string().trim().max(1024).optional().default(''),
+        enableLeaderboard: z.boolean().default(true),
+        enableHeatmap: z.boolean().default(true)
+      });
+
+      const parsed = settingsSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ success: false, message: parsed.error.issues[0]?.message || 'Invalid classroom settings' });
+        return;
+      }
+
+      const updated = await CMSConfig.findOneAndUpdate(
+        { key: 'classroom_settings' },
+        {
+          $set: {
+            data: parsed.data,
+            updatedBy: req.user?.name || req.user?.email || 'Admin'
+          }
+        },
+        { upsert: true, new: true }
+      ).lean();
+
+      res.status(200).json({
+        success: true,
+        message: 'Classroom settings saved successfully',
+        data: (updated as any)?.data || parsed.data
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Admin Update Classroom Settings Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to save classroom settings' });
+    }
+  },
+
+  // 15b. Public/Student: Read non-sensitive Classroom settings (overview video, leaderboard/heatmap flags)
+  getPublicClassroomSettings: async (_req: Request, res: Response): Promise<void> => {
+    try {
+      const settingsDoc: any = await CMSConfig.findOne({ key: 'classroom_settings' }).lean().catch(() => null);
+      const raw: any = settingsDoc?.data || {};
+      res.status(200).json({
+        success: true,
+        data: {
+          overviewVideoUrl: String(raw.overviewVideoUrl || '').trim(),
+          enableLeaderboard: raw.enableLeaderboard !== false,
+          enableHeatmap: raw.enableHeatmap !== false
+        }
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Get Classroom Settings Error]');
+      res.status(500).json({ success: false, message: 'Failed to load classroom settings' });
+    }
+  },
+
+  // 16. Public: Verify issued Certificate by Certificate ID (no auth required)
+  verifyCertificate: async (req: Request, res: Response): Promise<void> => {
+    try {
+      const rawId = String(req.params.certificateId || '').trim().toUpperCase();
+      if (!rawId || rawId.length < 6 || rawId.length > 64 || !/^[A-Z0-9-]+$/.test(rawId)) {
+        res.status(400).json({
+          success: false,
+          valid: false,
+          message: 'Please enter a valid Certificate ID (e.g. DKA-2026-JEE2-8F4A).'
+        });
+        return;
+      }
+
+      const cert: any = await Certificate.findOne({ certificateId: rawId })
+        .select('certificateId studentName courseTitle courseSlug issuerName issuerDesignation progressPercent score maxScore issuedAt isRevoked revokedReason')
+        .lean();
+
+      if (!cert) {
+        res.status(404).json({
+          success: false,
+          valid: false,
+          message: 'No certificate found with this ID. Please double-check the Certificate ID.'
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        valid: !cert.isRevoked,
+        revoked: Boolean(cert.isRevoked),
+        certificate: {
+          certificateId: cert.certificateId,
+          studentName: cert.studentName,
+          courseTitle: cert.courseTitle,
+          courseSlug: cert.courseSlug,
+          issuerName: cert.issuerName,
+          issuerDesignation: cert.issuerDesignation,
+          progressPercent: cert.progressPercent,
+          score: cert.score,
+          maxScore: cert.maxScore,
+          issuedAt: cert.issuedAt,
+          revokedReason: cert.isRevoked ? cert.revokedReason || 'Revoked by administrator' : ''
+        }
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Verify Certificate Error]');
+      res.status(500).json({ success: false, valid: false, message: 'Unable to verify certificate right now.' });
+    }
+  },
+
+  // 17. Admin: List Batch Announcements
+  adminGetBatchAnnouncements: async (_req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const items = await BatchAnnouncement.find({}).sort({ createdAt: -1 }).limit(100).lean();
+      res.status(200).json({ success: true, data: items });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Admin Get Batch Announcements Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to load announcements' });
+    }
+  },
+
+  // 18. Admin: Create Batch Announcement & broadcast real-time via WebSocket
+  adminCreateBatchAnnouncement: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const schema = z.object({
+        courseId: z.string().trim().min(1, 'Please select a course'),
+        courseTitle: z.string().trim().max(180).optional().default('All Courses'),
+        title: z.string().trim().min(2, 'Title is required').max(160),
+        message: z.string().trim().min(2, 'Message is required').max(2000),
+        priority: z.enum(['normal', 'important', 'urgent']).optional().default('normal')
+      });
+
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ success: false, message: parsed.error.issues[0]?.message || 'Invalid announcement data' });
+        return;
+      }
+
+      const created = await BatchAnnouncement.create({
+        ...parsed.data,
+        createdBy: req.user?.name || req.user?.email || 'DK Academy Admin'
+      });
+
+      // Real-time WebSocket broadcast to all connected students
+      broadcastAnnouncement({
+        id: String(created._id),
+        courseId: created.courseId,
+        courseTitle: created.courseTitle,
+        title: created.title,
+        message: created.message,
+        priority: created.priority,
+        createdBy: created.createdBy,
+        timestamp: created.createdAt.toISOString(),
+        link: created.courseId !== 'all' ? `/classroom/batch/${encodeURIComponent(created.courseId)}` : '/classroom'
+      });
+
+      res.status(201).json({
+        success: true,
+        message: 'Announcement published & sent live to students!',
+        data: created
+      });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Admin Create Batch Announcement Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to publish announcement' });
+    }
+  },
+
+  // 19. Admin: Delete Batch Announcement
+  adminDeleteBatchAnnouncement: async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        res.status(400).json({ success: false, message: 'Invalid announcement ID' });
+        return;
+      }
+      await BatchAnnouncement.findByIdAndDelete(id);
+      res.status(200).json({ success: true, message: 'Announcement deleted' });
+    } catch (error: any) {
+      logger.error({ err: error?.message || error }, '[Admin Delete Batch Announcement Error]');
+      res.status(500).json({ success: false, message: error.message || 'Failed to delete announcement' });
     }
   }
 };

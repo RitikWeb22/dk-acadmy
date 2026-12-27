@@ -176,6 +176,27 @@ export interface ICourseHighlights {
   }[];
 }
 
+export interface ICertificateConfig {
+  enabled: boolean;
+  title?: string;
+  subtitle?: string;
+  bodyText?: string;
+  issuerName?: string;
+  issuerDesignation?: string;
+  signatureUrl?: string;
+  templateImageUrl?: string;
+  minProgressPercent?: number;
+  brandTagline?: string;
+  accentColor?: string;
+  textColor?: string;
+  orientation?: 'landscape' | 'portrait';
+  showLogo?: boolean;
+  showDate?: boolean;
+  showCertificateId?: boolean;
+  studentNameTopPercent?: number;
+  studentNameFontSize?: number;
+}
+
 export interface ICourse extends Document {
   title: string;
   subtitle?: string;
@@ -281,6 +302,7 @@ export interface ICourse extends Document {
   isPublished: boolean;
   status: 'draft' | 'published' | 'archived' | 'Draft' | 'Published' | 'Archived';
   enrolmentCount: number;
+  certificateConfig?: ICertificateConfig;
   rating: number;
   reviewCount: number;
   createdAt: Date;
@@ -697,6 +719,26 @@ const courseSchema = new Schema<ICourse>(
       default: 'published'
     },
     enrolmentCount: { type: Number, default: 0, min: 0 },
+    certificateConfig: {
+      enabled: { type: Boolean, default: true },
+      title: { type: String, trim: true, default: 'Certificate of Completion' },
+      subtitle: { type: String, trim: true, default: 'This is proudly presented to' },
+      bodyText: { type: String, trim: true, default: 'for successfully completing all required modules of' },
+      issuerName: { type: String, trim: true, default: 'Dharmendra Kumar (DK Sir)' },
+      issuerDesignation: { type: String, trim: true, default: 'Founder & Director' },
+      signatureUrl: { type: String, trim: true, default: '' },
+      templateImageUrl: { type: String, trim: true, default: '' },
+      minProgressPercent: { type: Number, default: 100, min: 1, max: 100 },
+      brandTagline: { type: String, trim: true, default: 'DK ACADEMY JEE' },
+      accentColor: { type: String, trim: true, default: '#2563eb' },
+      textColor: { type: String, trim: true, default: '#0f172a' },
+      orientation: { type: String, enum: ['landscape', 'portrait'], default: 'landscape' },
+      showLogo: { type: Boolean, default: true },
+      showDate: { type: Boolean, default: true },
+      showCertificateId: { type: Boolean, default: true },
+      studentNameTopPercent: { type: Number, default: 48, min: 10, max: 90 },
+      studentNameFontSize: { type: Number, default: 44, min: 18, max: 96 }
+    },
     rating: { type: Number, default: 4.8 },
     reviewCount: { type: Number, default: 0 }
   },

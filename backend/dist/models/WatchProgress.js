@@ -51,6 +51,10 @@ const watchProgressSchema = new Schema({
         type: Number,
         default: 1
     },
+    activityDates: {
+        type: [String],
+        default: []
+    },
     notes: {
         type: String,
         default: ''

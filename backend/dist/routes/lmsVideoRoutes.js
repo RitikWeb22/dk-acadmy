@@ -55,7 +55,9 @@ router.get('/stream/:videoId/:assetName', (req, res, next) => {
 // 5. Session and Device Controls (Feature D)
 router.post('/session/heartbeat', protect, lmsVideoController.sessionHeartbeat);
 router.post('/session/revoke', protect, authorize('ADMIN', 'SUPER_ADMIN'), lmsVideoController.revokeSession);
-// 6. Learning Progress & Notes Tracking (Feature E)
+// 6. Learning Progress, Classroom Overview & Notes Tracking (Feature E)
+router.get('/classroom', protect, lmsVideoController.getClassroomOverview);
+router.get('/classroom/batch/:courseId', protect, lmsVideoController.getBatchDashboard);
 router.post('/progress/update', protect, lmsVideoController.updateProgress);
 router.get('/progress/:courseId', protect, lmsVideoController.getCourseProgress);
 router.get('/notes/:courseId/:lectureId', protect, lmsVideoController.getLectureNotes);
@@ -63,4 +65,21 @@ router.post('/notes/save', protect, lmsVideoController.saveLectureNotes);
 // 7. Video Management (Super Admin & Teacher Dashboard)
 router.get('/videos', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.getVideos);
 router.get('/videos/:id/status', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.getVideoStatus);
+const verifyCertLimiter = createDistributedRateLimiter({
+    prefix: 'rl:cert_verify:',
+    windowMs: 60 * 1000,
+    max: 40,
+    failurePolicy: 'degraded-pass',
+    message: { success: false, valid: false, message: 'Too many verification attempts. Please wait a minute.' }
+});
+// 8. Admin Classroom, Enrollments & Certificates Management
+router.get('/classroom/settings', lmsVideoController.getPublicClassroomSettings);
+router.get('/certificates/verify/:certificateId', verifyCertLimiter, lmsVideoController.verifyCertificate);
+router.get('/admin/classroom/overview', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.adminGetClassroomOverview);
+router.get('/admin/classroom/courses/:courseId/students', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.adminGetCourseEnrolledStudents);
+router.put('/admin/classroom/courses/:courseId/certificate', protect, authorize('ADMIN', 'SUPER_ADMIN', 'CMS_MANAGER'), lmsVideoController.adminUpdateCourseCertificate);
+router.put('/admin/classroom/settings', protect, authorize('ADMIN', 'SUPER_ADMIN', 'CMS_MANAGER'), lmsVideoController.adminUpdateClassroomSettings);
+router.get('/admin/classroom/announcements', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.adminGetBatchAnnouncements);
+router.post('/admin/classroom/announcements', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.adminCreateBatchAnnouncement);
+router.delete('/admin/classroom/announcements/:id', protect, authorize('ADMIN', 'SUPER_ADMIN', 'TEACHER', 'CMS_MANAGER'), lmsVideoController.adminDeleteBatchAnnouncement);
 export default router;

@@ -198,30 +198,99 @@ function buildSsrBodySnapshot(meta: RouteMeta): string {
   const safeH1 = escapeHtml(meta.h1);
   const safeDesc = escapeHtml(meta.description);
   return `<main>
-      <h1>${safeH1}</h1>
-      <p>${safeDesc}</p>
-      <section aria-label="Highlights">
+      <header>
+        <img src="/img/logo-transparent.png" alt="DK Academy JEE Logo" width="56" height="56" />
+        <h1>${safeH1}</h1>
+        <p>${safeDesc}</p>
+        <nav aria-label="Site navigation">
+          <a href="/">Home</a> |
+          <a href="/courses">Courses</a> |
+          <a href="/offline-courses">Offline Courses</a> |
+          <a href="/online-classes">Online Classes</a> |
+          <a href="/test-series">Test Series</a> |
+          <a href="/pyq">PYQ Bank</a> |
+          <a href="/dpp">DPP</a> |
+          <a href="/free-lectures">Free Lectures</a> |
+          <a href="/bitsat">BITSAT</a> |
+          <a href="/results">Results</a> |
+          <a href="/about">About Us</a> |
+          <a href="/contact">Contact</a>
+        </nav>
+      </header>
+
+      <section aria-label="Academic programs">
+        <h2>Academic Programs &amp; IIT-JEE Batches</h2>
+        <p>DK Academy JEE offers structured classroom and live online programs designed for Class 8–10 Foundation, Class 11, Class 12, and Dropper students preparing for JEE Main, JEE Advanced, and BITSAT.</p>
+        <article>
+          <h3>JEE Main &amp; Advanced 2-Year Ultimate Batch (Class 11)</h3>
+          <p>Complete two-year concept-first curriculum covering Physics, Chemistry, and Mathematics with daily practice problems, weekly NTA CBT mock tests, and personalized doubt solving by DK Sir.</p>
+        </article>
+        <article>
+          <h3>JEE Main &amp; Advanced 1-Year Target Batch (Class 12 &amp; Droppers)</h3>
+          <p>Intensive rank-booster program combining core syllabus mastery, 10+ years previous year question analysis, and 20–30 second inspection techniques for faster exam solving.</p>
+        </article>
+        <article>
+          <h3>BITSAT Speed &amp; Accuracy Program</h3>
+          <p>Dedicated mock tests, logical reasoning drills, and high-speed calculation strategies aligned with the official BITSAT computer-based pattern.</p>
+        </article>
+      </section>
+
+      <section aria-label="Faculty and mentorship">
+        <h2>Concept-First Mentorship by Dharmendra Kumar (DK Sir)</h2>
+        <img src="/img/founder.jpeg" alt="Dharmendra Kumar (DK Sir), Founder of DK Academy JEE" width="320" height="320" />
+        <img src="/img/dk-sir-real.jpg" alt="DK Sir teaching IIT-JEE Mathematics shortcuts" width="320" height="240" />
+        <p>Founded by Dharmendra Kumar (DK Sir), DK Academy JEE focuses on building mathematical intuition instead of rote memorization. Students learn how to eliminate options, inspect symmetry, and solve complex JEE Main and Advanced problems accurately under exam pressure.</p>
+        <h3>Core Teaching Principles</h3>
         <ul>
           <li>Small offline classroom batches (15–20 students max) at Dwarka Sector 12, New Delhi</li>
-          <li>Concept-first IIT-JEE Mathematics mentoring with 20–30s inspection shortcuts by DK Sir</li>
-          <li>Free video lectures, PYQ bank, chapter-wise DPPs, and NTA CBT mock test series</li>
+          <li>High-speed 20–30 second inspection shortcuts for Calculus, Algebra, and Coordinate Geometry</li>
+          <li>Daily Practice Problems (DPPs) with detailed step-by-step solutions and video explanations</li>
+          <li>Structured student classroom with progress tracking, live batch leaderboard, and verified completion certificates</li>
         </ul>
       </section>
-      <nav aria-label="Site navigation">
-        <a href="/">Home</a> |
-        <a href="/courses">Courses</a> |
-        <a href="/offline-courses">Offline Courses</a> |
-        <a href="/online-classes">Online Classes</a> |
-        <a href="/test-series">Test Series</a> |
-        <a href="/pyq">PYQ Bank</a> |
-        <a href="/dpp">DPP</a> |
-        <a href="/free-lectures">Free Lectures</a> |
-        <a href="/bitsat">BITSAT</a> |
-        <a href="/results">Results</a>
-      </nav>
+
+      <section aria-label="Free learning resources">
+        <h2>Free IIT-JEE Study Resources &amp; NTA CBT Practice</h2>
+        <article>
+          <h3>Free Video Lectures</h3>
+          <p>Explore topic-wise Mathematics masterclasses covering Differential Calculus, Integral Calculus, Coordinate Geometry, Matrices, Determinants, and Probability taught by DK Sir.</p>
+        </article>
+        <article>
+          <h3>PYQ Bank &amp; Chapter-Wise DPP Sheets</h3>
+          <p>Practice authentic JEE Main, JEE Advanced, and BITSAT previous year questions organized by chapter, shift, and difficulty level with instant answer keys and analysis.</p>
+        </article>
+        <article>
+          <h3>All-India NTA CBT Test Series</h3>
+          <p>Simulate the real exam interface with full-length and part-syllabus computer-based mock tests, accuracy metrics, time-per-question tracking, and comparative percentile reports.</p>
+        </article>
+      </section>
+
+      <section aria-label="Results and achievements">
+        <h2>Verified Student Results &amp; Hall of Fame</h2>
+        <img src="/img/dk-results-banner.jpeg" alt="DK Academy JEE student results and selections banner" width="640" height="320" />
+        <p>Every year students trained at our Dwarka Sector 12 center and online batches secure top percentiles in JEE Main, JEE Advanced, and BITSAT across India.</p>
+      </section>
+
+      <section aria-label="Frequently asked questions">
+        <h2>Frequently Asked Questions</h2>
+        <article>
+          <h3>Where is the DK Academy JEE offline center located?</h3>
+          <p>Our offline classroom center is located at Manish Chamber, Office 55 &amp; 56, Plot No. 7, LSC, Sector 12, Dwarka, New Delhi – 110078, near Bal Bharati International School and Bal Bhavan International School.</p>
+        </article>
+        <article>
+          <h3>Are online classes and recorded lectures available for students outside Delhi?</h3>
+          <p>Yes. Students across India can join live interactive online batches, access recorded HD lectures, attempt NTA CBT tests, download DPPs, and earn verified course completion certificates through the DK Academy Classroom.</p>
+        </article>
+        <article>
+          <h3>How can parents or students verify a certificate issued by DK Academy JEE?</h3>
+          <p>Every course completion certificate carries a unique Certificate ID stored in our database and can be publicly verified at <a href="/verify">dkacademyjee.com/verify</a>.</p>
+        </article>
+      </section>
+
       <footer>
-        <p>Contact: <a href="tel:${ORG_PHONE}">${ORG_PHONE_DISPLAY}</a> | <a href="mailto:${ORG_EMAIL}">${ORG_EMAIL}</a> | Dwarka Sector 12, New Delhi, India</p>
-        <p><a href="/about">About</a> | <a href="/contact">Contact</a> | <a href="/privacy">Privacy Policy</a> | <a href="/terms">Terms &amp; Conditions</a> | <a href="${SOCIAL_PROFILES[0]}" rel="noopener noreferrer">LinkedIn</a> | <a href="${SOCIAL_PROFILES[1]}" rel="noopener noreferrer">Instagram</a></p>
+        <h2>Admissions &amp; Contact Information</h2>
+        <p>Phone: <a href="tel:${ORG_PHONE}">${ORG_PHONE_DISPLAY}</a> | Email: <a href="mailto:${ORG_EMAIL}">${ORG_EMAIL}</a> | Address: Dwarka Sector 12, New Delhi – 110078, India</p>
+        <p><a href="/about">About</a> | <a href="/contact">Contact</a> | <a href="/verify">Verify Certificate</a> | <a href="/privacy">Privacy Policy</a> | <a href="/terms">Terms &amp; Conditions</a> | <a href="${SOCIAL_PROFILES[0]}" rel="noopener noreferrer">LinkedIn</a> | <a href="${SOCIAL_PROFILES[1]}" rel="noopener noreferrer">Instagram</a></p>
       </footer>
     </main>`;
 }
