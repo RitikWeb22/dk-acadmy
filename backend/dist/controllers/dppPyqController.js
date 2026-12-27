@@ -253,12 +253,6 @@ const hasDppAccess = (doc, req) => {
 };
 const sanitizeDppDocForRequester = (raw, req) => {
     const doc = { ...raw };
-    if (Array.isArray(doc.questions) &&
-        doc.questions.length === 4 &&
-        doc.questions.every((q) => q.id && (String(q.id).startsWith('q-sample-') || String(q.id).startsWith('q-math-')))) {
-        doc.questions = [];
-        doc.questionsCount = 0;
-    }
     const admin = isDppAdmin(req);
     if (!admin) {
         delete doc.unlockedStudents;
