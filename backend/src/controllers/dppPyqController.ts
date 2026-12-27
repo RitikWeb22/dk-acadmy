@@ -638,10 +638,27 @@ export const updateDppPyq = async (req: Request, res: Response): Promise<void> =
     const { id } = req.params;
     const updates = { ...req.body };
 
-    // Strip immutable/reserved properties to prevent MongoServerError
+    // Strip immutable/reserved/display-only properties to prevent MongoServerError
     delete (updates as any)._id;
+    delete (updates as any).__v;
     delete (updates as any).createdAt;
     delete (updates as any).updatedAt;
+    delete (updates as any).indexNo;
+    delete (updates as any).createdAtFormatted;
+    if (updates.id === undefined || updates.id === null || String(updates.id).trim() === '') {
+      delete (updates as any).id;
+    }
+    if (updates.slug === undefined || updates.slug === null || String(updates.slug).trim() === '') {
+      delete (updates as any).slug;
+    }
+    if (typeof updates.title === 'string') {
+      const trimmedTitle = updates.title.trim();
+      if (!trimmedTitle) {
+        delete (updates as any).title;
+      } else {
+        updates.title = trimmedTitle;
+      }
+    }
 
     if (updates.questions && Array.isArray(updates.questions)) {
       const firstNonEmpty = (...vals: any[]): string => {
