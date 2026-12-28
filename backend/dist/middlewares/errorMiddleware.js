@@ -59,6 +59,31 @@ export const errorHandler = (err, req, res, next) => {
         statusCode = 401;
         message = 'Authentication token has expired. Please sign in again.';
     }
+    // 7. Handle Multer file upload errors
+    else if (err.name === 'MulterError') {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+            statusCode = 413;
+            message = 'Uploaded file exceeds the maximum allowed size limit.';
+        }
+        else {
+            statusCode = 400;
+            message = err.message || 'File upload validation failed.';
+        }
+    }
+    // 8. Handle malformed JSON body & oversized payload errors from express.json()
+    else if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400)) {
+        statusCode = 400;
+        message = 'Malformed JSON in request body.';
+    }
+    else if (err.type === 'entity.too.large' || err.status === 413) {
+        statusCode = 413;
+        message = 'Request payload exceeds the maximum allowed size.';
+    }
+    // Guard against double-send if response already started
+    if (res.headersSent) {
+        next(err);
+        return;
+    }
     // Log error using Pino with correlation ID
     if (env.NODE_ENV !== 'test') {
         const errorDetails = {

@@ -384,15 +384,20 @@ export const normalizeIp = (raw: string): string => {
 };
 
 export const extractClientIp = (req: Request): string => {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return normalizeIp(forwarded);
+  // Rely on Express req.ip (respects `trust proxy: 1`) to prevent X-Forwarded-For spoofing
+  const expressIp = normalizeIp(req.ip || '');
+  if (expressIp) {
+    return expressIp;
+  }
+  const socketIp = normalizeIp(req.socket?.remoteAddress || '');
+  if (socketIp) {
+    return socketIp;
   }
   const realIp = req.headers['x-real-ip'];
   if (typeof realIp === 'string' && realIp.trim()) {
     return normalizeIp(realIp);
   }
-  return normalizeIp(req.ip || req.socket?.remoteAddress || '');
+  return '';
 };
 
 export const recordRateLimitHit = (

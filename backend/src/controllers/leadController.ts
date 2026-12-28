@@ -186,9 +186,9 @@ export const getAllLeads = async (req: Request, res: Response): Promise<void> =>
 export const getLeadById = async (req: Request, res: Response): Promise<void> => {
   try {
     const id = String(req.params.id);
-    const lead = await Lead.findOne({
-      $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { leadId: id }]
-    });
+    const orClauses: Record<string, any>[] = [{ leadId: id }];
+    if (/^[0-9a-fA-F]{24}$/.test(id)) orClauses.unshift({ _id: id });
+    const lead = await Lead.findOne({ $or: orClauses });
 
     if (!lead) {
       res.status(404).json({ success: false, message: 'Inquiry / Lead record not found' });
@@ -205,23 +205,25 @@ export const getLeadById = async (req: Request, res: Response): Promise<void> =>
 export const updateLead = async (req: Request, res: Response): Promise<void> => {
   try {
     const id = String(req.params.id);
-    const updates = req.body;
+    const updates = req.body || {};
 
-    const lead = await Lead.findOne({
-      $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { leadId: id }]
-    });
+    const orClauses: Record<string, any>[] = [{ leadId: id }];
+    if (/^[0-9a-fA-F]{24}$/.test(id)) orClauses.unshift({ _id: id });
+    const lead = await Lead.findOne({ $or: orClauses });
 
     if (!lead) {
       res.status(404).json({ success: false, message: 'Lead not found' });
       return;
     }
 
-    // Editable fields
-    if (updates.fullName !== undefined) lead.fullName = updates.fullName.trim();
-    if (updates.mobile !== undefined) lead.mobile = updates.mobile.trim().replace(/\D/g, '');
-    if (updates.email !== undefined) lead.email = updates.email ? updates.email.trim().toLowerCase() : undefined;
-    if (updates.subject !== undefined) lead.subject = updates.subject.trim();
-    if (updates.message !== undefined) lead.message = updates.message.trim();
+    // Editable fields (type-guarded against non-string payloads)
+    if (typeof updates.fullName === 'string') lead.fullName = updates.fullName.trim();
+    if (typeof updates.mobile === 'string') lead.mobile = updates.mobile.trim().replace(/\D/g, '');
+    if (updates.email !== undefined) {
+      lead.email = typeof updates.email === 'string' && updates.email.trim() ? updates.email.trim().toLowerCase() : undefined;
+    }
+    if (typeof updates.subject === 'string') lead.subject = updates.subject.trim();
+    if (typeof updates.message === 'string') lead.message = updates.message.trim();
     if (updates.currentClass !== undefined) lead.currentClass = updates.currentClass;
     if (updates.targetBatch !== undefined) lead.targetBatch = updates.targetBatch;
     if (updates.preferredTime !== undefined) lead.preferredTime = updates.preferredTime;
@@ -259,9 +261,9 @@ export const updateLead = async (req: Request, res: Response): Promise<void> => 
 export const deleteLead = async (req: Request, res: Response): Promise<void> => {
   try {
     const id = String(req.params.id);
-    const deleted = await Lead.findOneAndDelete({
-      $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { leadId: id }]
-    });
+    const orClauses: Record<string, any>[] = [{ leadId: id }];
+    if (/^[0-9a-fA-F]{24}$/.test(id)) orClauses.unshift({ _id: id });
+    const deleted = await Lead.findOneAndDelete({ $or: orClauses });
 
     if (!deleted) {
       res.status(404).json({ success: false, message: 'Lead not found or already deleted' });
@@ -284,9 +286,13 @@ export const deleteLead = async (req: Request, res: Response): Promise<void> => 
 // Bulk delete leads
 export const bulkDeleteLeads = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { ids } = req.body;
+    const { ids } = req.body || {};
     if (!Array.isArray(ids) || ids.length === 0) {
       res.status(400).json({ success: false, message: 'Invalid or empty IDs array' });
+      return;
+    }
+    if (ids.length > 500) {
+      res.status(400).json({ success: false, message: 'Cannot delete more than 500 leads in a single request' });
       return;
     }
 

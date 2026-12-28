@@ -3,6 +3,7 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { fileURLToPath } from 'url';
 import { createDistributedRateLimiter } from '../middlewares/securityMiddleware.js';
 import { uploadMedia, deleteMedia } from '../controllers/uploadController.js';
 import { protect, authorize } from '../middlewares/authMiddleware.js';
@@ -15,8 +16,8 @@ const uploadRateLimiter = createDistributedRateLimiter({
     failurePolicy: 'fail-closed',
     message: { success: false, message: 'Too many upload requests, please try again later.' }
 });
-// Setup disk storage for direct multipart file uploads (resolve canonical uploads dir regardless of cwd)
-const __uploadRoutesDir = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+// Setup disk storage for direct multipart file uploads (resolve canonical uploads dir regardless of cwd or spaces in path)
+const __uploadRoutesDir = path.dirname(fileURLToPath(import.meta.url));
 const uploadDir = path.resolve(__uploadRoutesDir, '../../public/uploads');
 if (!fs.existsSync(uploadDir)) {
     fs.mkdirSync(uploadDir, { recursive: true });
@@ -91,6 +92,7 @@ router.get('/file/:filename', (req, res) => {
         return res.status(403).json({ error: 'File type not permitted for download' });
     }
     const candidateDirs = [
+        uploadDir,
         path.resolve(process.cwd(), 'backend', 'public', 'uploads'),
         path.resolve(process.cwd(), 'public', 'uploads'),
         path.resolve(process.cwd(), 'frontend', 'public', 'uploads'),

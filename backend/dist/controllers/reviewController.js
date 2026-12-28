@@ -131,7 +131,7 @@ export const updateReviewStatus = async (req, res) => {
     try {
         const { id } = req.params;
         const { status } = req.body;
-        if (!['APPROVED', 'PENDING', 'HIDDEN', 'FLAGGED'].includes(status)) {
+        if (!['APPROVED', 'PENDING', 'REJECTED', 'HIDDEN', 'FLAGGED'].includes(status)) {
             res.status(400).json({ success: false, message: 'Invalid status' });
             return;
         }
@@ -154,8 +154,10 @@ export const updateReviewStatus = async (req, res) => {
 export const replyToReview = async (req, res) => {
     try {
         const { id } = req.params;
-        const { content } = req.body;
-        if (!content || !content.trim()) {
+        const rawReply = typeof req.body.content === 'string' && req.body.content.trim()
+            ? req.body.content
+            : req.body.replyContent;
+        if (!rawReply || typeof rawReply !== 'string' || !rawReply.trim()) {
             res.status(400).json({ success: false, message: 'Reply content cannot be empty' });
             return;
         }
@@ -167,7 +169,7 @@ export const replyToReview = async (req, res) => {
         const adminReply = {
             adminId: req.user?._id?.toString() || 'director_admin',
             adminName: req.user?.name || 'DK Sir (Director)',
-            content: content.trim(),
+            content: rawReply.trim(),
             createdAt: review.adminReply?.createdAt || new Date(),
             updatedAt: new Date()
         };

@@ -18,11 +18,8 @@ DirectoryIndex index.html index.php
     RewriteRule .* - [E=noconntimeout:1]
 </IfModule>
 
-# 3. Web Application Firewall / ModSecurity Exceptions
-<IfModule mod_security.c>
-    SecFilterEngine Off
-    SecFilterScanPOST Off
-</IfModule>
+# 3. Web Application Firewall / ModSecurity
+# Keep ModSecurity active; configure narrowly scoped rules at the host level if needed.
 
 # 4. Single Page Application (SPA) Routing & Reverse Proxying
 <IfModule mod_rewrite.c>
@@ -55,8 +52,8 @@ DirectoryIndex index.html index.php
 <IfModule mod_headers.c>
     Header set Connection "keep-alive"
     
-    # Allow web fonts, images, scripts and PDFs to be loaded without CORS/403 blocks
-    <FilesMatch "\.(ttf|ttc|otf|eot|woff|woff2|css|js|png|jpg|jpeg|gif|svg|webp|ico|pdf)$">
+    # Allow web fonts, images, and static assets to be loaded without CORS/403 blocks
+    <FilesMatch "\.(ttf|ttc|otf|eot|woff|woff2|css|js|png|jpg|jpeg|gif|svg|webp|ico)$">
         Header set Access-Control-Allow-Origin "*"
         Header set Access-Control-Allow-Methods "GET, OPTIONS"
         Header set Access-Control-Allow-Headers "Origin, X-Requested-With, Content-Type, Accept"

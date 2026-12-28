@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { fileURLToPath } from 'url';
 import { cloudinary } from '../config/cloudinary.js';
 import { env } from '../config/env.js';
 import {
@@ -66,8 +67,8 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
       // Storing in public/uploads guarantees 100% reliable viewing & downloading in all browsers.
       // -------------------------------------------------------------
       if (isPdf) {
-        // Resolve canonical backend/public/uploads directory asynchronously (avoids 4x sync copyFileSync & nested backend/backend paths)
-        const __ctrlDir = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+        // Resolve canonical backend/public/uploads directory asynchronously (handles spaces in path & avoids nested dirs)
+        const __ctrlDir = path.dirname(fileURLToPath(import.meta.url));
         const canonicalUploadsDir = path.resolve(__ctrlDir, '../../public/uploads');
         await fs.promises.mkdir(canonicalUploadsDir, { recursive: true });
 
@@ -93,9 +94,23 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
         return;
       }
 
+      const safeFolderMultipart =
+        typeof folder === 'string' && /^[a-zA-Z0-9_\-\/]{1,64}$/.test(folder.trim()) && !folder.includes('..')
+          ? folder.trim()
+          : 'dk-academy';
+      const allowedResourceTypesMultipart = new Set(['image', 'raw', 'video', 'auto']);
+      const safeResourceTypeMultipart =
+        typeof resource_type === 'string' && allowedResourceTypesMultipart.has(resource_type)
+          ? resource_type
+          : isVideo
+          ? 'video'
+          : isImage
+          ? 'image'
+          : 'auto';
+
       const uploadOptions: any = {
-        folder: folder || 'dk-academy',
-        resource_type: resource_type || (isVideo ? 'video' : isImage ? 'image' : 'auto')
+        folder: safeFolderMultipart,
+        resource_type: safeResourceTypeMultipart
       };
 
       try {
@@ -329,11 +344,10 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
 
           const isVideo = ext === 'mp4' || ext === 'webm' || ext === 'mov';
           const filename = `${crypto.randomUUID()}.${ext}`;
-          const uploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
+          const __ctrlDirFallback = path.dirname(fileURLToPath(import.meta.url));
+          const uploadsDir = path.resolve(__ctrlDirFallback, '../../public/uploads');
 
-          if (!fs.existsSync(uploadsDir)) {
-            fs.mkdirSync(uploadsDir, { recursive: true });
-          }
+          await fs.promises.mkdir(uploadsDir, { recursive: true });
 
           const filePath = path.join(uploadsDir, filename);
           if (!path.resolve(filePath).startsWith(uploadsDir + path.sep)) {
@@ -341,11 +355,11 @@ export const uploadMedia = async (req: Request, res: Response): Promise<void> =>
             return;
           }
 
-          fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
+          await fs.promises.writeFile(filePath, Buffer.from(base64Data, 'base64'));
 
           const localThreatScan = scanFileForMaliciousContent(filePath, ext);
           if (!verifyMagicBytes(filePath, ext) || !localThreatScan.safe) {
-            if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+            await fs.promises.unlink(filePath).catch(() => {});
             res.status(400).json({
               success: false,
               message: localThreatScan.safe ? 'Invalid file signature in payload' : `Security Alert: ${localThreatScan.reason}`
@@ -415,7 +429,10 @@ export const deleteMedia = async (req: Request, res: Response): Promise<void> =>
       /^[0-9a-f-]{36}\./i.test(publicId)
     ) {
       const sanitizedFileName = path.basename(publicId);
+      const __ctrlDirDelete = path.dirname(fileURLToPath(import.meta.url));
+      const canonicalDeleteDir = path.resolve(__ctrlDirDelete, '../../public/uploads');
       const candidateDirs = [
+        canonicalDeleteDir,
         path.resolve(process.cwd(), 'backend', 'public', 'uploads'),
         path.resolve(process.cwd(), 'public', 'uploads'),
         path.resolve(process.cwd(), 'frontend', 'public', 'uploads'),

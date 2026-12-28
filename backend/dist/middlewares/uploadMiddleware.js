@@ -17,7 +17,7 @@ export const uploadPdfMiddleware = multer({
             cb(null, true);
         }
         else {
-            cb(new Error('Only PDF (.pdf), Word (.docx, .doc), or plain text (.txt, .csv, .tsv) documents are allowed.'));
+            cb(new Error('Only PDF (.pdf), Word (.docx), or plain text (.txt, .csv, .tsv) documents are allowed.'));
         }
     }
 });
