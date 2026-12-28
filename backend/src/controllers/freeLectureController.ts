@@ -538,7 +538,7 @@ const sanitizeFreeLectureForRequester = (lec: any, req: Request) => {
 
 export const getFreeLectures = async (req: Request, res: Response): Promise<void> => {
   try {
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     await ensureSeedData();
@@ -634,6 +634,9 @@ export const getFreeLectures = async (req: Request, res: Response): Promise<void
  */
 export const getFreeLectureById = async (req: Request, res: Response): Promise<void> => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     const { id } = req.params;
     const idStr = String(id);
     const isObjectId = mongoose.Types.ObjectId.isValid(idStr);
@@ -756,6 +759,7 @@ export const createFreeLecture = async (req: Request, res: Response): Promise<vo
     });
 
     const saved = await newLecture.save();
+    await cacheDel('courses:all', ...(saved.trackId ? [`course:${saved.trackId}`] : [])).catch(() => {});
     try {
       broadcastFreeLectureCreated(saved);
     } catch (sockErr: any) {
@@ -894,6 +898,7 @@ export const updateCourseTrack = async (req: Request, res: Response): Promise<vo
       $or: [{ trackId: cleanTrackId }, { trackTitle: cleanTrackId }]
     });
 
+    await cacheDel('courses:all', ...(cleanTrackId ? [`course:${cleanTrackId}`] : [])).catch(() => {});
     for (const lec of updatedLectures) {
       broadcastFreeLectureUpdated(lec);
     }
@@ -933,6 +938,7 @@ export const deleteCourseTrack = async (req: Request, res: Response): Promise<vo
     const idsToDelete = lectures.map(l => l._id);
     await FreeLecture.deleteMany({ _id: { $in: idsToDelete } });
 
+    await cacheDel('courses:all', ...(cleanTrackId ? [`course:${cleanTrackId}`] : [])).catch(() => {});
     for (const lec of lectures) {
       broadcastFreeLectureDeleted(lec.id || String(lec._id), {
         _id: lec._id,
@@ -968,6 +974,7 @@ export const deleteFreeLecture = async (req: Request, res: Response): Promise<vo
       return;
     }
 
+    await cacheDel('courses:all', ...(deleted.trackId ? [`course:${deleted.trackId}`] : [])).catch(() => {});
     broadcastFreeLectureDeleted(deleted.id || String(id), {
       _id: deleted._id,
       title: deleted.title,
@@ -1006,6 +1013,7 @@ export const enforce5FreeRule = async (req: Request, res: Response): Promise<voi
     }
 
     const allLectures = await FreeLecture.find({}).sort({ trackId: 1, order: 1 });
+    await cacheDel('courses:all', ...tracks.map((tid) => `course:${tid}`)).catch(() => {});
 
     res.status(200).json({
       success: true,

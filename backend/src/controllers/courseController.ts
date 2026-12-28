@@ -173,18 +173,32 @@ const sanitizeCourseForRequester = (course: any, req: Request) => {
 
 export const getAllCourses = async (req: Request, res: Response): Promise<void> => {
   try {
+    // Responses vary by auth/enrollment state; disable browser/proxy caching & ETag 304 races
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     const { category, targetClass, mode, goal, academicSession, status, includeDrafts, search, page, limit } = req.query;
     const filter: any = {};
     const requesterIsAdmin = isCourseAdmin(req);
 
     // Exclude permanently deleted courses
-    const deletedConfig = await CMSConfig.findOne({ key: 'deleted_course_ids' }).lean().catch(() => null);
-    const deletedIds: string[] = Array.isArray(deletedConfig?.data) ? deletedConfig.data : [];
+    let deletedIdsFailed = false;
+    const deletedConfig = await CMSConfig.findOne({ key: 'deleted_course_ids' })
+      .lean()
+      .catch(() => {
+        deletedIdsFailed = true;
+        return null;
+      });
+    const deletedIds: string[] = Array.isArray(deletedConfig?.data)
+      ? deletedConfig.data.map((id: any) => String(id || '').trim()).filter(Boolean)
+      : [];
 
     const isDefaultQuery = !category && !targetClass && !mode && !goal && !academicSession && !status && !includeDrafts && !search && !page && !limit;
     if (isDefaultQuery && !requesterIsAdmin) {
       const cachedCourses = await cacheGet<any[]>('courses:all');
-      if (cachedCourses && Array.isArray(cachedCourses)) {
+      // Never serve a poisoned empty array from Redis cache
+      if (Array.isArray(cachedCourses) && cachedCourses.length > 0) {
         const filteredCached = deletedIds.length > 0
           ? cachedCourses.filter((c: any) =>
               !deletedIds.includes(String(c._id)) &&
@@ -193,9 +207,11 @@ export const getAllCourses = async (req: Request, res: Response): Promise<void> 
               !deletedIds.includes(c.title)
             )
           : cachedCourses;
-        const safeCached = filteredCached.map((c: any) => sanitizeCourseForRequester(c, req));
-        res.status(200).json({ success: true, count: safeCached.length, deletedIds, data: safeCached });
-        return;
+        if (filteredCached.length > 0) {
+          const safeCached = filteredCached.map((c: any) => sanitizeCourseForRequester(c, req));
+          res.status(200).json({ success: true, count: safeCached.length, deletedIds, data: safeCached });
+          return;
+        }
       }
     }
 
@@ -272,12 +288,17 @@ export const getAllCourses = async (req: Request, res: Response): Promise<void> 
 
     // Also synthesize course tracks from FreeLecture collection that are not already in Course collection
     const existingSlugs = new Set(rawCourses.map((c: any) => String(c.slug || '').toLowerCase()));
+    let freeLecturesFailed = false;
     const freeLectures = await FreeLecture.find(
       deletedIds.length > 0 ? { trackId: { $nin: deletedIds }, title: { $nin: deletedIds } } : {}
     )
       .sort({ trackId: 1, order: 1 })
       .lean()
-      .catch(() => []);
+      .catch((err) => {
+        freeLecturesFailed = true;
+        logger.warn({ err: err?.message || err }, '[getAllCourses] FreeLecture query failed; skipping cache write');
+        return [];
+      });
 
     const trackMap = new Map<string, any[]>();
     for (const lec of freeLectures) {
@@ -355,7 +376,8 @@ export const getAllCourses = async (req: Request, res: Response): Promise<void> 
     });
 
     const courses = [...rawCourses, ...synthesizedTrackCourses];
-    if (isDefaultQuery && !requesterIsAdmin) {
+    // Never poison Redis with empty or partially degraded results
+    if (isDefaultQuery && !requesterIsAdmin && !freeLecturesFailed && !deletedIdsFailed && courses.length > 0) {
       await cacheSet('courses:all', courses, 60);
     }
     const safeCourses = courses.map((c: any) => sanitizeCourseForRequester(c, req));
@@ -367,12 +389,17 @@ export const getAllCourses = async (req: Request, res: Response): Promise<void> 
 
 export const getCourseBySlug = async (req: Request, res: Response): Promise<void> => {
   try {
+    // Responses vary by auth/enrollment state; disable browser/proxy caching & ETag 304 races
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     const slug = String(req.params.slug);
     const cacheKey = `course:${slug}`;
     const requesterIsAdmin = isCourseAdmin(req);
 
     const cachedCourse = await cacheGet(cacheKey);
-    if (cachedCourse) {
+    if (cachedCourse && typeof cachedCourse === 'object' && (cachedCourse._id || cachedCourse.id || cachedCourse.slug)) {
       if (
         !requesterIsAdmin &&
         (String(cachedCourse.status || '').toLowerCase() === 'draft' ||
@@ -386,17 +413,26 @@ export const getCourseBySlug = async (req: Request, res: Response): Promise<void
       return;
     }
 
-    let course: any = await Course.findOne({
-      $or: [{ slug }, { _id: slug.match(/^[0-9a-fA-F]{24}$/) ? slug : null }]
-    }).lean();
+    const courseLookupOr: Record<string, any>[] = [{ slug }];
+    if (/^[0-9a-fA-F]{24}$/.test(slug)) {
+      courseLookupOr.push({ _id: slug });
+    }
+    let course: any = await Course.findOne({ $or: courseLookupOr }).lean();
 
-    // Query matching FreeLecture records for this course/track
-    const freeLectures = await FreeLecture.find({
-      $or: [{ trackId: slug }, { trackTitle: course?.title }]
-    })
+    // Query matching FreeLecture records for this course/track (never pass undefined trackTitle)
+    const freeLecOr: Record<string, any>[] = [{ trackId: slug }];
+    if (course?.title && typeof course.title === 'string' && course.title.trim()) {
+      freeLecOr.push({ trackTitle: course.title });
+    }
+    let freeLecturesFailed = false;
+    const freeLectures = await FreeLecture.find({ $or: freeLecOr })
       .sort({ order: 1 })
       .lean()
-      .catch(() => []);
+      .catch((err) => {
+        freeLecturesFailed = true;
+        logger.warn({ err: err?.message || err, slug }, '[getCourseBySlug] FreeLecture query failed; skipping cache write');
+        return [];
+      });
 
     // If not found in Course collection, try synthesizing from FreeLecture
     if (!course) {
@@ -502,7 +538,9 @@ export const getCourseBySlug = async (req: Request, res: Response): Promise<void
       return;
     }
 
-    await cacheSet(cacheKey, course, 60);
+    if (!freeLecturesFailed && course) {
+      await cacheSet(cacheKey, course, 60);
+    }
     res.status(200).json({ success: true, data: sanitizeCourseForRequester(course, req) });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
