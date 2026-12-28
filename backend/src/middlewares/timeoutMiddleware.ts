@@ -21,6 +21,7 @@ export const requestTimeout = (options: TimeoutOptions = {}) => {
       req.path.includes('/upload') ||
       req.path.includes('/math-import') ||
       req.path.includes('/video') ||
+      req.path.includes('/drive-stream') ||
       req.path.includes('/import');
 
     const timeoutLimit = isHeavyRoute ? extendedTimeoutMs : defaultTimeoutMs;

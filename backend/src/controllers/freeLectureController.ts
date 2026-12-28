@@ -7,7 +7,8 @@ import {
   broadcastFreeLectureCreated,
   broadcastFreeLectureUpdated,
   broadcastFreeLectureDeleted,
-  broadcastCourseUpdated
+  broadcastCourseUpdated,
+  broadcastCMSUpdated
 } from '../sockets/socket.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
 import { logger } from '../config/logger.js';
@@ -536,6 +537,21 @@ const sanitizeFreeLectureForRequester = (lec: any, req: Request) => {
   return locked;
 };
 
+const getEffectiveTrackOrder = (lec: any): number => {
+  return typeof lec?.trackOrder === 'number' && lec.trackOrder > 0 ? lec.trackOrder : 999999;
+};
+
+const sortByTrackOrderThenLectureOrder = (list: any[]): any[] =>
+  [...list].sort((a, b) => {
+    const tA = getEffectiveTrackOrder(a);
+    const tB = getEffectiveTrackOrder(b);
+    if (tA !== tB) return tA - tB;
+    const tidA = String(a?.trackId || '');
+    const tidB = String(b?.trackId || '');
+    if (tidA !== tidB) return tidA.localeCompare(tidB);
+    return (Number(a?.order) || 0) - (Number(b?.order) || 0);
+  });
+
 export const getFreeLectures = async (req: Request, res: Response): Promise<void> => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -577,7 +593,7 @@ export const getFreeLectures = async (req: Request, res: Response): Promise<void
       const pagination = getPagination(page, limit, 20, 100);
       const [lectures, total, freeCount] = await Promise.all([
         FreeLecture.find(filter)
-          .sort({ trackId: 1, order: 1 })
+          .sort({ trackOrder: 1, trackId: 1, order: 1 })
           .skip(pagination.skip)
           .limit(pagination.limit)
           .lean(),
@@ -586,7 +602,9 @@ export const getFreeLectures = async (req: Request, res: Response): Promise<void
       ]);
 
       const paidCount = Math.max(0, total - freeCount);
-      const safeLectures = lectures.map((l: any) => sanitizeFreeLectureForRequester(l, req));
+      const safeLectures = sortByTrackOrderThenLectureOrder(lectures).map((l: any) =>
+        sanitizeFreeLectureForRequester(l, req)
+      );
 
       res.status(200).json({
         success: true,
@@ -606,13 +624,15 @@ export const getFreeLectures = async (req: Request, res: Response): Promise<void
     }
 
     const [lectures, totalLectures, freeCount] = await Promise.all([
-      FreeLecture.find(filter).sort({ trackId: 1, order: 1 }).lean(),
+      FreeLecture.find(filter).sort({ trackOrder: 1, trackId: 1, order: 1 }).lean(),
       FreeLecture.countDocuments({}),
       FreeLecture.countDocuments({ isFree: true })
     ]);
 
     const paidCount = Math.max(0, totalLectures - freeCount);
-    const safeLectures = lectures.map((l: any) => sanitizeFreeLectureForRequester(l, req));
+    const safeLectures = sortByTrackOrderThenLectureOrder(lectures).map((l: any) =>
+      sanitizeFreeLectureForRequester(l, req)
+    );
 
     res.status(200).json({
       success: true,
@@ -670,6 +690,7 @@ export const createFreeLecture = async (req: Request, res: Response): Promise<vo
       subject = 'Mathematics',
       trackId = 'free-math-calculus-shortcuts',
       trackTitle = 'Differential Calculus Shortcuts',
+      trackOrder,
       order,
       duration = '45 min',
       isFree,
@@ -729,12 +750,29 @@ export const createFreeLecture = async (req: Request, res: Response): Promise<vo
       ? thumbnailUrl.trim()
       : '/img/dk-sir.jpg';
 
+    // Determine trackOrder (inherit existing track's position if not provided)
+    let resolvedTrackOrder =
+      trackOrder !== undefined && Number.isFinite(Number(trackOrder)) && Number(trackOrder) >= 0
+        ? Math.floor(Number(trackOrder))
+        : undefined;
+    if (resolvedTrackOrder === undefined) {
+      const existingInTrack = await FreeLecture.findOne({ trackId: safeTrackId })
+        .select('trackOrder')
+        .lean()
+        .catch(() => null);
+      resolvedTrackOrder =
+        typeof existingInTrack?.trackOrder === 'number' && existingInTrack.trackOrder > 0
+          ? existingInTrack.trackOrder
+          : 0;
+    }
+
     const newLecture = new FreeLecture({
       id: generatedId,
       title: safeTitle,
       subject: safeSubject,
       trackId: safeTrackId,
       trackTitle: trackTitle ? String(trackTitle).trim() : 'Free Lecture Series',
+      trackOrder: resolvedTrackOrder,
       order: lectureOrder,
       duration: duration ? String(duration).trim() : '45 min',
       isFree: finalIsFree,
@@ -868,6 +906,7 @@ export const updateCourseTrack = async (req: Request, res: Response): Promise<vo
     const cleanTrackId = String(trackId || '').trim();
     const {
       trackTitle,
+      trackOrder,
       subject,
       facultyName,
       targetExam,
@@ -880,6 +919,9 @@ export const updateCourseTrack = async (req: Request, res: Response): Promise<vo
 
     const payload: any = {};
     if (trackTitle !== undefined) payload.trackTitle = String(trackTitle).trim();
+    if (trackOrder !== undefined && Number.isFinite(Number(trackOrder)) && Number(trackOrder) >= 0) {
+      payload.trackOrder = Math.floor(Number(trackOrder));
+    }
     if (subject !== undefined) payload.subject = subject;
     if (facultyName !== undefined) payload.facultyName = String(facultyName).trim();
     if (targetExam !== undefined) payload.targetExam = String(targetExam).trim();
@@ -1023,5 +1065,75 @@ export const enforce5FreeRule = async (req: Request, res: Response): Promise<voi
   } catch (error: any) {
     logger.error({ err: error?.message || error }, 'Error enforcing 5-free rule');
     res.status(500).json({ success: false, error: 'Failed to enforce 5-free rule', details: error.message });
+  }
+};
+
+/**
+ * PUT /api/v1/free-lectures/reorder
+ * Reorders Free Lecture tracks/courses (matches PUT /api/v1/courses/reorder & /dpp-pyq/reorder).
+ * Uses `trackOrder` so intra-track lecture `order` (L-1, L-2, ...) is preserved intact.
+ */
+export const reorderFreeLectureTracks = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { items } = req.body || {};
+    if (!Array.isArray(items) || items.length === 0) {
+      res.status(400).json({ success: false, message: 'items array is required with { id, order }' });
+      return;
+    }
+
+    const keysToInvalidate = new Set<string>(['courses:all']);
+    const bulkOps: any[] = [];
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx] as { id: string; order: number };
+      const idStr = String(item?.id || '').trim();
+      if (!idStr) continue;
+
+      const orderVal =
+        typeof item.order === 'number' && Number.isFinite(item.order) && item.order > 0
+          ? Math.floor(item.order)
+          : idx + 1;
+
+      const isObjectId = mongoose.Types.ObjectId.isValid(idStr);
+      let resolvedTrackId = idStr;
+
+      // Resolve trackId if caller passed a FreeLecture document _id or id instead of trackId
+      const byTrackExists = await FreeLecture.exists({ trackId: idStr });
+      if (!byTrackExists) {
+        const doc = await FreeLecture.findOne(
+          isObjectId ? { $or: [{ _id: idStr }, { id: idStr }] } : { id: idStr }
+        )
+          .select('trackId')
+          .lean();
+        if (doc?.trackId) {
+          resolvedTrackId = String(doc.trackId);
+        }
+      }
+
+      keysToInvalidate.add(`course:${resolvedTrackId}`);
+      if (idStr !== resolvedTrackId) keysToInvalidate.add(`course:${idStr}`);
+
+      bulkOps.push({
+        updateMany: {
+          filter: { $or: [{ trackId: resolvedTrackId }, { trackTitle: idStr }] },
+          update: { $set: { trackOrder: orderVal } }
+        }
+      });
+    }
+
+    if (bulkOps.length > 0) {
+      await FreeLecture.bulkWrite(bulkOps, { ordered: false });
+    }
+
+    await cacheDel(...Array.from(keysToInvalidate)).catch(() => {});
+    broadcastCMSUpdated('free_lecture', undefined, { reordered: true, count: bulkOps.length });
+
+    res.status(200).json({
+      success: true,
+      message: `Successfully reordered ${bulkOps.length} free lecture track(s)`
+    });
+  } catch (error: any) {
+    logger.error({ err: error?.message || error }, 'Error reordering free lecture tracks');
+    res.status(500).json({ success: false, message: 'Failed to reorder free lecture tracks', details: error.message });
   }
 };

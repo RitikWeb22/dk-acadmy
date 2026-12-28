@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { lmsVideoController } from '../controllers/lmsVideoController.js';
-import { protect, authorize } from '../middlewares/authMiddleware.js';
+import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { uploadRawVideo, uploadVideoChunk } from '../middlewares/videoUploadMiddleware.js';
 import { createDistributedRateLimiter } from '../middlewares/securityMiddleware.js';
 const router = Router();
@@ -52,6 +52,11 @@ router.get('/stream/:videoId/:assetName', (req, res, next) => {
     }
     next();
 });
+// 4b. Hardened Google Drive Video Stream Proxy (Range streaming + SSRF guard + cookie/free-preview auth)
+router.get('/drive-stream/:fileId', (_req, res, next) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    next();
+}, optionalProtect, lmsVideoController.streamGoogleDriveVideo);
 // 5. Session and Device Controls (Feature D)
 router.post('/session/heartbeat', protect, lmsVideoController.sessionHeartbeat);
 router.post('/session/revoke', protect, authorize('ADMIN', 'SUPER_ADMIN'), lmsVideoController.revokeSession);

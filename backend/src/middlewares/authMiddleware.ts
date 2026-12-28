@@ -287,9 +287,10 @@ const PUBLIC_API_ALLOWLIST: PublicRouteRule[] = [
   // Public Checkout & Webhook (Razorpay signature verified in controller)
   { method: 'POST', pattern: /^\/payment\/(create-order|verify|webhook)$/ },
 
-  // Public Media Viewing & Token-Gated HLS Streaming (token verified in controller)
+  // Public Media Viewing & Token-Gated HLS / Drive Streaming (auth/free-access verified in controller)
   { method: 'GET', pattern: /^\/upload\/(file\/[^/]+|view-pdf)$/ },
   { method: 'GET', pattern: /^\/lms\/stream\/[^/]+\/[^/]+$/ },
+  { method: 'GET', pattern: /^\/lms\/drive-stream\/[^/]+$/ },
 
   // Live Classroom Public/Optional Endpoints (controller enforces role & enrollment)
   { method: 'POST', pattern: /^\/live\/token$/ },

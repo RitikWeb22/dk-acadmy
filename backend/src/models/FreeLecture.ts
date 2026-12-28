@@ -24,6 +24,7 @@ export interface IFreeLecture extends Document {
   subject: 'Mathematics' | 'Physics' | 'Chemistry' | 'Mixed';
   trackId: string;
   trackTitle: string;
+  trackOrder?: number;
   order: number;
   duration: string;
   isFree: boolean;
@@ -62,6 +63,7 @@ const freeLectureSchema = new Schema<IFreeLecture>(
     },
     trackId: { type: String, required: true, default: 'free-math-calculus-shortcuts', index: true },
     trackTitle: { type: String, required: true, default: 'Differential Calculus Shortcuts' },
+    trackOrder: { type: Number, default: 0, index: true },
     order: { type: Number, required: true, default: 1 },
     duration: { type: String, required: true, default: '45 min' },
     isFree: { type: Boolean, required: true, default: true },
@@ -117,6 +119,7 @@ const freeLectureSchema = new Schema<IFreeLecture>(
 );
 
 freeLectureSchema.index({ status: 1, subject: 1 });
+freeLectureSchema.index({ trackOrder: 1, trackId: 1, order: 1 });
 freeLectureSchema.index({ trackId: 1, order: 1 });
 freeLectureSchema.index({ isFree: 1, status: 1, subject: 1, trackId: 1 });
 freeLectureSchema.index({ title: 'text', description: 'text', dppName: 'text' });

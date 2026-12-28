@@ -7,7 +7,8 @@ import {
   updateCourse,
   deleteCourse,
   duplicateCourse,
-  updateCourseStatus
+  updateCourseStatus,
+  reorderCourses
 } from '../controllers/courseController.js';
 import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
@@ -69,9 +70,25 @@ const createCourseSchema = z
     features: z.array(z.string()).optional(),
     demoVideoUrl: z.string().optional(),
     isPublished: z.boolean().optional(),
+    order: z.coerce.number().int().min(0).optional(),
+    sortOrder: z.coerce.number().int().min(0).optional(),
     status: z.enum(['draft', 'published', 'archived', 'Published', 'Draft', 'Archived']).optional()
   })
   .passthrough();
+
+const reorderCoursesSchema = z
+  .object({
+    items: z
+      .array(
+        z.object({
+          id: z.string().trim().min(1),
+          order: z.coerce.number().int().min(1)
+        })
+      )
+      .min(1)
+      .max(500)
+  })
+  .strict();
 
 // Public routes (optionalProtect enables enrollment & draft authorization checks)
 router.get('/', optionalProtect, getAllCourses);
@@ -84,6 +101,13 @@ router.post(
   authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
   validate({ body: createCourseSchema }),
   createCourse
+);
+router.put(
+  '/reorder',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'CMS_MANAGER', 'TEACHER'),
+  validate({ body: reorderCoursesSchema }),
+  reorderCourses
 );
 router.put(
   '/:id',

@@ -242,6 +242,7 @@ export interface ICourse extends Document {
   isPopular?: boolean;
   isBestValue?: boolean;
   isFeatured?: boolean;
+  order?: number;
   sortOrder?: number;
   startDate?: string;
   duration?: string;
@@ -570,6 +571,7 @@ const courseSchema = new Schema<ICourse>(
     isPopular: { type: Boolean, default: false },
     isBestValue: { type: Boolean, default: false },
     isFeatured: { type: Boolean, default: false },
+    order: { type: Number, default: 0, index: true },
     sortOrder: { type: Number, default: 0 },
     startDate: { type: String },
     duration: { type: String },
@@ -749,6 +751,7 @@ const courseSchema = new Schema<ICourse>(
 
 courseSchema.index({ isPublished: 1, status: 1, category: 1 });
 courseSchema.index({ goal: 1, targetClass: 1, academicSession: 1 });
+courseSchema.index({ order: 1, sortOrder: 1, createdAt: -1 });
 courseSchema.index({ sortOrder: 1, isPopular: -1, createdAt: -1 });
 courseSchema.index({ status: 1, createdAt: -1 });
 courseSchema.index({ targetClass: 1, targetExam: 1 });

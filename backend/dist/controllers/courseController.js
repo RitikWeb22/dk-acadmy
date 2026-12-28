@@ -1,8 +1,9 @@
+import mongoose from 'mongoose';
 import { Course } from '../models/Course.js';
 import { FreeLecture } from '../models/FreeLecture.js';
 import { CMSConfig } from '../models/CMS.js';
 import { escapeRegex, getPagination } from '../utils/sanitize.js';
-import { broadcastCourseCreated, broadcastCourseUpdated, broadcastCourseDeleted } from '../sockets/socket.js';
+import { broadcastCMSUpdated, broadcastCourseCreated, broadcastCourseUpdated, broadcastCourseDeleted } from '../sockets/socket.js';
 import { cacheGet, cacheSet, cacheDel } from '../config/redis.js';
 import { invalidateSeoMetaCache } from '../utils/seoRenderer.js';
 import { invalidateAnalyticsCache } from './analyticsController.js';
@@ -103,6 +104,16 @@ function normalizeCoursePayload(data) {
             normalized.syllabus = syllabusObj;
         }
     }
+    // Synchronize order & sortOrder for DPP/PYQ-compatible positioning
+    if (normalized.order !== undefined || normalized.sortOrder !== undefined) {
+        const rawOrder = normalized.order !== undefined ? normalized.order : normalized.sortOrder;
+        const parsedOrder = Number(rawOrder);
+        if (Number.isFinite(parsedOrder) && parsedOrder >= 0) {
+            const cleanOrder = Math.floor(parsedOrder);
+            normalized.order = cleanOrder;
+            normalized.sortOrder = cleanOrder;
+        }
+    }
     // Synchronize leadFaculty and instructor
     if (normalized.leadFaculty?.name && !normalized.instructor) {
         normalized.instructor = normalized.leadFaculty.name;
@@ -137,10 +148,39 @@ const isUserEnrolledInCourse = (course, req) => {
         return cId === course.id || cId === course.slug || cId === String(course._id) || cId === 'all-access';
     });
 };
+const getEffectiveCourseOrder = (c) => {
+    if (typeof c?.order === 'number' && c.order > 0)
+        return c.order;
+    if (typeof c?.sortOrder === 'number' && c.sortOrder > 0)
+        return c.sortOrder;
+    return 999999;
+};
+const sortCoursesByOrder = (list) => [...list].sort((a, b) => {
+    const ordA = getEffectiveCourseOrder(a);
+    const ordB = getEffectiveCourseOrder(b);
+    if (ordA !== ordB)
+        return ordA - ordB;
+    const timeA = a?.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const timeB = b?.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return timeB - timeA;
+});
+const attachCourseOrderField = (c) => {
+    if (!c || typeof c !== 'object')
+        return c;
+    const eff = typeof c.order === 'number' && c.order > 0
+        ? c.order
+        : typeof c.sortOrder === 'number' && c.sortOrder > 0
+            ? c.sortOrder
+            : 0;
+    return { ...c, order: eff, sortOrder: eff };
+};
 const sanitizeCourseForRequester = (course, req) => {
-    if (!course || isUserEnrolledInCourse(course, req))
+    if (!course)
         return course;
-    const clone = { ...course };
+    const withOrder = attachCourseOrderField(course);
+    if (isUserEnrolledInCourse(withOrder, req))
+        return withOrder;
+    const clone = { ...withOrder };
     if (Array.isArray(clone.curriculumSections)) {
         clone.curriculumSections = clone.curriculumSections.map((sec) => ({
             ...sec,
@@ -194,7 +234,7 @@ export const getAllCourses = async (req, res) => {
                         !deletedIds.includes(c.title))
                     : cachedCourses;
                 if (filteredCached.length > 0) {
-                    const safeCached = filteredCached.map((c) => sanitizeCourseForRequester(c, req));
+                    const safeCached = sortCoursesByOrder(filteredCached).map((c) => sanitizeCourseForRequester(c, req));
                     res.status(200).json({ success: true, count: safeCached.length, deletedIds, data: safeCached });
                     return;
                 }
@@ -253,24 +293,25 @@ export const getAllCourses = async (req, res) => {
             const pagination = getPagination(page, limit, 20, 100);
             const [courses, total] = await Promise.all([
                 Course.find(filter)
-                    .sort({ createdAt: -1 })
+                    .sort({ order: 1, sortOrder: 1, createdAt: -1 })
                     .skip(pagination.skip)
                     .limit(pagination.limit)
                     .lean(),
                 Course.countDocuments(filter)
             ]);
+            const sortedPage = sortCoursesByOrder(courses);
             res.status(200).json({
                 success: true,
-                count: courses.length,
+                count: sortedPage.length,
                 total,
                 page: pagination.page,
                 totalPages: Math.ceil(total / pagination.limit),
                 hasMore: pagination.page * pagination.limit < total,
-                data: courses.map((c) => sanitizeCourseForRequester(c, req))
+                data: sortedPage.map((c) => sanitizeCourseForRequester(c, req))
             });
             return;
         }
-        const rawCourses = await Course.find(filter).sort({ createdAt: -1 }).lean();
+        const rawCourses = await Course.find(filter).sort({ order: 1, sortOrder: 1, createdAt: -1 }).lean();
         // Also synthesize course tracks from FreeLecture collection that are not already in Course collection
         const existingSlugs = new Set(rawCourses.map((c) => String(c.slug || '').toLowerCase()));
         let freeLecturesFailed = false;
@@ -298,10 +339,15 @@ export const getAllCourses = async (req, res) => {
             const first = trackLecs[0];
             const freeCount = trackLecs.filter((l) => l.isFree).length;
             const paidPrice = trackLecs.find((l) => !l.isFree && l.price > 0)?.price || 0;
+            const effTrackOrder = typeof first.trackOrder === 'number' && first.trackOrder > 0
+                ? first.trackOrder
+                : 0;
             synthesizedTrackCourses.push({
                 _id: first._id,
                 id: tid,
                 slug: tid,
+                order: effTrackOrder,
+                sortOrder: effTrackOrder,
                 title: first.trackTitle || first.title,
                 description: first.description ||
                     'Masterclass lecture series featuring structured video lessons, notes, and JEE Main/Advanced practice.',
@@ -355,7 +401,7 @@ export const getAllCourses = async (req, res) => {
                 rating: 4.9
             });
         });
-        const courses = [...rawCourses, ...synthesizedTrackCourses];
+        const courses = sortCoursesByOrder([...rawCourses, ...synthesizedTrackCourses]).map(attachCourseOrderField);
         // Never poison Redis with empty or partially degraded results
         if (isDefaultQuery && !requesterIsAdmin && !freeLecturesFailed && !deletedIdsFailed && courses.length > 0) {
             await cacheSet('courses:all', courses, 60);
@@ -937,5 +983,47 @@ export const updateCourseStatus = async (req, res) => {
     catch (error) {
         logger.error({ err: error?.message || error }, '[UpdateCourseStatus Error]');
         res.status(500).json({ success: false, message: error.message });
+    }
+};
+export const reorderCourses = async (req, res) => {
+    try {
+        const { items } = req.body || {};
+        if (!Array.isArray(items) || items.length === 0) {
+            res.status(400).json({ success: false, message: 'items array is required with { id, order }' });
+            return;
+        }
+        const keysToInvalidate = new Set(['courses:all']);
+        const bulkOps = items.map((item, idx) => {
+            const idStr = String(item.id || '').trim();
+            const isObjectId = mongoose.Types.ObjectId.isValid(idStr);
+            const filter = isObjectId
+                ? { $or: [{ _id: new mongoose.Types.ObjectId(idStr) }, { slug: idStr }] }
+                : { slug: idStr };
+            const orderVal = typeof item.order === 'number' && Number.isFinite(item.order) && item.order > 0
+                ? Math.floor(item.order)
+                : idx + 1;
+            keysToInvalidate.add(`course:${idStr}`);
+            return {
+                updateOne: {
+                    filter,
+                    update: { $set: { order: orderVal, sortOrder: orderVal } }
+                }
+            };
+        });
+        await Course.bulkWrite(bulkOps, { ordered: false });
+        await cacheDel(...Array.from(keysToInvalidate));
+        await Promise.all([
+            invalidateSeoMetaCache(),
+            invalidateAnalyticsCache()
+        ]).catch(() => { });
+        broadcastCMSUpdated('courses', undefined, { reordered: true, count: items.length });
+        res.status(200).json({
+            success: true,
+            message: `Successfully reordered ${items.length} courses`
+        });
+    }
+    catch (error) {
+        logger.error({ err: error?.message || error }, '[ReorderCourses Error]');
+        res.status(500).json({ success: false, message: 'Failed to reorder courses', details: error.message });
     }
 };

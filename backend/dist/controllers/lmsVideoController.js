@@ -12,10 +12,11 @@ import { FreeLecture } from '../models/FreeLecture.js';
 import { CMSConfig } from '../models/CMS.js';
 import { Certificate } from '../models/Certificate.js';
 import { BatchAnnouncement } from '../models/BatchAnnouncement.js';
-import { broadcastAnnouncement } from '../sockets/socket.js';
+import { broadcastAnnouncement, getIO } from '../sockets/socket.js';
 import { videoTranscodeService } from '../services/videoTranscodeService.js';
 import path from 'path';
 import fs from 'fs';
+import { Readable } from 'stream';
 import crypto from 'crypto';
 import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
@@ -68,8 +69,8 @@ export const watchProgressSchema = z.object({
     courseId: z.string().min(1),
     lectureId: z.string().min(1),
     videoId: z.string().optional(),
-    positionSeconds: z.number().min(0),
-    durationSeconds: z.number().min(0)
+    positionSeconds: z.number().finite().min(0),
+    durationSeconds: z.number().finite().min(0)
 });
 const toISTDateKey = (rawDate) => {
     if (!rawDate)
@@ -887,8 +888,22 @@ export const lmsVideoController = {
                     }
                 }
             }
-            const percentage = durationSeconds > 0 ? Math.min(100, Math.round((positionSeconds / durationSeconds) * 100)) : 0;
-            const isCompletedNow = percentage >= 90;
+            // Reject impossible position payloads (e.g., position vastly exceeding duration)
+            if (durationSeconds > 0 && positionSeconds > durationSeconds + 5) {
+                res.status(400).json({
+                    success: false,
+                    message: 'Invalid watch progress: positionSeconds cannot exceed durationSeconds.'
+                });
+                return;
+            }
+            // Distinguish MCQ score posts (e.g., `${lid}-mcq-${idx}`, sent as 90-100/100) from real video lectures
+            const isMcqItem = /mcq/i.test(lectureId);
+            const hasValidVideoDuration = durationSeconds >= 10;
+            // Never auto-complete video lectures from zero/tiny placeholder durations (e.g. 0/0, 1/1 metadata glitches)
+            const percentage = durationSeconds > 0 && (isMcqItem || hasValidVideoDuration)
+                ? Math.min(100, Math.round((positionSeconds / durationSeconds) * 100))
+                : 0;
+            const isCompletedNow = (isMcqItem || hasValidVideoDuration) && percentage >= 90;
             // Preserve completed status and completedAt when a student rewatches a finished lecture
             const existingProgress = await WatchProgress.findOne({
                 studentId: user._id,
@@ -901,7 +916,8 @@ export const lmsVideoController = {
             const bestPercentage = Math.max(Number(existingProgress?.percentageWatched || 0), percentage);
             const now = new Date();
             const todayKey = toISTDateKey(now) || now.toISOString().slice(0, 10);
-            const progress = await WatchProgress.findOneAndUpdate({ studentId: user._id, courseId, lectureId }, {
+            const hasMeaningfulActivity = isMcqItem ? positionSeconds > 0 : positionSeconds >= 5;
+            const updateOps = {
                 $set: {
                     videoId: videoId || undefined,
                     lastPositionSeconds: positionSeconds,
@@ -910,10 +926,14 @@ export const lmsVideoController = {
                     isCompleted: keepCompleted,
                     lastWatchedAt: now,
                     ...(isCompletedNow && !existingProgress?.completedAt ? { completedAt: now } : {})
-                },
-                $addToSet: { activityDates: todayKey },
-                $inc: { watchHistoryCount: 1 }
-            }, { upsert: true, returnDocument: 'after' });
+                }
+            };
+            // Do not inflate watch counts or heatmap streaks on 0s / sub-5s idle pings
+            if (hasMeaningfulActivity) {
+                updateOps.$addToSet = { activityDates: todayKey };
+                updateOps.$inc = { watchHistoryCount: 1 };
+            }
+            const progress = await WatchProgress.findOneAndUpdate({ studentId: user._id, courseId, lectureId }, updateOps, { upsert: true, returnDocument: 'after' });
             // Immediately issue Certificate with today's exact completion date once threshold is crossed
             let issuedCertificate = null;
             if (keepCompleted) {
@@ -922,6 +942,26 @@ export const lmsVideoController = {
                     studentName: user.name || 'Student',
                     courseIdOrSlug: courseId
                 });
+            }
+            // Notify the student & any open Batch Dashboard tabs in real time (no PII broadcast globally)
+            if (hasMeaningfulActivity || isCompletedNow) {
+                try {
+                    const io = getIO();
+                    io.to(`user:${String(user._id)}`).emit('progress:updated', {
+                        courseId,
+                        lectureId,
+                        percentageWatched: bestPercentage,
+                        isCompleted: keepCompleted,
+                        timestamp: Date.now()
+                    });
+                    io.emit('batch:leaderboard_updated', {
+                        courseId,
+                        timestamp: Date.now()
+                    });
+                }
+                catch {
+                    // Socket server may not be initialized in tests
+                }
             }
             res.status(200).json({
                 success: true,
@@ -944,6 +984,9 @@ export const lmsVideoController = {
     // 9. Fetch Progress for all Lectures in a Course (Feature E)
     getCourseProgress: async (req, res) => {
         try {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
             const user = req.user;
             const { courseId } = req.params;
             if (!user) {
@@ -1116,6 +1159,9 @@ export const lmsVideoController = {
     // 10. Student Classroom Overview (Enrolled Courses, Real Progress, Notifications & Heatmap)
     getClassroomOverview: async (req, res) => {
         try {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
             if (!req.user?._id) {
                 res.status(401).json({ success: false, message: 'Authentication required' });
                 return;
@@ -1212,20 +1258,54 @@ export const lmsVideoController = {
                     progressByCourse.set(key, []);
                 progressByCourse.get(key).push(wp);
             }
+            // Preload FreeLecture aliases for all Course docs in one batched query so WatchProgress written
+            // under FreeLecture.id / FreeLecture._id maps cleanly to Course canonical lecture IDs (e.g. `lec-1`).
+            const allCourseTrackIds = new Set();
+            for (const course of courseDocs) {
+                if (course._id)
+                    allCourseTrackIds.add(String(course._id));
+                if (course.slug)
+                    allCourseTrackIds.add(String(course.slug));
+                if (course.id)
+                    allCourseTrackIds.add(String(course.id));
+            }
+            const courseFreeAliasesByTrack = new Map();
+            if (allCourseTrackIds.size > 0) {
+                const courseTrackFreeLecs = await FreeLecture.find({
+                    trackId: { $in: Array.from(allCourseTrackIds) }
+                })
+                    .select('_id id title trackId order')
+                    .lean()
+                    .catch(() => []);
+                for (const fl of courseTrackFreeLecs) {
+                    const tid = String(fl.trackId || '').trim();
+                    if (!tid)
+                        continue;
+                    if (!courseFreeAliasesByTrack.has(tid))
+                        courseFreeAliasesByTrack.set(tid, []);
+                    courseFreeAliasesByTrack.get(tid).push(fl);
+                }
+            }
             const enrolledCourses = courseDocs.map((course) => {
                 const cId = String(course._id);
                 const cSlug = String(course.slug || course.id || cId);
                 const cLegacyId = course.id ? String(course.id) : '';
                 // Build unified Video (40 pts) + MCQ (10 pts) points map so Classroom matches Batch Dashboard & LMS 1:1
                 const itemPointsMap = new Map();
+                const lectureAliasToCanonical = new Map();
+                const canonicalLecturesFlat = [];
                 let totalPossiblePoints = 0;
                 let totalLectures = 0;
                 const collectItems = (lecs) => {
                     (lecs || []).forEach((l) => {
                         const lid = String(l.id || l._id || '');
+                        const lOid = l._id ? String(l._id) : '';
                         const lPts = Math.max(1, Number(l.points) || 40);
                         if (lid && !itemPointsMap.has(lid)) {
                             itemPointsMap.set(lid, lPts);
+                            canonicalLecturesFlat.push({ id: lid, titleNorm: String(l.title || '').trim().toLowerCase() });
+                            if (lOid && lOid !== lid)
+                                lectureAliasToCanonical.set(lOid, lid);
                             totalPossiblePoints += lPts;
                             totalLectures += 1;
                         }
@@ -1251,6 +1331,27 @@ export const lmsVideoController = {
                         });
                     });
                 }
+                const trackFreeLecs = [
+                    ...(courseFreeAliasesByTrack.get(cId) || []),
+                    ...(cSlug !== cId ? courseFreeAliasesByTrack.get(cSlug) || [] : []),
+                    ...(cLegacyId && cLegacyId !== cId && cLegacyId !== cSlug ? courseFreeAliasesByTrack.get(cLegacyId) || [] : [])
+                ];
+                for (const fl of trackFreeLecs) {
+                    const flId = fl.id ? String(fl.id) : '';
+                    const flOid = fl._id ? String(fl._id) : '';
+                    const flTitleNorm = String(fl.title || '').trim().toLowerCase();
+                    const match = canonicalLecturesFlat.find((cl) => cl.id === flId || cl.id === flOid) ||
+                        (flTitleNorm ? canonicalLecturesFlat.find((cl) => cl.titleNorm === flTitleNorm) : undefined) ||
+                        (canonicalLecturesFlat.length === 1 && trackFreeLecs.length === 1
+                            ? canonicalLecturesFlat[0]
+                            : undefined);
+                    if (match) {
+                        if (flId && flId !== match.id)
+                            lectureAliasToCanonical.set(flId, match.id);
+                        if (flOid && flOid !== match.id)
+                            lectureAliasToCanonical.set(flOid, match.id);
+                    }
+                }
                 // Gather all matching WatchProgress records for this course
                 const matchedProgress = [
                     ...(progressByCourse.get(cId) || []),
@@ -1261,10 +1362,17 @@ export const lmsVideoController = {
                 let lastLectureId = '';
                 let lastWatchedAt = null;
                 for (const wp of matchedProgress) {
-                    const itemKey = String(wp.lectureId || '');
+                    const rawItemKey = String(wp.lectureId || '');
+                    const itemKey = lectureAliasToCanonical.get(rawItemKey) || rawItemKey;
                     if (!itemKey || !itemPointsMap.has(itemKey))
                         continue;
-                    const pct = Math.max(0, Math.min(100, Number(wp.percentageWatched) || 0));
+                    const rawPct = Number(wp.percentageWatched);
+                    const derivedPct = (!Number.isFinite(rawPct) || rawPct <= 0) &&
+                        Number(wp.totalDurationSeconds) > 0 &&
+                        Number(wp.lastPositionSeconds) > 0
+                        ? Math.round((Number(wp.lastPositionSeconds) / Number(wp.totalDurationSeconds)) * 100)
+                        : rawPct;
+                    const pct = Math.max(0, Math.min(100, Number.isFinite(derivedPct) ? derivedPct : 0));
                     const done = Boolean(wp.isCompleted || pct >= 90);
                     const prev = bestByItem.get(itemKey);
                     if (!prev || pct > prev.pct || (done && !prev.done)) {
@@ -1581,6 +1689,9 @@ export const lmsVideoController = {
     // 11. Batch Overview Dashboard (Modules, Sub-Modules, Score, Announcements & Real Leaderboard)
     getBatchDashboard: async (req, res) => {
         try {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
             if (!req.user?._id) {
                 res.status(401).json({ success: false, message: 'Authentication required' });
                 return;
@@ -1596,8 +1707,14 @@ export const lmsVideoController = {
                 : { $or: [{ slug: courseIdParam }, { id: courseIdParam }] }).lean();
             // Fallback: resolve Free Lecture track (e.g. /classroom/batch/free-math-coordinate-geometry)
             if (!course) {
+                const freeLecOr = [
+                    { trackId: courseIdParam },
+                    { id: courseIdParam }
+                ];
+                if (isOid)
+                    freeLecOr.push({ _id: courseIdParam });
                 const freeLectures = await FreeLecture.find({
-                    $or: [{ trackId: courseIdParam }, { id: courseIdParam }],
+                    $or: freeLecOr,
                     status: 'Published'
                 })
                     .sort({ order: 1, createdAt: 1 })
@@ -1623,6 +1740,7 @@ export const lmsVideoController = {
                                 description: first.description || 'Complete free lecture series with practice sheets.',
                                 lectures: freeLectures.map((fl, idx) => ({
                                     id: String(fl.id || fl._id || `fl-${idx + 1}`),
+                                    _id: fl._id ? String(fl._id) : undefined,
                                     title: String(fl.title || `Lecture ${idx + 1}`),
                                     duration: String(fl.duration || '45 min'),
                                     points: Math.max(1, Number(fl.points) || 40),
@@ -1642,7 +1760,7 @@ export const lmsVideoController = {
             const isStaff = ['SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER', 'FACULTY', 'DIRECTOR'].includes(roleUpper);
             const cId = String(course._id);
             const cSlug = String(course.slug || course.id || cId);
-            const candidateCourseIds = Array.from(new Set([cId, cSlug, ...(course.id ? [String(course.id)] : [])]));
+            const candidateCourseIds = Array.from(new Set([courseIdParam, cId, cSlug, ...(course.id ? [String(course.id)] : [])].filter(Boolean)));
             // Verify enrollment via User.enrolledCourses OR successful Order (unless free or staff)
             const isFreeCourse = Number(course.price) === 0 || course.isFree === true;
             const userEmail = String(req.user.email || '').trim().toLowerCase();
@@ -1671,10 +1789,10 @@ export const lmsVideoController = {
                     return;
                 }
             }
-            // Fetch ALL enrolled students (User.enrolledCourses + SUCCESS Orders), WatchProgress, LiveSessions, and Settings
-            const [allProgress, liveSessions, enrolledUsersDirect, paidOrders, settingsDoc] = await Promise.all([
+            // Fetch ALL enrolled students (User.enrolledCourses + SUCCESS Orders), WatchProgress, FreeLecture aliases, LiveSessions, and Settings
+            const [allProgress, liveSessions, enrolledUsersDirect, paidOrders, settingsDoc, trackFreeLectures] = await Promise.all([
                 WatchProgress.find({ courseId: { $in: candidateCourseIds } })
-                    .select('studentId lectureId percentageWatched isCompleted lastWatchedAt')
+                    .select('studentId lectureId lastPositionSeconds totalDurationSeconds percentageWatched isCompleted lastWatchedAt')
                     .lean()
                     .catch(() => []),
                 LiveSession.find({
@@ -1707,7 +1825,11 @@ export const lmsVideoController = {
                     .select('userId studentName studentEmail createdAt')
                     .lean()
                     .catch(() => []),
-                CMSConfig.findOne({ key: 'classroom_settings' }).lean().catch(() => null)
+                CMSConfig.findOne({ key: 'classroom_settings' }).lean().catch(() => null),
+                FreeLecture.find({ trackId: { $in: candidateCourseIds } })
+                    .select('_id id title trackId order')
+                    .lean()
+                    .catch(() => [])
             ]);
             // Normalize modules (from curriculumSections or curriculumSubjects) including MCQs
             const rawModules = [];
@@ -1726,9 +1848,11 @@ export const lmsVideoController = {
                         title: String(sec.title || `Module ${idx + 1}`),
                         description: String(sec.description || ''),
                         lectures: (Array.isArray(sec.lectures) ? sec.lectures : []).map((l, lIdx) => {
-                            const lid = String(l.id || `lec-${idx + 1}-${lIdx + 1}`);
+                            const lid = String(l.id || l._id || `lec-${idx + 1}-${lIdx + 1}`);
+                            const aliasId = l._id && String(l._id) !== lid ? String(l._id) : undefined;
                             return {
                                 id: lid,
+                                aliasId,
                                 title: String(l.title || `Lecture ${lIdx + 1}`),
                                 duration: String(l.duration || '45 min'),
                                 points: Math.max(1, Number(l.points) || 40),
@@ -1747,9 +1871,11 @@ export const lmsVideoController = {
                                 title: String(ch.title || u.title || `${subj.name || 'Module'} ${cIdx + 1}`),
                                 description: String(ch.description || u.description || ''),
                                 lectures: (Array.isArray(ch.lectures) ? ch.lectures : []).map((l, lIdx) => {
-                                    const lid = String(l.id || `lec-${sIdx}-${uIdx}-${cIdx}-${lIdx}`);
+                                    const lid = String(l.id || l._id || `lec-${sIdx}-${uIdx}-${cIdx}-${lIdx}`);
+                                    const aliasId = l._id && String(l._id) !== lid ? String(l._id) : undefined;
                                     return {
                                         id: lid,
+                                        aliasId,
                                         title: String(l.title || `Lecture ${lIdx + 1}`),
                                         duration: String(l.duration || '45 min'),
                                         points: Math.max(1, Number(l.points) || 40),
@@ -1761,23 +1887,54 @@ export const lmsVideoController = {
                     });
                 });
             }
-            // Build unified lecture + MCQ points lookup (exact match with CourseLmsPage!)
+            // Build unified lecture + MCQ points lookup & ID alias map (matches id, _id, AND synced FreeLecture id/_id cleanly)
             const lecturePointsMap = new Map();
+            const lectureAliasToCanonical = new Map();
+            const canonicalLecturesFlat = [];
             rawModules.forEach((m) => {
                 m.lectures.forEach((l) => {
                     lecturePointsMap.set(l.id, l.points);
+                    canonicalLecturesFlat.push({ id: l.id, titleNorm: String(l.title || '').trim().toLowerCase() });
+                    if (l.aliasId) {
+                        lectureAliasToCanonical.set(l.aliasId, l.id);
+                    }
                     l.mcqs.forEach((mcq) => lecturePointsMap.set(mcq.id, mcq.points));
                 });
             });
+            // Map synced FreeLecture docs (e.g. `lec-1798453576382-6053`) to Course canonical lecture IDs (e.g. `lec-1`)
+            // so WatchProgress written from CourseLmsPage always credits both Score and Leaderboard.
+            for (const fl of trackFreeLectures) {
+                const flId = fl.id ? String(fl.id) : '';
+                const flOid = fl._id ? String(fl._id) : '';
+                const flTitleNorm = String(fl.title || '').trim().toLowerCase();
+                const match = canonicalLecturesFlat.find((cl) => cl.id === flId || cl.id === flOid) ||
+                    (flTitleNorm ? canonicalLecturesFlat.find((cl) => cl.titleNorm === flTitleNorm) : undefined) ||
+                    (canonicalLecturesFlat.length === 1 && trackFreeLectures.length === 1
+                        ? canonicalLecturesFlat[0]
+                        : undefined);
+                if (match) {
+                    if (flId && flId !== match.id)
+                        lectureAliasToCanonical.set(flId, match.id);
+                    if (flOid && flOid !== match.id)
+                        lectureAliasToCanonical.set(flOid, match.id);
+                }
+            }
             // Build current student's per-lecture progress map + weighted score per student
             const myProgressMap = new Map();
             const bestByStudentLecture = new Map();
             for (const wp of allProgress) {
                 const sid = String(wp.studentId || '');
-                const lecId = String(wp.lectureId || '');
+                const rawLecId = String(wp.lectureId || '');
+                const lecId = lectureAliasToCanonical.get(rawLecId) || rawLecId;
                 if (!sid || !lecId)
                     continue;
-                const pct = Math.max(0, Math.min(100, Number(wp.percentageWatched) || 0));
+                const rawPct = Number(wp.percentageWatched);
+                const derivedPct = (!Number.isFinite(rawPct) || rawPct <= 0) &&
+                    Number(wp.totalDurationSeconds) > 0 &&
+                    Number(wp.lastPositionSeconds) > 0
+                    ? Math.round((Number(wp.lastPositionSeconds) / Number(wp.totalDurationSeconds)) * 100)
+                    : rawPct;
+                const pct = Math.max(0, Math.min(100, Number.isFinite(derivedPct) ? derivedPct : 0));
                 const done = Boolean(wp.isCompleted || pct >= 90);
                 if (sid === String(userId)) {
                     const prev = myProgressMap.get(lecId);
@@ -2496,7 +2653,13 @@ export const lmsVideoController = {
                 const lecId = String(wp.lectureId || '');
                 if (!sid || !lecId)
                     continue;
-                const pct = Math.max(0, Math.min(100, Number(wp.percentageWatched) || 0));
+                const rawPct = Number(wp.percentageWatched);
+                const derivedPct = (!Number.isFinite(rawPct) || rawPct <= 0) &&
+                    Number(wp.totalDurationSeconds) > 0 &&
+                    Number(wp.lastPositionSeconds) > 0
+                    ? Math.round((Number(wp.lastPositionSeconds) / Number(wp.totalDurationSeconds)) * 100)
+                    : rawPct;
+                const pct = Math.max(0, Math.min(100, Number.isFinite(derivedPct) ? derivedPct : 0));
                 const done = Boolean(wp.isCompleted || pct >= 90);
                 const dt = wp.lastWatchedAt ? new Date(wp.lastWatchedAt) : null;
                 if (!byStudentLec.has(sid))
@@ -2827,6 +2990,222 @@ export const lmsVideoController = {
         catch (error) {
             logger.error({ err: error?.message || error }, '[Admin Delete Batch Announcement Error]');
             res.status(500).json({ success: false, message: error.message || 'Failed to delete announcement' });
+        }
+    },
+    // 17. Hardened Google Drive Video Stream Proxy (Range streaming, SSRF guard, zero RAM buffering)
+    streamGoogleDriveVideo: async (req, res) => {
+        const fileId = String(req.params.fileId || '').trim();
+        if (!/^[a-zA-Z0-9_-]{10,80}$/.test(fileId)) {
+            res.status(400).json({
+                success: false,
+                code: 'INVALID_DRIVE_FILE_ID',
+                message: 'Invalid Google Drive file ID format.'
+            });
+            return;
+        }
+        // Auth check: allow logged-in users (cookie/Bearer) OR public free-preview lectures containing this fileId
+        if (!req.user) {
+            try {
+                const isFreePreview = await FreeLecture.exists({
+                    isFree: true,
+                    status: 'Published',
+                    videoUrl: { $regex: fileId, $options: 'i' }
+                });
+                if (!isFreePreview) {
+                    res.status(401).json({
+                        success: false,
+                        code: 'AUTH_REQUIRED',
+                        message: 'Authentication required to stream this video.'
+                    });
+                    return;
+                }
+            }
+            catch {
+                res.status(401).json({
+                    success: false,
+                    code: 'AUTH_REQUIRED',
+                    message: 'Authentication required to stream this video.'
+                });
+                return;
+            }
+        }
+        const isAllowedGoogleHost = (rawUrl) => {
+            try {
+                const parsed = new URL(rawUrl);
+                if (parsed.protocol !== 'https:')
+                    return false;
+                const h = parsed.hostname.toLowerCase();
+                return h === 'google.com' || h.endsWith('.google.com') || h.endsWith('.googleusercontent.com');
+            }
+            catch {
+                return false;
+            }
+        };
+        const abortController = new AbortController();
+        let clientClosed = false;
+        let activeStream = null;
+        const cleanupUpstream = () => {
+            clientClosed = true;
+            try {
+                abortController.abort();
+            }
+            catch { }
+            if (activeStream && !activeStream.destroyed) {
+                activeStream.destroy();
+            }
+        };
+        // IMPORTANT (Node.js 18+): Never listen to req.on('close') for GET requests — it fires immediately
+        // when the empty request body finishes, aborting the upstream Google Drive stream prematurely.
+        // Use res.on('close') checked against !res.writableEnded to detect true client disconnects/seeks.
+        res.on('close', () => {
+            if (!res.writableEnded)
+                cleanupUpstream();
+        });
+        const upstreamHeaders = {
+            'User-Agent': 'Mozilla/5.0 (compatible; DKAcademyStreamProxy/1.0)',
+            Accept: '*/*'
+        };
+        const rangeHeader = req.headers.range;
+        if (typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+            upstreamHeaders.Range = rangeHeader.trim();
+        }
+        const candidateUrls = [
+            `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
+            `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`
+        ];
+        const fetchWithSafeRedirects = async (startUrl) => {
+            let currentUrl = startUrl;
+            for (let hop = 0; hop < 6; hop++) {
+                if (clientClosed)
+                    return null;
+                if (!isAllowedGoogleHost(currentUrl))
+                    return null;
+                const upstream = await fetch(currentUrl, {
+                    method: 'GET',
+                    headers: upstreamHeaders,
+                    redirect: 'manual',
+                    signal: abortController.signal
+                });
+                if (upstream.status >= 300 && upstream.status < 400) {
+                    const location = upstream.headers.get('location');
+                    try {
+                        await upstream.body?.cancel();
+                    }
+                    catch { }
+                    if (!location)
+                        return null;
+                    const nextUrl = new URL(location, currentUrl).toString();
+                    if (!isAllowedGoogleHost(nextUrl))
+                        return null;
+                    currentUrl = nextUrl;
+                    continue;
+                }
+                return upstream;
+            }
+            return null;
+        };
+        try {
+            let selectedRes = null;
+            for (const startUrl of candidateUrls) {
+                if (clientClosed)
+                    return;
+                let candidate = null;
+                try {
+                    candidate = await fetchWithSafeRedirects(startUrl);
+                }
+                catch (err) {
+                    if (clientClosed || abortController.signal.aborted)
+                        return;
+                    continue;
+                }
+                if (!candidate)
+                    continue;
+                const ct = String(candidate.headers.get('content-type') || '').toLowerCase();
+                // Reject HTML quota/login/virus-scan pages so frontend falls back cleanly to iframe
+                if (ct.includes('text/html') || ct.includes('application/xhtml')) {
+                    try {
+                        await candidate.body?.cancel();
+                    }
+                    catch { }
+                    continue;
+                }
+                if (candidate.status === 416) {
+                    try {
+                        await candidate.body?.cancel();
+                    }
+                    catch { }
+                    const cr = candidate.headers.get('content-range');
+                    if (cr)
+                        res.setHeader('Content-Range', cr);
+                    res.status(416).end();
+                    return;
+                }
+                if ((candidate.ok || candidate.status === 206) && candidate.body) {
+                    selectedRes = candidate;
+                    break;
+                }
+                try {
+                    await candidate.body?.cancel();
+                }
+                catch { }
+            }
+            if (clientClosed)
+                return;
+            if (!selectedRes || !selectedRes.body) {
+                if (!res.headersSent) {
+                    res.status(502).json({
+                        success: false,
+                        code: 'DRIVE_UNAVAILABLE',
+                        message: 'Google Drive stream unavailable'
+                    });
+                }
+                return;
+            }
+            const rawContentType = String(selectedRes.headers.get('content-type') || '').trim();
+            const contentType = !rawContentType || rawContentType.toLowerCase().includes('octet-stream')
+                ? 'video/mp4'
+                : rawContentType;
+            const contentLength = selectedRes.headers.get('content-length');
+            const contentRange = selectedRes.headers.get('content-range');
+            res.status(selectedRes.status === 206 ? 206 : 200);
+            res.setHeader('Content-Type', contentType);
+            if (contentLength)
+                res.setHeader('Content-Length', contentLength);
+            if (contentRange)
+                res.setHeader('Content-Range', contentRange);
+            res.setHeader('Accept-Ranges', 'bytes');
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+            activeStream = Readable.fromWeb(selectedRes.body);
+            activeStream.on('error', (streamErr) => {
+                if (!clientClosed) {
+                    logger.warn({ err: streamErr?.message || streamErr, fileId }, '[Drive Stream Proxy] Stream error');
+                }
+                if (!res.headersSent) {
+                    res.status(502).json({
+                        success: false,
+                        code: 'DRIVE_UNAVAILABLE',
+                        message: 'Google Drive stream interrupted'
+                    });
+                }
+                else if (!res.writableEnded) {
+                    res.end();
+                }
+            });
+            activeStream.pipe(res);
+        }
+        catch (error) {
+            if (clientClosed || abortController.signal.aborted)
+                return;
+            logger.warn({ err: error?.message || error, fileId }, '[Drive Stream Proxy Error]');
+            if (!res.headersSent) {
+                res.status(502).json({
+                    success: false,
+                    code: 'DRIVE_UNAVAILABLE',
+                    message: 'Google Drive stream unavailable'
+                });
+            }
         }
     }
 };
