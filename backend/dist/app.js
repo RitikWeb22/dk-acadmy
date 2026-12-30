@@ -5,18 +5,21 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import helmet from 'helmet';
 import compression from 'compression';
+import { brotliMiddleware } from './middlewares/brotliMiddleware.js';
 import { env } from './config/env.js';
 import apiRoutes from './routes/apiRoutes.js';
 import { handleRazorpayWebhook } from './controllers/paymentController.js';
 import { notFound, errorHandler } from './middlewares/errorMiddleware.js';
 import { sanitizeInputs, globalApiLimiter, ipBlockGate } from './middlewares/securityMiddleware.js';
 import { requestLogger } from './middlewares/loggerMiddleware.js';
+import { tracingMiddleware } from './middlewares/tracingMiddleware.js';
 import { requestTimeout } from './middlewares/timeoutMiddleware.js';
 import { generateDynamicSitemapXml, resolveRouteMeta, injectMetaIntoHtml, buildLlmsTxt, buildMcpServerCard, buildMarkdownForRoute } from './utils/seoRenderer.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const app = express();
-// 1. Assign correlation IDs and log structured requests with Pino
+// 1. Propagate W3C traceparent (OpenTelemetry-compatible) and assign correlation IDs for structured Pino logging
+app.use(tracingMiddleware);
 app.use(requestLogger);
 // Fast-path favicon handler: resolved once at boot to avoid sync fs.existsSync per request
 const resolvedFaviconPath = [
@@ -39,7 +42,8 @@ app.use(requestTimeout({ defaultTimeoutMs: 30000, extendedTimeoutMs: 120000 }));
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.set('etag', 'strong'); // Enables HTTP 304 conditional cache validation
-// High-performance gzip/deflate compression for static assets and API JSON payloads
+// High-performance Brotli (br) with automatic gzip/deflate fallback for static assets and API JSON payloads
+app.use(brotliMiddleware({ threshold: 1024, quality: 4 }));
 app.use(compression({
     level: 6,
     threshold: 1024,
@@ -189,7 +193,11 @@ const CORS_ALLOWED_HEADERS = [
     'Authorization',
     'X-Requested-With',
     'Accept',
-    'x-admin-request'
+    'x-admin-request',
+    'Idempotency-Key',
+    'X-Idempotency-Key',
+    'traceparent',
+    'tracestate'
 ];
 app.use(cors((req, callback) => {
     const origin = req.headers.origin;

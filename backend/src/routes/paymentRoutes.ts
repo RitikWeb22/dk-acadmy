@@ -14,6 +14,7 @@ import {
 import { protect, directoryProtect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import { paymentActionLimiter } from '../middlewares/securityMiddleware.js';
+import { idempotencyMiddleware } from '../middlewares/idempotencyMiddleware.js';
 
 const router = Router();
 
@@ -65,9 +66,23 @@ const adminInvoiceSchema = z
   })
   .strict();
 
-// Order creation and payment verification
-router.post('/create-order', paymentActionLimiter, optionalProtect, validate({ body: createOrderSchema }), createOrder);
-router.post('/verify', paymentActionLimiter, optionalProtect, validate({ body: verifyPaymentSchema }), verifyPayment);
+// Order creation and payment verification (protected with Redis-backed Idempotency-Key middleware)
+router.post(
+  '/create-order',
+  paymentActionLimiter,
+  optionalProtect,
+  idempotencyMiddleware({ namespace: 'payment-create-order', ttlSeconds: 86400 }),
+  validate({ body: createOrderSchema }),
+  createOrder
+);
+router.post(
+  '/verify',
+  paymentActionLimiter,
+  optionalProtect,
+  idempotencyMiddleware({ namespace: 'payment-verify', ttlSeconds: 86400 }),
+  validate({ body: verifyPaymentSchema }),
+  verifyPayment
+);
 
 const invoiceRenderSchema = z
   .object({
@@ -87,6 +102,7 @@ router.post(
   '/admin-invoice',
   protect,
   authorize('SUPER_ADMIN', 'ADMIN'),
+  idempotencyMiddleware({ namespace: 'payment-admin-invoice', ttlSeconds: 86400 }),
   validate({ body: adminInvoiceSchema }),
   createAdminInvoice
 );

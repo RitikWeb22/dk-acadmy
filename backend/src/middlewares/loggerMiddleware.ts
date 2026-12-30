@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { logger } from '../config/logger.js';
+import { recordApiLatency } from '../utils/latencyTracker.js';
 
 declare global {
   namespace Express {
@@ -30,8 +31,16 @@ export const requestLogger = (req: Request, res: Response, next: NextFunction): 
       return;
     }
 
+    // Track rolling p50/p95/p99 API latency globally and per normalized route
+    recordApiLatency(req.method, url, res.statusCode, durationMs, {
+      requestId,
+      traceId: req.traceId
+    });
+
     const logData = {
       requestId,
+      traceId: req.traceId,
+      spanId: req.spanId,
       method: req.method,
       url,
       statusCode: res.statusCode,

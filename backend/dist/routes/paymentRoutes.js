@@ -4,6 +4,7 @@ import { createOrder, verifyPayment, getOrdersList, getMyOrders, renderOrderInvo
 import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import { paymentActionLimiter } from '../middlewares/securityMiddleware.js';
+import { idempotencyMiddleware } from '../middlewares/idempotencyMiddleware.js';
 const router = Router();
 const createOrderSchema = z
     .object({
@@ -49,9 +50,9 @@ const adminInvoiceSchema = z
     installmentNote: z.string().trim().optional()
 })
     .strict();
-// Order creation and payment verification
-router.post('/create-order', paymentActionLimiter, optionalProtect, validate({ body: createOrderSchema }), createOrder);
-router.post('/verify', paymentActionLimiter, optionalProtect, validate({ body: verifyPaymentSchema }), verifyPayment);
+// Order creation and payment verification (protected with Redis-backed Idempotency-Key middleware)
+router.post('/create-order', paymentActionLimiter, optionalProtect, idempotencyMiddleware({ namespace: 'payment-create-order', ttlSeconds: 86400 }), validate({ body: createOrderSchema }), createOrder);
+router.post('/verify', paymentActionLimiter, optionalProtect, idempotencyMiddleware({ namespace: 'payment-verify', ttlSeconds: 86400 }), validate({ body: verifyPaymentSchema }), verifyPayment);
 const invoiceRenderSchema = z
     .object({
     orderId: z.string().trim().optional(),
@@ -64,7 +65,7 @@ router.get('/my-orders', protect, getMyOrders);
 router.post('/invoice-render', protect, validate({ body: invoiceRenderSchema }), renderOrderInvoiceHtml);
 // Admin orders list, manual invoice creation, and management (strictly RBAC protected)
 router.get('/orders', protect, authorize('SUPER_ADMIN', 'ADMIN', 'COUNSELOR'), getOrdersList);
-router.post('/admin-invoice', protect, authorize('SUPER_ADMIN', 'ADMIN'), validate({ body: adminInvoiceSchema }), createAdminInvoice);
+router.post('/admin-invoice', protect, authorize('SUPER_ADMIN', 'ADMIN'), idempotencyMiddleware({ namespace: 'payment-admin-invoice', ttlSeconds: 86400 }), validate({ body: adminInvoiceSchema }), createAdminInvoice);
 router.patch('/orders/:id/status', protect, authorize('SUPER_ADMIN', 'ADMIN'), validate({ params: idOrSlugParamSchema, body: updateOrderStatusSchema }), updateOrderStatus);
 router.delete('/orders/:id', protect, authorize('SUPER_ADMIN'), validate({ params: idOrSlugParamSchema }), deleteOrder);
 router.post('/orders-purge-demo', protect, authorize('SUPER_ADMIN'), purgeDemoOrders);

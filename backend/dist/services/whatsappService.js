@@ -1,5 +1,13 @@
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
+import { getCircuitBreaker } from '../utils/circuitBreaker.js';
+const whatsAppBreaker = getCircuitBreaker({
+    name: 'meta-whatsapp',
+    failureThreshold: 5,
+    resetTimeoutMs: 30_000,
+    successThreshold: 2,
+    operationTimeoutMs: 12_000
+});
 export const formatIndianWhatsAppNumber = (phone) => {
     const digitsOnly = phone.toString().replace(/\D/g, '');
     const tenDigit = digitsOnly.slice(-10);
@@ -31,7 +39,7 @@ export const sendWhatsAppOtp = async (phone, studentName, otp) => {
     const messageBody = `*DK ACADEMY JEE — Account Recovery*\n\nHello *${displayName}*,\n\nYour 6-digit password recovery code is:\n\n👉 *${otp}*\n\n⏱ This code is valid for *10 minutes*.\nPlease do not share this code with anyone.\n\n— Team DK Academy JEE`;
     try {
         const url = `https://graph.facebook.com/v20.0/${phoneId}/messages`;
-        const response = await fetch(url, {
+        const response = await whatsAppBreaker.execute(() => fetch(url, {
             method: 'POST',
             signal: AbortSignal.timeout(10000),
             headers: {
@@ -48,7 +56,7 @@ export const sendWhatsAppOtp = async (phone, studentName, otp) => {
                     body: messageBody
                 }
             })
-        });
+        }));
         const data = await response.json();
         if (!response.ok) {
             const errMsg = data?.error?.message || `HTTP ${response.status} from WhatsApp API`;
@@ -92,7 +100,7 @@ export const sendWhatsAppLeadAlert = async (adminPhone, lead) => {
     ].filter(Boolean);
     try {
         const url = `https://graph.facebook.com/v20.0/${phoneId}/messages`;
-        const response = await fetch(url, {
+        const response = await whatsAppBreaker.execute(() => fetch(url, {
             method: 'POST',
             signal: AbortSignal.timeout(10000),
             headers: {
@@ -109,7 +117,7 @@ export const sendWhatsAppLeadAlert = async (adminPhone, lead) => {
                     body: lines.join('\n')
                 }
             })
-        });
+        }));
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
             const errMsg = data?.error?.message || `HTTP ${response.status} from WhatsApp API`;

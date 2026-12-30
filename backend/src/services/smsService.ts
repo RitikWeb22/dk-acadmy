@@ -1,4 +1,13 @@
 import { logger } from '../config/logger.js';
+import { getCircuitBreaker } from '../utils/circuitBreaker.js';
+
+const fast2SmsBreaker = getCircuitBreaker({
+  name: 'fast2sms',
+  failureThreshold: 5,
+  resetTimeoutMs: 30_000,
+  successThreshold: 2,
+  operationTimeoutMs: 12_000
+});
 
 export interface SmsDispatchResult {
   success: boolean;
@@ -37,29 +46,35 @@ const postFast2Sms = async (
   apiKey: string,
   payload: Record<string, any>
 ): Promise<{ ok: boolean; data: any; status: number }> => {
-  const response = await fetch('https://www.fast2sms.com/dev/bulkV2', {
-    method: 'POST',
-    signal: AbortSignal.timeout(10000),
-    headers: {
-      authorization: apiKey,
-      'Content-Type': 'application/json',
-      Accept: 'application/json'
-    },
-    body: JSON.stringify(payload)
+  return fast2SmsBreaker.execute(async () => {
+    const response = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+      method: 'POST',
+      signal: AbortSignal.timeout(10000),
+      headers: {
+        authorization: apiKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify(payload)
+    });
+
+    let data: any = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = { message: await response.text().catch(() => 'Invalid Fast2SMS response') };
+    }
+
+    if (response.status >= 500) {
+      throw new Error(`Fast2SMS upstream error (${response.status})`);
+    }
+
+    return {
+      ok: response.ok && Boolean(data?.return),
+      data,
+      status: response.status
+    };
   });
-
-  let data: any = null;
-  try {
-    data = await response.json();
-  } catch {
-    data = { message: await response.text().catch(() => 'Invalid Fast2SMS response') };
-  }
-
-  return {
-    ok: response.ok && Boolean(data?.return),
-    data,
-    status: response.status
-  };
 };
 
 /**

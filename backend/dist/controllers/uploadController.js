@@ -6,6 +6,7 @@ import { cloudinary } from '../config/cloudinary.js';
 import { env } from '../config/env.js';
 import { verifyMagicBytes, verifyMagicBytesBuffer, scanFileForMaliciousContent, scanBufferForMaliciousContent } from '../utils/fileValidation.js';
 import { logger } from '../config/logger.js';
+import { toOptimizedWebpUrl } from '../utils/imageOptimizer.js';
 /**
  * Upload single media asset (image, video, document)
  * Accepts either:
@@ -90,14 +91,18 @@ export const uploadMedia = async (req, res) => {
                         : 'auto';
             const uploadOptions = {
                 folder: safeFolderMultipart,
-                resource_type: safeResourceTypeMultipart
+                resource_type: safeResourceTypeMultipart,
+                ...(isImage ? { format: 'webp', quality: 'auto:good' } : {})
             };
             try {
                 const result = await cloudinary.uploader.upload(uploadedFile.path, uploadOptions);
-                // Ensure safe deliverable URL for PDF files
+                // Ensure safe deliverable URL for PDF files and optimized WebP URL for images
                 let finalUrl = result.secure_url || result.url;
                 if (isPdf && finalUrl && finalUrl.includes('/image/upload/') && !finalUrl.includes('fl_attachment')) {
                     finalUrl = finalUrl.replace('/image/upload/', '/image/upload/fl_attachment/');
+                }
+                else if (isImage && finalUrl) {
+                    finalUrl = toOptimizedWebpUrl(finalUrl);
                 }
                 // Clean up temporary local disk file after successful Cloudinary upload
                 try {
@@ -112,8 +117,9 @@ export const uploadMedia = async (req, res) => {
                     success: true,
                     message: `${isPdf ? 'PDF Document' : isVideo ? 'Video' : 'Image'} uploaded successfully to Cloudinary Media Vault`,
                     url: finalUrl,
+                    webpUrl: isImage ? finalUrl : undefined,
                     public_id: result.public_id,
-                    format: result.format || (isPdf ? 'pdf' : undefined),
+                    format: result.format || (isPdf ? 'pdf' : isImage ? 'webp' : undefined),
                     resourceType: result.resource_type || mediaType,
                     width: result.width,
                     height: result.height,

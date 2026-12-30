@@ -1,0 +1,1 @@
+import{i as e}from"./rolldown-runtime-CNOWq4Kh.js";import{J as t}from"./vendor-charts-DxwpNoZ1.js";var n=e(t(),1);function r(e,t=250){let[r,i]=(0,n.useState)(e);return(0,n.useEffect)(()=>{let n=window.setTimeout(()=>{i(e)},t);return()=>{window.clearTimeout(n)}},[e,t]),r}export{r as t};

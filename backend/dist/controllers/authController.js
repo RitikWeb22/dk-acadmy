@@ -10,13 +10,30 @@ import { Order } from '../models/Order.js';
 import { broadcastStudentRegistered } from '../sockets/socket.js';
 import { generateStudentId, generateTeacherId } from '../utils/uuid.js';
 import { sendPasswordResetOtpEmail, sendSignupOtpEmail } from '../services/emailService.js';
-import { cacheGet, cacheSet, cacheDel } from '../config/redis.js';
+import { cacheGet, cacheSet, cacheDel, cacheDelPattern, cacheCoalescedFetch } from '../config/redis.js';
 import { sendFast2SmsOtp, sendFast2SmsManagedOtp, verifyFast2SmsManagedOtp, normalizeIndianPhone, maskIndianPhone } from '../services/smsService.js';
 import { verifyFirebaseIdToken } from '../utils/firebaseVerify.js';
 import { logger } from '../config/logger.js';
 const MAX_USED_REFRESH_JTIS = 10000;
+const MAX_REVOKED_TV_FLOORS = 10000;
 const usedRefreshJtis = new Set();
 const revokedTokenVersionFloors = new Map();
+const getRevokedTokenVersionFloor = async (userId) => {
+    const remote = await cacheGet(`auth:tv:floor:${userId}`).catch(() => null);
+    const local = revokedTokenVersionFloors.get(userId) ?? 0;
+    return Math.max(typeof remote === 'number' ? remote : 0, local);
+};
+const bumpRevokedTokenVersionFloor = async (userId, nextFloor) => {
+    const current = await getRevokedTokenVersionFloor(userId);
+    const floor = Math.max(current, nextFloor);
+    if (revokedTokenVersionFloors.size >= MAX_REVOKED_TV_FLOORS) {
+        const oldest = revokedTokenVersionFloors.keys().next().value;
+        if (oldest)
+            revokedTokenVersionFloors.delete(oldest);
+    }
+    revokedTokenVersionFloors.set(userId, floor);
+    await cacheSet(`auth:tv:floor:${userId}`, floor, 7 * 24 * 60 * 60).catch(() => { });
+};
 const isRefreshJtiConsumed = async (jti) => {
     if (usedRefreshJtis.has(jti))
         return true;
@@ -570,8 +587,7 @@ export const refreshSession = async (req, res) => {
                 if (mongoose.connection.readyState === 1) {
                     await User.updateOne({ _id: decodedRefresh.id }, { $inc: { tokenVersion: 1 } }).catch(() => { });
                 }
-                const currentFloor = revokedTokenVersionFloors.get(decodedRefresh.id) ?? 0;
-                revokedTokenVersionFloors.set(decodedRefresh.id, Math.max(currentFloor, (decodedRefresh.tv ?? 0) + 1));
+                await bumpRevokedTokenVersionFloor(decodedRefresh.id, (decodedRefresh.tv ?? 0) + 1);
                 const clearOpts = {
                     httpOnly: true,
                     secure: env.NODE_ENV === 'production',
@@ -602,7 +618,7 @@ export const refreshSession = async (req, res) => {
                     res.status(503).json({ success: false, message: 'Authentication service unavailable.' });
                     return;
                 }
-                const minTv = revokedTokenVersionFloors.get(decodedRefresh.id) ?? 0;
+                const minTv = await getRevokedTokenVersionFloor(decodedRefresh.id);
                 if ((decodedRefresh.tv ?? 0) < minTv) {
                     res.status(401).json({ success: false, message: 'Session has been revoked. Please log in again.' });
                     return;
@@ -816,77 +832,107 @@ export const getStudentsList = async (req, res) => {
     try {
         const pageNum = Math.max(1, Number(req.query.page) || 1);
         const limitNum = req.query.limit ? Math.min(200, Math.max(1, Number(req.query.limit))) : 0;
-        let query = User.find({ role: 'STUDENT' }).select('-password').sort({ createdAt: -1 });
-        if (limitNum > 0) {
-            query = query.skip((pageNum - 1) * limitNum).limit(limitNum);
-        }
-        const students = await query.lean().maxTimeMS(5000);
-        // Collect students missing a valid phone so we can resolve them in ONE batched query (eliminates N+1 storm)
-        const missingPhoneUserIds = [];
-        const missingPhoneEmails = [];
-        for (const s of students) {
-            if (!s.phone || s.phone.includes('8287384970')) {
-                missingPhoneUserIds.push(s._id);
-                if (s.email)
-                    missingPhoneEmails.push(s.email);
+        const search = String(req.query.search || '').trim();
+        const cacheKey = `admin:students:p${pageNum}:l${limitNum}:q${search.toLowerCase()}`;
+        const { data: payload, fromCache } = await cacheCoalescedFetch(cacheKey, 60, async () => {
+            const filter = { role: 'STUDENT' };
+            if (search) {
+                const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const re = new RegExp(escaped, 'i');
+                filter.$or = [{ name: re }, { email: re }, { phone: re }, { studentId: re }];
             }
-        }
-        const phoneByUserId = new Map();
-        const phoneByEmail = new Map();
-        if (missingPhoneUserIds.length > 0) {
-            const orders = await Order.find({
-                $or: [
-                    { userId: { $in: missingPhoneUserIds } },
-                    ...(missingPhoneEmails.length > 0 ? [{ studentEmail: { $in: missingPhoneEmails } }] : [])
-                ],
-                studentPhone: { $exists: true, $nin: ['', null, '8287384970', '+91 82873 84970'] }
-            })
-                .select('userId studentEmail studentPhone createdAt')
-                .sort({ createdAt: -1 })
-                .lean()
-                .maxTimeMS(4000);
-            for (const o of orders) {
-                const clean = String(o.studentPhone || '').replace(/\D/g, '').slice(-10);
-                if (clean.length === 10 && clean !== '8287384970') {
-                    if (o.userId && !phoneByUserId.has(String(o.userId))) {
-                        phoneByUserId.set(String(o.userId), clean);
-                    }
-                    if (o.studentEmail && !phoneByEmail.has(String(o.studentEmail).toLowerCase())) {
-                        phoneByEmail.set(String(o.studentEmail).toLowerCase(), clean);
+            let query = User.find(filter).select('-password').sort({ createdAt: -1 });
+            if (limitNum > 0) {
+                query = query.skip((pageNum - 1) * limitNum).limit(limitNum);
+            }
+            const [students, total] = await Promise.all([
+                query.lean().maxTimeMS(5000),
+                User.countDocuments(filter).maxTimeMS(4000)
+            ]);
+            // Collect students missing a valid phone so we can resolve them in ONE batched query (eliminates N+1 storm)
+            const missingPhoneUserIds = [];
+            const missingPhoneEmails = [];
+            for (const s of students) {
+                if (!s.phone || s.phone.includes('8287384970')) {
+                    missingPhoneUserIds.push(s._id);
+                    if (s.email)
+                        missingPhoneEmails.push(s.email);
+                }
+            }
+            const phoneByUserId = new Map();
+            const phoneByEmail = new Map();
+            if (missingPhoneUserIds.length > 0) {
+                const orders = await Order.find({
+                    $or: [
+                        { userId: { $in: missingPhoneUserIds } },
+                        ...(missingPhoneEmails.length > 0 ? [{ studentEmail: { $in: missingPhoneEmails } }] : [])
+                    ],
+                    studentPhone: { $exists: true, $nin: ['', null, '8287384970', '+91 82873 84970'] }
+                })
+                    .select('userId studentEmail studentPhone createdAt')
+                    .sort({ createdAt: -1 })
+                    .lean()
+                    .maxTimeMS(4000);
+                for (const o of orders) {
+                    const clean = String(o.studentPhone || '').replace(/\D/g, '').slice(-10);
+                    if (clean.length === 10 && clean !== '8287384970') {
+                        if (o.userId && !phoneByUserId.has(String(o.userId))) {
+                            phoneByUserId.set(String(o.userId), clean);
+                        }
+                        if (o.studentEmail && !phoneByEmail.has(String(o.studentEmail).toLowerCase())) {
+                            phoneByEmail.set(String(o.studentEmail).toLowerCase(), clean);
+                        }
                     }
                 }
             }
-        }
-        const bulkOps = [];
-        const formattedStudents = students.map((s) => {
-            const obj = { ...s };
-            if (!obj.studentId) {
-                obj.studentId = `STU-${String(s._id).slice(-8).toUpperCase()}`;
-            }
-            if (!obj.phone || obj.phone.includes('8287384970')) {
-                const resolvedPhone = phoneByUserId.get(String(s._id)) ||
-                    (s.email ? phoneByEmail.get(String(s.email).toLowerCase()) : undefined);
-                if (resolvedPhone) {
-                    obj.phone = resolvedPhone;
-                    bulkOps.push({
-                        updateOne: { filter: { _id: s._id }, update: { $set: { phone: resolvedPhone } } }
-                    });
+            const bulkOps = [];
+            const formattedStudents = students.map((s) => {
+                const obj = { ...s };
+                if (!obj.studentId) {
+                    obj.studentId = `STU-${String(s._id).slice(-8).toUpperCase()}`;
                 }
-                else {
-                    obj.phone = undefined;
-                    if (s.phone && s.phone.includes('8287384970')) {
+                if (!obj.phone || obj.phone.includes('8287384970')) {
+                    const resolvedPhone = phoneByUserId.get(String(s._id)) ||
+                        (s.email ? phoneByEmail.get(String(s.email).toLowerCase()) : undefined);
+                    if (resolvedPhone) {
+                        obj.phone = resolvedPhone;
                         bulkOps.push({
-                            updateOne: { filter: { _id: s._id }, update: { $unset: { phone: 1 } } }
+                            updateOne: { filter: { _id: s._id }, update: { $set: { phone: resolvedPhone } } }
                         });
                     }
+                    else {
+                        obj.phone = undefined;
+                        if (s.phone && s.phone.includes('8287384970')) {
+                            bulkOps.push({
+                                updateOne: { filter: { _id: s._id }, update: { $unset: { phone: 1 } } }
+                            });
+                        }
+                    }
                 }
+                return obj;
+            });
+            if (bulkOps.length > 0) {
+                User.bulkWrite(bulkOps, { ordered: false }).catch(() => { });
             }
-            return obj;
-        });
-        if (bulkOps.length > 0) {
-            User.bulkWrite(bulkOps, { ordered: false }).catch(() => { });
-        }
-        res.status(200).json({ success: true, count: formattedStudents.length, data: formattedStudents });
+            const effectiveLimit = limitNum > 0 ? limitNum : Math.max(1, total);
+            const totalPages = Math.max(1, Math.ceil(total / effectiveLimit));
+            return {
+                success: true,
+                count: formattedStudents.length,
+                total,
+                pagination: {
+                    page: pageNum,
+                    limit: effectiveLimit,
+                    total,
+                    totalPages,
+                    hasNextPage: pageNum < totalPages,
+                    hasPrevPage: pageNum > 1
+                },
+                data: formattedStudents
+            };
+        }, { useClusterLock: true });
+        res.setHeader('X-Cache', fromCache ? 'HIT' : 'MISS');
+        res.status(200).json(payload);
     }
     catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -894,20 +940,54 @@ export const getStudentsList = async (req, res) => {
 };
 export const getStaffList = async (req, res) => {
     try {
-        const staff = await User.find({ role: { $ne: 'STUDENT' } })
-            .select('-password +lockUntil +failedLoginAttempts')
-            .sort({ createdAt: -1 })
-            .lean()
-            .maxTimeMS(4000);
-        const formattedStaff = staff.map((u) => {
-            const isLocked = Boolean(u.lockUntil && new Date(u.lockUntil).getTime() > Date.now());
+        const pageNum = Math.max(1, Number(req.query.page) || 1);
+        const limitNum = req.query.limit ? Math.min(200, Math.max(1, Number(req.query.limit))) : 0;
+        const search = String(req.query.search || '').trim();
+        const cacheKey = `admin:staff:p${pageNum}:l${limitNum}:q${search.toLowerCase()}`;
+        const { data: payload, fromCache } = await cacheCoalescedFetch(cacheKey, 60, async () => {
+            const filter = { role: { $ne: 'STUDENT' } };
+            if (search) {
+                const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const re = new RegExp(escaped, 'i');
+                filter.$or = [{ name: re }, { email: re }, { phone: re }, { teacherId: re }, { department: re }];
+            }
+            let query = User.find(filter)
+                .select('-password +lockUntil +failedLoginAttempts')
+                .sort({ createdAt: -1 });
+            if (limitNum > 0) {
+                query = query.skip((pageNum - 1) * limitNum).limit(limitNum);
+            }
+            const [staff, total] = await Promise.all([
+                query.lean().maxTimeMS(4000),
+                User.countDocuments(filter).maxTimeMS(4000)
+            ]);
+            const formattedStaff = staff.map((u) => {
+                const isLocked = Boolean(u.lockUntil && new Date(u.lockUntil).getTime() > Date.now());
+                return {
+                    ...u,
+                    isLocked,
+                    remainingLockMinutes: isLocked ? Math.ceil((u.lockUntil.getTime() - Date.now()) / 60000) : 0
+                };
+            });
+            const effectiveLimit = limitNum > 0 ? limitNum : Math.max(1, total);
+            const totalPages = Math.max(1, Math.ceil(total / effectiveLimit));
             return {
-                ...u,
-                isLocked,
-                remainingLockMinutes: isLocked ? Math.ceil((u.lockUntil.getTime() - Date.now()) / 60000) : 0
+                success: true,
+                count: formattedStaff.length,
+                total,
+                pagination: {
+                    page: pageNum,
+                    limit: effectiveLimit,
+                    total,
+                    totalPages,
+                    hasNextPage: pageNum < totalPages,
+                    hasPrevPage: pageNum > 1
+                },
+                data: formattedStaff
             };
-        });
-        res.status(200).json({ success: true, count: formattedStaff.length, data: formattedStaff });
+        }, { useClusterLock: true });
+        res.setHeader('X-Cache', fromCache ? 'HIT' : 'MISS');
+        res.status(200).json(payload);
     }
     catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -1072,6 +1152,7 @@ export const createStaffByAdmin = async (req, res) => {
         });
         const staffObj = staff.toObject();
         delete staffObj.password;
+        await cacheDelPattern('admin:staff:*');
         res.status(201).json({
             success: true,
             message: 'Faculty/Staff created successfully with configured login credentials',
@@ -1133,6 +1214,7 @@ export const updateStaffPasswordByAdmin = async (req, res) => {
             $set: { failedLoginAttempts: 0 },
             $unset: { lockUntil: 1 }
         });
+        await cacheDelPattern('admin:staff:*');
         res.status(200).json({
             success: true,
             message: `Password successfully updated and account unlocked for ${staff.name}. They can now login at /admin/login immediately.`
@@ -1173,6 +1255,7 @@ export const unlockStaffByAdmin = async (req, res) => {
             $set: { failedLoginAttempts: 0 },
             $unset: { lockUntil: 1 }
         });
+        await cacheDelPattern('admin:staff:*');
         res.status(200).json({
             success: true,
             message: `Account for ${staff.name} (${staff.email}) has been immediately unlocked and reactivated. They can now login right away without waiting.`,
@@ -1193,7 +1276,7 @@ export const unlockStaffByAdmin = async (req, res) => {
 export const updateStaffByAdmin = async (req, res) => {
     try {
         const id = String(req.params.id || '').trim();
-        const { name, phone, role, password, department, designation, specialization, status, isSuspended } = req.body;
+        const { name, email, phone, role, password, department, designation, specialization, status, isSuspended } = req.body;
         const requesterRole = String(req.user?.role || '').toUpperCase();
         const isSuperAdmin = requesterRole === 'SUPER_ADMIN' || requesterRole === 'DIRECTOR';
         let staff = null;
@@ -1223,6 +1306,17 @@ export const updateStaffByAdmin = async (req, res) => {
         }
         if (name)
             staff.name = name.trim();
+        if (email !== undefined) {
+            const cleanEmail = String(email).trim().toLowerCase();
+            if (cleanEmail && cleanEmail !== staff.email) {
+                const dup = await User.findOne({ email: cleanEmail, _id: { $ne: staff._id } });
+                if (dup) {
+                    res.status(400).json({ success: false, message: 'Another account already uses this email address.' });
+                    return;
+                }
+                staff.email = cleanEmail;
+            }
+        }
         if (phone !== undefined)
             staff.phone = String(phone).trim() || undefined;
         if (department !== undefined)
@@ -1268,6 +1362,7 @@ export const updateStaffByAdmin = async (req, res) => {
             staff.password = password.trim();
         }
         await staff.save();
+        await cacheDelPattern('admin:staff:*');
         const safeStaff = staff.toObject();
         delete safeStaff.password;
         res.status(200).json({ success: true, message: 'Staff details updated successfully', data: safeStaff });

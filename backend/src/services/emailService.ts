@@ -6,6 +6,15 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
+import { getCircuitBreaker } from '../utils/circuitBreaker.js';
+
+const smtpBreaker = getCircuitBreaker({
+  name: 'smtp-email',
+  failureThreshold: 5,
+  resetTimeoutMs: 30_000,
+  successThreshold: 2,
+  operationTimeoutMs: 20_000
+});
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -91,12 +100,13 @@ export const sendPasswordResetOtpEmail = async (
 
     const currentYear = new Date().getFullYear();
 
-    await mailer.sendMail({
-      from: `"${fromName}" <${fromEmail}>`,
-      to: cleanEmail,
-      subject: `${otp} is your DK Academy verification code`,
-      text: `Hello ${displayName},\n\nYour 6-digit verification code to reset your DK Academy password is: ${otp}\n\nThis code will expire in 10 minutes.\n\nFor security reasons, never share this OTP with anyone. If you did not request this, please ignore this email.\n\nDK Academy JEE\nSupport: info@dkacademyjee.com`,
-      html: `
+    await smtpBreaker.execute(() =>
+      mailer.sendMail({
+        from: `"${fromName}" <${fromEmail}>`,
+        to: cleanEmail,
+        subject: `${otp} is your DK Academy verification code`,
+        text: `Hello ${displayName},\n\nYour 6-digit verification code to reset your DK Academy password is: ${otp}\n\nThis code will expire in 10 minutes.\n\nFor security reasons, never share this OTP with anyone. If you did not request this, please ignore this email.\n\nDK Academy JEE\nSupport: info@dkacademyjee.com`,
+        html: `
         <!DOCTYPE html>
         <html lang="en">
         <head>
@@ -173,7 +183,8 @@ export const sendPasswordResetOtpEmail = async (
         </body>
         </html>
       `
-    });
+      })
+    );
 
     logger.info({ to: cleanEmail }, '[EmailService] Password reset OTP sent successfully via Hostinger SMTP');
     return { success: true, deliveredVia: 'smtp' };
@@ -232,13 +243,15 @@ export const sendSignupOtpEmail = async (
     const fromName = env.SMTP_FROM_NAME || 'DK Academy JEE';
     const fromEmail = env.SMTP_FROM || env.SMTP_USER || 'info@dkacademyjee.com';
 
-    await mailer.sendMail({
-      from: `"${fromName}" <${fromEmail}>`,
-      to: cleanEmail,
-      subject: `${otp} is your DK Academy JEE registration OTP`,
-      text: `Hello ${displayName},\n\nYour 6-digit OTP to create your DK Academy JEE account is: ${otp}\n\nThis code expires in 10 minutes.\n\nDK Academy JEE`,
-      html: htmlBody
-    });
+    await smtpBreaker.execute(() =>
+      mailer.sendMail({
+        from: `"${fromName}" <${fromEmail}>`,
+        to: cleanEmail,
+        subject: `${otp} is your DK Academy JEE registration OTP`,
+        text: `Hello ${displayName},\n\nYour 6-digit OTP to create your DK Academy JEE account is: ${otp}\n\nThis code expires in 10 minutes.\n\nDK Academy JEE`,
+        html: htmlBody
+      })
+    );
 
     logger.info({ to: cleanEmail }, '[EmailService] Signup OTP email sent via Nodemailer + EJS');
     return { success: true, deliveredVia: 'smtp' };

@@ -1,0 +1,71 @@
+# DK Academy JEE — Production Nginx Load Balancer Template
+# Balances HTTP + WebSocket (Socket.IO) traffic across horizontally scaled Node/PM2 workers.
+# Copy to /etc/nginx/sites-available/dkacademyjee.com and adjust upstream ports/certs.
+
+upstream dk_academy_backend {
+    # least_conn routes new requests to the worker with the fewest active connections
+    least_conn;
+
+    # PM2 cluster mode shares port 5000 internally, or list separate container/VM hosts:
+    server 127.0.0.1:5000 max_fails=3 fail_timeout=15s;
+    # server 10.0.0.11:5000 max_fails=3 fail_timeout=15s;
+    # server 10.0.0.12:5000 max_fails=3 fail_timeout=15s;
+
+    keepalive 64;
+}
+
+server {
+    listen 80;
+    server_name dkacademyjee.com www.dkacademyjee.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name dkacademyjee.com www.dkacademyjee.com;
+
+    # SSL Certificates (e.g. Certbot / Let's Encrypt)
+    ssl_certificate     /etc/letsencrypt/live/dkacademyjee.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/dkacademyjee.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+
+    client_max_body_size 20m;
+
+    # Common reverse-proxy headers (matches app.set('trust proxy', 1))
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # Timeouts aligned with Node server.keepAliveTimeout (65s)
+    proxy_connect_timeout 10s;
+    proxy_send_timeout    60s;
+    proxy_read_timeout    65s;
+
+    # Automatic retry on upstream failure (idempotent methods only)
+    proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
+    proxy_next_upstream_tries 2;
+
+    # WebSocket / Socket.IO traffic (multi-worker scaling backed by @socket.io/redis-adapter)
+    location /socket.io/ {
+        proxy_pass http://dk_academy_backend;
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+
+    # Readiness & Liveness probes for external load balancers
+    location ~ ^/api(/v1)?/health/(liveness|readiness)$ {
+        proxy_pass http://dk_academy_backend;
+        access_log off;
+    }
+
+    # API & Static App
+    location / {
+        proxy_pass http://dk_academy_backend;
+        proxy_set_header Connection "";
+    }
+}

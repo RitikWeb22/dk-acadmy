@@ -1,5 +1,14 @@
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
+import { getCircuitBreaker } from '../utils/circuitBreaker.js';
+
+const whatsAppBreaker = getCircuitBreaker({
+  name: 'meta-whatsapp',
+  failureThreshold: 5,
+  resetTimeoutMs: 30_000,
+  successThreshold: 2,
+  operationTimeoutMs: 12_000
+});
 
 export const formatIndianWhatsAppNumber = (phone: string): string => {
   const digitsOnly = phone.toString().replace(/\D/g, '');
@@ -52,24 +61,26 @@ export const sendWhatsAppOtp = async (
 
   try {
     const url = `https://graph.facebook.com/v20.0/${phoneId}/messages`;
-    const response = await fetch(url, {
-      method: 'POST',
-      signal: AbortSignal.timeout(10000),
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        to: recipient,
-        type: 'text',
-        text: {
-          preview_url: false,
-          body: messageBody
-        }
+    const response = await whatsAppBreaker.execute(() =>
+      fetch(url, {
+        method: 'POST',
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: recipient,
+          type: 'text',
+          text: {
+            preview_url: false,
+            body: messageBody
+          }
+        })
       })
-    });
+    );
 
     const data: any = await response.json();
 
@@ -137,24 +148,26 @@ export const sendWhatsAppLeadAlert = async (
 
   try {
     const url = `https://graph.facebook.com/v20.0/${phoneId}/messages`;
-    const response = await fetch(url, {
-      method: 'POST',
-      signal: AbortSignal.timeout(10000),
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        to: recipient,
-        type: 'text',
-        text: {
-          preview_url: false,
-          body: lines.join('\n')
-        }
+    const response = await whatsAppBreaker.execute(() =>
+      fetch(url, {
+        method: 'POST',
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: recipient,
+          type: 'text',
+          text: {
+            preview_url: false,
+            body: lines.join('\n')
+          }
+        })
       })
-    });
+    );
 
     const data: any = await response.json().catch(() => ({}));
     if (!response.ok) {

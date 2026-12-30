@@ -5,6 +5,7 @@ import { connectDB, disconnectDB, setShuttingDown } from './config/db.js';
 import { initSocket, closeSocketServer } from './sockets/socket.js';
 import { initRedis, disconnectRedis } from './config/redis.js';
 import { videoTranscodeService } from './services/videoTranscodeService.js';
+import { jobQueue } from './services/jobQueue.js';
 import { logger } from './config/logger.js';
 const PORT = env.PORT;
 // Create HTTP server with reverse-proxy-safe keep-alive and header timeouts
@@ -53,6 +54,34 @@ export const startServer = async (deps = {}) => {
         if (!deps.httpServer) {
             socketInitialized = true;
         }
+    }
+    // 4b. Register default background job handlers and start durable queue worker
+    if (!deps.httpServer) {
+        jobQueue.register('email.passwordResetOtp', async (p) => {
+            const { sendPasswordResetOtpEmail } = await import('./services/emailService.js');
+            const res = await sendPasswordResetOtpEmail(p.to, p.name, p.otp);
+            if (!res.success)
+                throw new Error(res.error || 'Password reset email failed');
+        });
+        jobQueue.register('email.signupOtp', async (p) => {
+            const { sendSignupOtpEmail } = await import('./services/emailService.js');
+            const res = await sendSignupOtpEmail(p.to, p.name, p.otp);
+            if (!res.success)
+                throw new Error(res.error || 'Signup OTP email failed');
+        });
+        jobQueue.register('sms.leadAlert', async (p) => {
+            const { sendFast2SmsLeadAlert } = await import('./services/smsService.js');
+            const res = await sendFast2SmsLeadAlert(p.adminPhone, p.lead);
+            if (!res.success)
+                throw new Error(res.error || 'SMS lead alert failed');
+        });
+        jobQueue.register('whatsapp.leadAlert', async (p) => {
+            const { sendWhatsAppLeadAlert } = await import('./services/whatsappService.js');
+            const res = await sendWhatsAppLeadAlert(p.adminPhone, p.lead);
+            if (!res.success)
+                throw new Error(res.error || 'WhatsApp lead alert failed');
+        });
+        jobQueue.start();
     }
     // 5. Open HTTP listener ONLY after DB initialization & seeding succeed
     await new Promise((resolve, reject) => {
@@ -109,6 +138,13 @@ export const shutdown = async (signal, exitCode = 0, options = {}) => {
     }
     catch (err) {
         logger.warn({ err: err?.message }, '[Server] Warning stopping video transcoding service');
+    }
+    // Drain background job queue cleanly before closing Redis/DB
+    try {
+        await jobQueue.stop();
+    }
+    catch (err) {
+        logger.warn({ err: err?.message }, '[Server] Warning stopping background job queue');
     }
     // Close Socket.IO server and its dedicated Redis pub/sub clients
     try {

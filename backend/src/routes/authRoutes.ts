@@ -258,9 +258,15 @@ const createStaffSchema = z
 const updateStaffSchema = z
   .object({
     name: z.string().trim().min(1).max(100).optional(),
+    email: z.string().trim().email('Valid email address is required').optional(),
     phone: z.string().trim().optional(),
+    department: z.string().trim().max(100).optional(),
+    designation: z.string().trim().max(120).optional(),
+    specialization: z.string().trim().max(120).optional(),
     role: z.string().trim().optional(),
-    password: z.string().min(6).optional()
+    status: z.enum(['ACTIVE', 'SUSPENDED']).optional(),
+    isSuspended: z.boolean().optional(),
+    password: z.string().min(6, 'Password must be at least 6 characters').optional()
   })
   .strict();
 void STAFF_ROLE_VALUES;

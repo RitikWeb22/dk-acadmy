@@ -23,6 +23,10 @@ import mongoose from 'mongoose';
 import os from 'os';
 import { getMongoPoolMetrics, getIsShuttingDown } from '../config/db.js';
 import { checkRedisHealth, getRedisHealthSummary } from '../config/redis.js';
+import { getAllCircuitBreakerSnapshots } from '../utils/circuitBreaker.js';
+import { getLatencyMetricsSnapshot } from '../utils/latencyTracker.js';
+import { getTracingSummary } from '../middlewares/tracingMiddleware.js';
+import { jobQueue } from '../services/jobQueue.js';
 import { env } from '../config/env.js';
 import { optionalProtect, protect, authorize, denyByDefaultApiGate, AuthRequest } from '../middlewares/authMiddleware.js';
 
@@ -151,7 +155,11 @@ router.get('/health/metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', 'DIRECT
       ...(isAdmin ? { external: Math.round((mem.external / 1024 / 1024) * 100) / 100 } : {})
     },
     databasePool: poolSanitized,
-    redis: redisHealth
+    redis: redisHealth,
+    jobQueue: await jobQueue.getStats(),
+    circuitBreakers: getAllCircuitBreakerSnapshots(),
+    latency: getLatencyMetricsSnapshot(),
+    tracing: getTracingSummary()
   });
 });
 
@@ -182,7 +190,11 @@ router.get('/health/admin-metrics', protect, authorize('ADMIN', 'SUPER_ADMIN', '
       external: Math.round((mem.external / 1024 / 1024) * 100) / 100
     },
     databasePool: pool,
-    redis: redisHealth
+    redis: redisHealth,
+    jobQueue: await jobQueue.getStats(),
+    circuitBreakers: getAllCircuitBreakerSnapshots(),
+    latency: getLatencyMetricsSnapshot(),
+    tracing: getTracingSummary()
   });
 });
 

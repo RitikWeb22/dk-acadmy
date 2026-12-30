@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { logger } from '../config/logger.js';
+import { recordApiLatency } from '../utils/latencyTracker.js';
 /**
  * High-performance Structured HTTP Request Logger powered by Pino.
  * Attaches unique correlation ID and logs duration, status code, and IP.
@@ -16,8 +17,15 @@ export const requestLogger = (req, res, next) => {
         if (url.startsWith('/health') || url.startsWith('/api/v1/health')) {
             return;
         }
+        // Track rolling p50/p95/p99 API latency globally and per normalized route
+        recordApiLatency(req.method, url, res.statusCode, durationMs, {
+            requestId,
+            traceId: req.traceId
+        });
         const logData = {
             requestId,
+            traceId: req.traceId,
+            spanId: req.spanId,
             method: req.method,
             url,
             statusCode: res.statusCode,
