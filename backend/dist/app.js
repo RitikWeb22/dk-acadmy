@@ -72,7 +72,8 @@ app.use(helmet({
                 'https://www.googletagmanager.com',
                 'https://*.googletagmanager.com',
                 'https://www.google-analytics.com',
-                'https://*.google-analytics.com'
+                'https://*.google-analytics.com',
+                'https://connect.facebook.net'
             ],
             scriptSrcAttr: ["'none'"],
             styleSrc: [
@@ -116,7 +117,9 @@ app.use(helmet({
                 'https://www.googletagmanager.com',
                 'https://www.google-analytics.com',
                 'https://*.google-analytics.com',
-                'https://*.analytics.google.com'
+                'https://*.analytics.google.com',
+                'https://www.facebook.com',
+                'https://*.facebook.com'
             ],
             mediaSrc: [
                 "'self'",
@@ -151,7 +154,10 @@ app.use(helmet({
                 'https://*.googletagmanager.com',
                 'https://www.google-analytics.com',
                 'https://*.google-analytics.com',
-                'https://*.analytics.google.com'
+                'https://*.analytics.google.com',
+                'https://www.facebook.com',
+                'https://*.facebook.com',
+                'https://connect.facebook.net'
             ],
             frameSrc: [
                 'https://api.razorpay.com',
