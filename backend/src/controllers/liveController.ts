@@ -3,8 +3,15 @@ import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import { env } from '../config/env.js';
 import { LiveSession } from '../models/LiveSession.js';
 import { Course } from '../models/Course.js';
+import { BatchAnnouncement } from '../models/BatchAnnouncement.js';
 import { cacheDel } from '../config/redis.js';
-import { broadcastCourseUpdated, broadcastLiveLectureStatus, syncLiveRoomModeration, cleanupLiveRoomState } from '../sockets/socket.js';
+import {
+  broadcastCourseUpdated,
+  broadcastLiveLectureStatus,
+  broadcastAnnouncement,
+  syncLiveRoomModeration,
+  cleanupLiveRoomState
+} from '../sockets/socket.js';
 import { logger } from '../config/logger.js';
 
 interface TokenRequestBody {
@@ -241,14 +248,16 @@ export const getLiveToken = async (req: Request, res: Response): Promise<void> =
 
     const token = await at.toJwt();
 
-    // Increment active session participant count if session exists in DB
-    try {
-      await LiveSession.findOneAndUpdate(
-        { roomId, status: 'LIVE' },
-        { $inc: { participantCount: 1 } }
-      );
-    } catch {
-      // non-blocking
+    // Increment active session participant count only for student joins (not teacher refreshes)
+    if (!isTeacher) {
+      try {
+        await LiveSession.findOneAndUpdate(
+          { roomId, status: 'LIVE' },
+          { $inc: { participantCount: 1 } }
+        );
+      } catch {
+        // non-blocking
+      }
     }
 
     res.status(200).json({
@@ -698,7 +707,6 @@ export const connectLectureLive = async (req: Request, res: Response): Promise<v
       startedAt: nowIso
     });
     broadcastCourseUpdated(course);
-    await cleanupLiveRoomState(roomId);
 
     res.status(200).json({
       success: true,
@@ -955,7 +963,9 @@ export const getCourseLiveStatuses = async (req: Request, res: Response): Promis
               liveMode: lec.liveMode || 'livekit',
               streamUrl: canViewStream ? (lec.liveStreamUrl || '') : '',
               liveScheduledAt: lec.liveScheduledAt || '',
-              startedAt: lec.liveStartedAt || ''
+              startedAt: lec.liveStartedAt || '',
+              endedAt: lec.liveEndedAt || '',
+              recordingUrl: canViewStream && lec.lessonType === 'recorded_video' ? (lec.videoUrl || '') : ''
             };
           }
         });
@@ -1074,6 +1084,81 @@ export const updateLiveModeration = async (req: Request, res: Response): Promise
       }
     });
   } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Notify enrolled batch students BEFORE going live (persists announcement + real-time chime/toast)
+ * Endpoint: POST /api/live/lecture/notify
+ */
+export const notifyLiveStartingSoon = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { courseId, lectureId, title, message, startsInMinutes } = req.body;
+
+    if (!courseId || !lectureId) {
+      res.status(400).json({ success: false, message: 'courseId and lectureId are required' });
+      return;
+    }
+
+    const course = await findCourseByIdentifier(courseId);
+    if (!course) {
+      res.status(404).json({ success: false, message: 'Course not found' });
+      return;
+    }
+
+    const lecture = findLectureInCourse(course, String(lectureId));
+    const lectureTitle = String(title || lecture?.title || 'Live Lecture').trim();
+    const mins =
+      typeof startsInMinutes === 'number' && Number.isFinite(startsInMinutes)
+        ? Math.max(0, Math.min(180, Math.round(startsInMinutes)))
+        : null;
+
+    const timingText =
+      mins === 0
+        ? 'starting now!'
+        : mins !== null
+        ? `starting in ${mins} minute${mins === 1 ? '' : 's'}!`
+        : 'starting soon!';
+
+    const notifTitle = `Live Class Alert: ${lectureTitle}`.slice(0, 155);
+    const notifMessage =
+      String(message || '').trim().slice(0, 1000) ||
+      `${lectureTitle} for ${course.title} is ${timingText} Open your Classroom to join live.`;
+
+    const authUser = (req as any).user;
+    const createdBy = String(authUser?.name || course.leadFaculty?.name || 'DK Academy Instructor').trim();
+    const targetCourseSlug = course.slug || String(course._id);
+
+    const announcement = await BatchAnnouncement.create({
+      courseId: targetCourseSlug,
+      courseTitle: course.title,
+      title: notifTitle,
+      message: notifMessage,
+      priority: 'urgent',
+      createdBy
+    });
+
+    const liveLink = `/lms/course/${encodeURIComponent(targetCourseSlug)}`;
+    broadcastAnnouncement({
+      id: String(announcement._id),
+      courseId: targetCourseSlug,
+      courseTitle: course.title,
+      title: notifTitle,
+      message: notifMessage,
+      priority: 'urgent',
+      createdBy,
+      link: liveLink,
+      timestamp: announcement.createdAt?.toISOString() || new Date().toISOString()
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Students notified about the upcoming live class.',
+      data: announcement
+    });
+  } catch (error: any) {
+    logger.error({ err: error?.message || error }, '[notifyLiveStartingSoon Error]');
     res.status(500).json({ success: false, message: error.message });
   }
 };

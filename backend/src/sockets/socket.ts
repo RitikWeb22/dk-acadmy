@@ -418,7 +418,13 @@ export const createSocketServer = async (
           String(authUser?.name || (sessionRole === 'teacher' ? 'Instructor' : 'Student')).trim();
 
         const roomKey = `live_room:${roomId}`;
+        const teacherRoomKey = `live_room_teachers:${roomId}`;
         socket.join(roomKey);
+        if (sessionRole === 'teacher') {
+          socket.join(teacherRoomKey);
+        } else {
+          socket.leave(teacherRoomKey);
+        }
 
         try {
           await roomStore.joinParticipant(roomId, socket.id, {
@@ -446,6 +452,24 @@ export const createSocketServer = async (
             roomStore.getRoomParticipants(roomId)
           ]);
 
+          const sanitizePollForStudent = (poll: any) =>
+            poll
+              ? {
+                  id: poll.id,
+                  roomId: poll.roomId,
+                  question: poll.question,
+                  options: (poll.options || []).map((o: any) => ({
+                    id: o.id,
+                    label: o.label,
+                    votes: 0
+                  })),
+                  totalVotes: 0,
+                  status: poll.status,
+                  createdAt: poll.createdAt,
+                  ...(poll.closedAt ? { closedAt: poll.closedAt } : {})
+                }
+              : null;
+
           // Send authoritative cluster-wide moderation state directly to joining client
           socket.emit('live_chat:state', {
             roomId,
@@ -453,16 +477,17 @@ export const createSocketServer = async (
             chatDelaySeconds: settings.chatDelaySeconds,
             isBanned,
             bannedUserIds: sessionRole === 'teacher' ? bannedUserIds : undefined,
-            activePoll: activePollState.poll,
+            activePoll: sessionRole === 'teacher' ? activePollState.poll : sanitizePollForStudent(activePollState.poll),
             myVoteOptionId: activePollState.myVoteOptionId
           });
 
-          targetIo.to(roomKey).emit('live_room:viewers', {
+          // Viewer counts & participant roster are strictly for teachers/admins only
+          targetIo.to(teacherRoomKey).emit('live_room:viewers', {
             roomId,
             count: rosterPayload.count,
             viewerCount: rosterPayload.viewerCount
           });
-          targetIo.to(roomKey).emit('live_room:participants', rosterPayload);
+          targetIo.to(teacherRoomKey).emit('live_room:participants', rosterPayload);
         } catch (err: any) {
           logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_chat:join Redis error');
           socket.leave(roomKey);
@@ -477,6 +502,7 @@ export const createSocketServer = async (
 
     const removeSocketFromLiveRoom = async (roomId: string): Promise<void> => {
       const roomKey = `live_room:${roomId}`;
+      const teacherRoomKey = `live_room_teachers:${roomId}`;
       const liveMetaMap = socket.data?.liveRoomMeta as
         | Record<string, { participantKey: string; role: 'teacher' | 'student'; name: string }>
         | undefined;
@@ -493,12 +519,12 @@ export const createSocketServer = async (
         if (!canBroadcastViaAdapter()) return;
         const rosterPayload = await roomStore.getRoomParticipants(roomId);
         if (!canBroadcastViaAdapter()) return;
-        targetIo.to(roomKey).emit('live_room:viewers', {
+        targetIo.to(teacherRoomKey).emit('live_room:viewers', {
           roomId,
           count: rosterPayload.count,
           viewerCount: rosterPayload.viewerCount
         });
-        targetIo.to(roomKey).emit('live_room:participants', rosterPayload);
+        targetIo.to(teacherRoomKey).emit('live_room:participants', rosterPayload);
       } catch (err: any) {
         logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_chat:leave Redis cleanup error');
       }
@@ -506,8 +532,8 @@ export const createSocketServer = async (
 
     socket.on('live_chat:leave', async (roomId: string) => {
       if (!roomId || typeof roomId !== 'string') return;
-      const roomKey = `live_room:${roomId}`;
-      socket.leave(roomKey);
+      socket.leave(`live_room:${roomId}`);
+      socket.leave(`live_room_teachers:${roomId}`);
       await removeSocketFromLiveRoom(roomId);
     });
 
@@ -710,9 +736,22 @@ export const createSocketServer = async (
 
         try {
           const poll = await roomStore.createPoll(roomId, question, rawOptions);
-          targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+          const studentSafePoll = {
+            id: poll.id,
+            roomId: poll.roomId,
+            question: poll.question,
+            options: poll.options.map((o) => ({ id: o.id, label: o.label, votes: 0 })),
+            totalVotes: 0,
+            status: poll.status,
+            createdAt: poll.createdAt
+          };
+          targetIo.to(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
             roomId,
             poll
+          });
+          targetIo.to(`live_room:${roomId}`).except(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
+            roomId,
+            poll: studentSafePoll
           });
         } catch (err: any) {
           logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_poll:create Redis error');
@@ -760,7 +799,8 @@ export const createSocketServer = async (
           }
 
           socket.emit('live_poll:vote_ack', { roomId, pollId, optionId });
-          targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+          // Send live vote counts & percentages ONLY to teachers/admins
+          targetIo.to(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
             roomId,
             poll: result.poll
           });
@@ -785,9 +825,23 @@ export const createSocketServer = async (
       try {
         const poll = await roomStore.closePoll(roomId, payload?.pollId);
         if (!poll) return;
-        targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+        const studentSafePoll = {
+          id: poll.id,
+          roomId: poll.roomId,
+          question: poll.question,
+          options: poll.options.map((o) => ({ id: o.id, label: o.label, votes: 0 })),
+          totalVotes: 0,
+          status: poll.status,
+          createdAt: poll.createdAt,
+          ...(poll.closedAt ? { closedAt: poll.closedAt } : {})
+        };
+        targetIo.to(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
           roomId,
           poll
+        });
+        targetIo.to(`live_room:${roomId}`).except(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
+          roomId,
+          poll: studentSafePoll
         });
       } catch (err: any) {
         logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_poll:close Redis error');

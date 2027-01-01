@@ -10,7 +10,8 @@ import {
   disconnectLectureLive,
   getCourseLiveStatuses,
   updateLiveModeration,
-  publishLiveRecording
+  publishLiveRecording,
+  notifyLiveStartingSoon
 } from '../controllers/liveController.js';
 import { protect, authorize, optionalProtect } from '../middlewares/authMiddleware.js';
 import { validate } from '../middlewares/validateMiddleware.js';
@@ -69,7 +70,8 @@ const connectLectureSchema = z
     streamUrl: z.string().trim().optional(),
     description: z.string().optional(),
     allowChat: z.boolean().optional(),
-    allowDoubts: z.boolean().optional()
+    allowDoubts: z.boolean().optional(),
+    chatDelaySeconds: z.number().min(0).max(300).optional()
   })
   .passthrough();
 
@@ -130,6 +132,24 @@ router.post(
   authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER'),
   validate({ body: publishRecordingSchema }),
   publishLiveRecording
+);
+
+const notifyLectureSchema = z
+  .object({
+    courseId: z.string().trim().min(1, 'courseId is required'),
+    lectureId: z.string().trim().min(1, 'lectureId is required'),
+    title: z.string().trim().optional(),
+    message: z.string().trim().optional(),
+    startsInMinutes: z.number().min(0).max(180).optional()
+  })
+  .passthrough();
+
+router.post(
+  '/lecture/notify',
+  protect,
+  authorize('SUPER_ADMIN', 'ADMIN', 'TEACHER', 'CMS_MANAGER'),
+  validate({ body: notifyLectureSchema }),
+  notifyLiveStartingSoon
 );
 
 export default router;

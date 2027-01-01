@@ -350,7 +350,14 @@ export const createSocketServer = async (server, options = {}) => {
             const participantName = (typeof payload === 'object' && payload?.name ? String(payload.name).trim() : '') ||
                 String(authUser?.name || (sessionRole === 'teacher' ? 'Instructor' : 'Student')).trim();
             const roomKey = `live_room:${roomId}`;
+            const teacherRoomKey = `live_room_teachers:${roomId}`;
             socket.join(roomKey);
+            if (sessionRole === 'teacher') {
+                socket.join(teacherRoomKey);
+            }
+            else {
+                socket.leave(teacherRoomKey);
+            }
             try {
                 await roomStore.joinParticipant(roomId, socket.id, {
                     participantKey,
@@ -371,6 +378,22 @@ export const createSocketServer = async (server, options = {}) => {
                     roomStore.getActivePoll(roomId, participantKey),
                     roomStore.getRoomParticipants(roomId)
                 ]);
+                const sanitizePollForStudent = (poll) => poll
+                    ? {
+                        id: poll.id,
+                        roomId: poll.roomId,
+                        question: poll.question,
+                        options: (poll.options || []).map((o) => ({
+                            id: o.id,
+                            label: o.label,
+                            votes: 0
+                        })),
+                        totalVotes: 0,
+                        status: poll.status,
+                        createdAt: poll.createdAt,
+                        ...(poll.closedAt ? { closedAt: poll.closedAt } : {})
+                    }
+                    : null;
                 // Send authoritative cluster-wide moderation state directly to joining client
                 socket.emit('live_chat:state', {
                     roomId,
@@ -378,15 +401,16 @@ export const createSocketServer = async (server, options = {}) => {
                     chatDelaySeconds: settings.chatDelaySeconds,
                     isBanned,
                     bannedUserIds: sessionRole === 'teacher' ? bannedUserIds : undefined,
-                    activePoll: activePollState.poll,
+                    activePoll: sessionRole === 'teacher' ? activePollState.poll : sanitizePollForStudent(activePollState.poll),
                     myVoteOptionId: activePollState.myVoteOptionId
                 });
-                targetIo.to(roomKey).emit('live_room:viewers', {
+                // Viewer counts & participant roster are strictly for teachers/admins only
+                targetIo.to(teacherRoomKey).emit('live_room:viewers', {
                     roomId,
                     count: rosterPayload.count,
                     viewerCount: rosterPayload.viewerCount
                 });
-                targetIo.to(roomKey).emit('live_room:participants', rosterPayload);
+                targetIo.to(teacherRoomKey).emit('live_room:participants', rosterPayload);
             }
             catch (err) {
                 logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_chat:join Redis error');
@@ -400,6 +424,7 @@ export const createSocketServer = async (server, options = {}) => {
         });
         const removeSocketFromLiveRoom = async (roomId) => {
             const roomKey = `live_room:${roomId}`;
+            const teacherRoomKey = `live_room_teachers:${roomId}`;
             const liveMetaMap = socket.data?.liveRoomMeta;
             const meta = liveMetaMap?.[roomId];
             const mapKeyHint = meta ? `${meta.role}:${meta.participantKey}` : undefined;
@@ -415,12 +440,12 @@ export const createSocketServer = async (server, options = {}) => {
                 const rosterPayload = await roomStore.getRoomParticipants(roomId);
                 if (!canBroadcastViaAdapter())
                     return;
-                targetIo.to(roomKey).emit('live_room:viewers', {
+                targetIo.to(teacherRoomKey).emit('live_room:viewers', {
                     roomId,
                     count: rosterPayload.count,
                     viewerCount: rosterPayload.viewerCount
                 });
-                targetIo.to(roomKey).emit('live_room:participants', rosterPayload);
+                targetIo.to(teacherRoomKey).emit('live_room:participants', rosterPayload);
             }
             catch (err) {
                 logger.warn({ roomId, err: sanitizeRedisError(err) }, '[Socket.io] live_chat:leave Redis cleanup error');
@@ -429,8 +454,8 @@ export const createSocketServer = async (server, options = {}) => {
         socket.on('live_chat:leave', async (roomId) => {
             if (!roomId || typeof roomId !== 'string')
                 return;
-            const roomKey = `live_room:${roomId}`;
-            socket.leave(roomKey);
+            socket.leave(`live_room:${roomId}`);
+            socket.leave(`live_room_teachers:${roomId}`);
             await removeSocketFromLiveRoom(roomId);
         });
         socket.on('live_chat:update_settings', async (payload) => {
@@ -609,9 +634,22 @@ export const createSocketServer = async (server, options = {}) => {
                 return;
             try {
                 const poll = await roomStore.createPoll(roomId, question, rawOptions);
-                targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+                const studentSafePoll = {
+                    id: poll.id,
+                    roomId: poll.roomId,
+                    question: poll.question,
+                    options: poll.options.map((o) => ({ id: o.id, label: o.label, votes: 0 })),
+                    totalVotes: 0,
+                    status: poll.status,
+                    createdAt: poll.createdAt
+                };
+                targetIo.to(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
                     roomId,
                     poll
+                });
+                targetIo.to(`live_room:${roomId}`).except(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
+                    roomId,
+                    poll: studentSafePoll
                 });
             }
             catch (err) {
@@ -653,7 +691,8 @@ export const createSocketServer = async (server, options = {}) => {
                     return;
                 }
                 socket.emit('live_poll:vote_ack', { roomId, pollId, optionId });
-                targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+                // Send live vote counts & percentages ONLY to teachers/admins
+                targetIo.to(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
                     roomId,
                     poll: result.poll
                 });
@@ -679,9 +718,23 @@ export const createSocketServer = async (server, options = {}) => {
                 const poll = await roomStore.closePoll(roomId, payload?.pollId);
                 if (!poll)
                     return;
-                targetIo.to(`live_room:${roomId}`).emit('live_poll:updated', {
+                const studentSafePoll = {
+                    id: poll.id,
+                    roomId: poll.roomId,
+                    question: poll.question,
+                    options: poll.options.map((o) => ({ id: o.id, label: o.label, votes: 0 })),
+                    totalVotes: 0,
+                    status: poll.status,
+                    createdAt: poll.createdAt,
+                    ...(poll.closedAt ? { closedAt: poll.closedAt } : {})
+                };
+                targetIo.to(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
                     roomId,
                     poll
+                });
+                targetIo.to(`live_room:${roomId}`).except(`live_room_teachers:${roomId}`).emit('live_poll:updated', {
+                    roomId,
+                    poll: studentSafePoll
                 });
             }
             catch (err) {
