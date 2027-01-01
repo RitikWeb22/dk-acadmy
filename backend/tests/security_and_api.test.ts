@@ -705,6 +705,10 @@ describe('DK Academy Backend — Comprehensive Security & API Test Suite', () =>
       const data = await res.json();
       assert.equal(data.success, true);
       assert.ok(data.data?.leadId);
+
+      // Clean up test inquiry so it never pollutes the production/dev inquiries desk
+      const { Lead } = await import('../src/models/Lead.js');
+      await Lead.deleteOne({ leadId: data.data.leadId }).catch(() => {});
     });
   });
 });
