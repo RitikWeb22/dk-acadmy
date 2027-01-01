@@ -11,6 +11,7 @@ import { User } from '../models/User.js';
 import { Order } from '../models/Order.js';
 import { Course } from '../models/Course.js';
 import { TestSeries } from '../models/TestSeries.js';
+import { DppPyq } from '../models/DppPyq.js';
 import { Coupon } from '../models/Coupon.js';
 import { CouponRedemption } from '../models/CouponRedemption.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
@@ -18,6 +19,7 @@ import type { AuthRequest } from '../middlewares/authMiddleware.js';
 import { broadcastPaymentSuccess, broadcastCMSUpdated } from '../sockets/socket.js';
 import { getPagination } from '../utils/sanitize.js';
 import { invalidateAnalyticsCache } from './analyticsController.js';
+import { invalidateDppPyqCache } from './dppPyqController.js';
 import { logger } from '../config/logger.js';
 
 const isUnsupportedTransactionError = (err: any): boolean => {
@@ -193,13 +195,40 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
           title: test.title,
           price: Number(test.price)
         };
+      } else {
+        const dppPyq = await DppPyq.findOne({
+          $or: [
+            ...(isOid ? [{ _id: cleanCourseId }] : []),
+            { id: cleanCourseId },
+            { slug: cleanCourseId }
+          ]
+        });
+        if (dppPyq) {
+          const dppStatus = String(dppPyq.status || '').toLowerCase();
+          if (dppStatus === 'draft' || dppStatus === 'scheduled' || dppStatus === 'archived') {
+            res.status(400).json({ success: false, message: 'This PYQ/DPP set is not currently open for purchase.' });
+            return;
+          }
+          const isPaidSet = dppPyq.isFree === false || String((dppPyq as any).accessMode || '').toLowerCase() === 'paid';
+          if (!isPaidSet) {
+            res.status(400).json({ success: false, message: 'This PYQ/DPP set is free and does not require payment checkout.' });
+            return;
+          }
+          targetItem = {
+            _id: String(dppPyq._id),
+            slug: dppPyq.slug,
+            id: dppPyq.id,
+            title: dppPyq.title,
+            price: Number(dppPyq.price || 0)
+          };
+        }
       }
     }
 
     if (!targetItem) {
       res.status(404).json({
         success: false,
-        message: `Requested course or test series ("${cleanCourseId}") was not found.`
+        message: `Requested course, test series, or PYQ/DPP set ("${cleanCourseId}") was not found.`
       });
       return;
     }
@@ -750,6 +779,16 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
             courseFilter.slug = resolvedCourseId;
           }
           await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } }, { ...sessionOpt });
+
+          // Also grant access on DppPyq.unlockedStudents if this order is for a PYQ/DPP set
+          const dppFilter = mongoose.Types.ObjectId.isValid(resolvedCourseId)
+            ? { $or: [{ _id: resolvedCourseId }, { id: resolvedCourseId }, { slug: resolvedCourseId }] }
+            : { $or: [{ id: resolvedCourseId }, { slug: resolvedCourseId }] };
+          await DppPyq.findOneAndUpdate(
+            dppFilter,
+            { $addToSet: { unlockedStudents: String(resolvedUserId) } },
+            { ...sessionOpt }
+          );
         }
 
         return {
@@ -770,7 +809,7 @@ export const verifyPayment = async (req: AuthRequest, res: Response): Promise<vo
 
     // 3. Broadcast real-time payment success via WebSockets only AFTER transaction commit
     if (becameSuccessInThisCall) {
-      await invalidateAnalyticsCache();
+      await Promise.all([invalidateAnalyticsCache(), invalidateDppPyqCache()]);
       broadcastPaymentSuccess({
         orderId: razorpay_order_id,
         paymentId: razorpay_payment_id,
@@ -972,6 +1011,15 @@ export const handleRazorpayWebhook = async (req: Request, res: Response): Promis
                 courseFilter.slug = order.courseId;
               }
               await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } }, { ...sessionOpt });
+
+              const dppFilter = mongoose.Types.ObjectId.isValid(order.courseId)
+                ? { $or: [{ _id: order.courseId }, { id: order.courseId }, { slug: order.courseId }] }
+                : { $or: [{ id: order.courseId }, { slug: order.courseId }] };
+              await DppPyq.findOneAndUpdate(
+                dppFilter,
+                { $addToSet: { unlockedStudents: String(order.userId) } },
+                { ...sessionOpt }
+              );
             }
           });
         }
@@ -1042,6 +1090,14 @@ export const handleRazorpayWebhook = async (req: Request, res: Response): Promis
                       },
                       { ...sessionOpt }
                     );
+                    const dppFilter = mongoose.Types.ObjectId.isValid(order.courseId)
+                      ? { $or: [{ _id: order.courseId }, { id: order.courseId }, { slug: order.courseId }] }
+                      : { $or: [{ id: order.courseId }, { slug: order.courseId }] };
+                    await DppPyq.findOneAndUpdate(
+                      dppFilter,
+                      { $pull: { unlockedStudents: String(order.userId) } },
+                      { ...sessionOpt }
+                    );
                   }
                 }
 
@@ -1069,7 +1125,7 @@ export const handleRazorpayWebhook = async (req: Request, res: Response): Promis
       throw processErr;
     }
 
-    await invalidateAnalyticsCache();
+    await Promise.all([invalidateAnalyticsCache(), invalidateDppPyqCache()]);
     res.status(200).json({ success: true, received: true });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });

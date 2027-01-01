@@ -267,7 +267,25 @@ const sanitizeDppDocForRequester = (raw: any, req: Request) => {
     const access = hasDppAccess(doc, req);
     if (!access) {
       doc.isLocked = true;
-      doc.questions = [];
+      // Preserve explicitly free preview questions intact while redacting locked questions completely
+      doc.questions = Array.isArray(doc.questions)
+        ? doc.questions.map((q: any, idx: number) => {
+            if (q && q.isFree === true) {
+              return { ...q, isLocked: false };
+            }
+            return {
+              id: q?.id || `locked-q-${idx + 1}`,
+              qNum: q?.qNum ?? idx + 1,
+              topic: q?.topic || '',
+              difficulty: q?.difficulty || 'Moderate',
+              questionType: q?.questionType || 'SINGLE_CORRECT',
+              isFree: false,
+              isLocked: true,
+              statement: '',
+              options: []
+            };
+          })
+        : [];
       delete doc.pdfUrl;
       delete doc.solutionPdfUrl;
       delete doc.videoUrl;

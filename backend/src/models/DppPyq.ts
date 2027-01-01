@@ -44,7 +44,9 @@ export interface IDppPyq extends Document {
   examTarget?: string;
   targetClass?: string;
   isFree?: boolean;
+  accessMode?: string;
   price?: number;
+  unlockedStudents?: string[];
   pdfUrl?: string;
   videoUrl?: string;
   videoWalkthroughUrl?: string;
@@ -113,7 +115,9 @@ const dppPyqSchema = new Schema<IDppPyq>(
     examTarget: { type: String, default: '' },
     targetClass: { type: String, default: '' },
     isFree: { type: Boolean, default: true },
+    accessMode: { type: String, default: 'free' },
     price: { type: Number, default: 0 },
+    unlockedStudents: { type: [String], default: [] },
     pdfUrl: { type: String, default: '' },
     videoUrl: { type: String, default: '' },
     videoWalkthroughUrl: { type: String, default: '' },
