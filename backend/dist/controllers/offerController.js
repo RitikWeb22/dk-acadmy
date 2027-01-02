@@ -47,12 +47,9 @@ export const invalidateOffersCache = async () => {
 export const getAllOffers = async (_req, res) => {
     try {
         if (mongoose.connection.readyState !== 1) {
-            const bannerOffer = SEED_OFFERS.find((o) => o.offerType === 'banner') || null;
-            const popupOffer = SEED_OFFERS.find((o) => o.offerType === 'popup') || null;
-            const itemOffers = SEED_OFFERS.filter((o) => o.offerType === 'item_discount');
             res.status(200).json({
                 success: true,
-                data: { all: SEED_OFFERS, bannerOffer, popupOffer, itemOffers }
+                data: { all: [], bannerOffer: null, popupOffer: null, itemOffers: [] }
             });
             return;
         }
@@ -65,10 +62,10 @@ export const getAllOffers = async (_req, res) => {
             const popupOffer = offers.find((o) => o.offerType === 'popup') || null;
             const itemOffers = offers.filter((o) => o.offerType === 'item_discount');
             return {
-                all: offers.length > 0 ? offers : SEED_OFFERS,
-                bannerOffer: bannerOffer ? bannerOffer : (offers.length > 0 ? null : (SEED_OFFERS.find((o) => o.offerType === 'banner') || null)),
-                popupOffer: popupOffer ? popupOffer : (offers.length > 0 ? null : (SEED_OFFERS.find((o) => o.offerType === 'popup') || null)),
-                itemOffers: itemOffers.length > 0 ? itemOffers : (offers.length > 0 ? [] : SEED_OFFERS.filter((o) => o.offerType === 'item_discount'))
+                all: offers,
+                bannerOffer,
+                popupOffer,
+                itemOffers
             };
         });
         res.status(200).json({
@@ -78,13 +75,10 @@ export const getAllOffers = async (_req, res) => {
         });
     }
     catch (error) {
-        const bannerOffer = SEED_OFFERS.find((o) => o.offerType === 'banner') || null;
-        const popupOffer = SEED_OFFERS.find((o) => o.offerType === 'popup') || null;
-        const itemOffers = SEED_OFFERS.filter((o) => o.offerType === 'item_discount');
-        res.status(200).json({
-            success: true,
-            data: { all: SEED_OFFERS, bannerOffer, popupOffer, itemOffers },
-            isFallback: true
+        res.status(500).json({
+            success: false,
+            message: error?.message || 'Failed to fetch offers',
+            data: { all: [], bannerOffer: null, popupOffer: null, itemOffers: [] }
         });
     }
 };

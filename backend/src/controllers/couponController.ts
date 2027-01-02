@@ -44,11 +44,6 @@ const SEED_COUPONS = [
 
 export const getAllCoupons = async (_req: Request, res: Response): Promise<void> => {
   try {
-    const count = await Coupon.countDocuments();
-    if (count === 0) {
-      await Coupon.insertMany(SEED_COUPONS);
-    }
-
     const coupons = await Coupon.find().sort({ createdAt: -1 });
     res.status(200).json({ success: true, count: coupons.length, data: coupons });
   } catch (error: any) {
@@ -58,11 +53,6 @@ export const getAllCoupons = async (_req: Request, res: Response): Promise<void>
 
 export const getActiveCoupons = async (_req: Request, res: Response): Promise<void> => {
   try {
-    const count = await Coupon.countDocuments();
-    if (count === 0) {
-      await Coupon.insertMany(SEED_COUPONS);
-    }
-
     const now = new Date();
     const coupons = await Coupon.find({ isActive: true })
       .select('code discountType discountValue label description minCoursePrice maxDiscountAmount applicableCourses expiryDate usageLimit usedCount isActive')

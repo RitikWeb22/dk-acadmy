@@ -625,7 +625,16 @@ export const createDppPyq = async (req: Request, res: Response): Promise<void> =
         payload.categoryLabel ||
         (validModuleType === 'BITSAT' ? 'BITSAT Speed Drill' : `${subject} ${validModuleType}`),
       questionsCount: sanitizedQuestions.length,
-      solutionNote: payload.solutionNote || `${sanitizedQuestions.length} with step solutions`,
+      solutionNote: (() => {
+        if (payload.solutionNote && String(payload.solutionNote).trim() && !/^\d+\s+with\s+step\s+solutions$/i.test(String(payload.solutionNote).trim())) {
+          return String(payload.solutionNote).trim();
+        }
+        const withSol = sanitizedQuestions.filter((q: any) => Boolean(q?.stepSolution && String(q.stepSolution).trim())).length;
+        const withVid = sanitizedQuestions.filter((q: any) => Boolean(q?.videoUrl && String(q.videoUrl).trim())).length;
+        if (withVid > 0) return `${withVid} with video solutions`;
+        if (withSol > 0) return `${withSol} with step solutions`;
+        return `${sanitizedQuestions.length} questions`;
+      })(),
       attemptsCount: payload.attemptsCount || 0,
       status: payload.status || 'Published',
       order: itemOrder,
@@ -707,6 +716,13 @@ export const updateDppPyq = async (req: Request, res: Response): Promise<void> =
         };
       });
       updates.questionsCount = updates.questions.length;
+      if (!updates.solutionNote || /^\d+\s+with\s+step\s+solutions$/i.test(String(updates.solutionNote).trim())) {
+        const withSol = updates.questions.filter((q: any) => Boolean(q?.stepSolution && String(q.stepSolution).trim())).length;
+        const withVid = updates.questions.filter((q: any) => Boolean(q?.videoUrl && String(q.videoUrl).trim())).length;
+        if (withVid > 0) updates.solutionNote = `${withVid} with video solutions`;
+        else if (withSol > 0) updates.solutionNote = `${withSol} with step solutions`;
+        else updates.solutionNote = `${updates.questions.length} questions`;
+      }
     }
 
     const idStr = String(id);
