@@ -640,6 +640,9 @@ export const refreshSession = async (req, res) => {
         const isAdminUser = String(activeUser.role || '').toUpperCase() !== 'STUDENT';
         const token = generateToken(activeUser._id.toString(), activeUser.role, activeUser.tokenVersion || 0);
         setSessionCookie(res, token, isAdminUser);
+        // Rotate refreshToken cookie so subsequent refreshes never trigger false replay detection
+        const { token: nextRefreshToken } = signRefreshToken(activeUser._id.toString(), activeUser.role, activeUser.tokenVersion || 0);
+        res.cookie('refreshToken', nextRefreshToken, getAuthCookieOptions(7 * 24 * 60 * 60 * 1000));
         res.status(200).json({
             success: true,
             message: 'Session refreshed successfully',
