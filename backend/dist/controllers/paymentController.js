@@ -679,12 +679,14 @@ export const verifyPayment = async (req, res) => {
                 else {
                     courseFilter.slug = resolvedCourseId;
                 }
-                await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } }, { ...sessionOpt });
-                // Also grant access on DppPyq.unlockedStudents if this order is for a PYQ/DPP set
-                const dppFilter = mongoose.Types.ObjectId.isValid(resolvedCourseId)
-                    ? { $or: [{ _id: resolvedCourseId }, { id: resolvedCourseId }, { slug: resolvedCourseId }] }
-                    : { $or: [{ id: resolvedCourseId }, { slug: resolvedCourseId }] };
-                await DppPyq.findOneAndUpdate(dppFilter, { $addToSet: { unlockedStudents: String(resolvedUserId) } }, { ...sessionOpt });
+                const updatedCourse = await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } }, { ...sessionOpt });
+                // Also grant access on DppPyq.unlockedStudents if this order is for a PYQ/DPP set (skip when course matched or DB disconnected)
+                if (!updatedCourse && mongoose.connection.readyState === 1) {
+                    const dppFilter = mongoose.Types.ObjectId.isValid(resolvedCourseId)
+                        ? { $or: [{ _id: resolvedCourseId }, { id: resolvedCourseId }, { slug: resolvedCourseId }] }
+                        : { $or: [{ id: resolvedCourseId }, { slug: resolvedCourseId }] };
+                    await DppPyq.findOneAndUpdate(dppFilter, { $addToSet: { unlockedStudents: String(resolvedUserId) } }, { ...sessionOpt });
+                }
             }
             return {
                 becameSuccessInThisCall: transitioned,
@@ -726,6 +728,297 @@ export const verifyPayment = async (req, res) => {
     catch (error) {
         logger.error({ err: error?.message || error }, '[VerifyPayment Error]');
         res.status(500).json({ success: false, message: error.message });
+    }
+};
+/**
+ * Server-side 100%-Off Coupon / Free Item Enrollment Endpoint
+ * Strictly requires authenticated user and verifies item price & coupon discount server-side.
+ * Never trusts client-supplied price or discount amounts.
+ */
+export const freeEnroll = async (req, res) => {
+    try {
+        if (!req.user?._id) {
+            res.status(401).json({ success: false, message: 'Authentication required to enroll.' });
+            return;
+        }
+        const { courseId, couponCode, studentName, studentEmail, studentPhone } = req.body;
+        const cleanCourseId = String(courseId || '').trim();
+        if (!cleanCourseId || cleanCourseId.toLowerCase() === 'general') {
+            res.status(400).json({
+                success: false,
+                message: 'A valid course, test series, or PYQ/DPP identifier is required.'
+            });
+            return;
+        }
+        // 1. Authoritative lookup across Course, TestSeries, and DppPyq
+        const isOid = mongoose.isValidObjectId(cleanCourseId);
+        let itemType = null;
+        let targetItem = null;
+        const course = await Course.findOne({
+            $or: [...(isOid ? [{ _id: cleanCourseId }] : []), { slug: cleanCourseId }]
+        });
+        if (course) {
+            if (course.isPublished === false || String(course.status || '').toLowerCase() === 'draft') {
+                res.status(400).json({ success: false, message: 'This course is not currently open for enrollment.' });
+                return;
+            }
+            itemType = 'course';
+            targetItem = {
+                _id: String(course._id),
+                slug: course.slug,
+                title: course.title,
+                price: Number(course.price || 0),
+                isFreeItem: Number(course.price || 0) <= 0 || course.isFree === true,
+                couponEligible: course.pricingConfig?.couponEligible !== false
+            };
+        }
+        else {
+            const test = await TestSeries.findOne({
+                $or: [...(isOid ? [{ _id: cleanCourseId }] : []), { id: cleanCourseId }, { slug: cleanCourseId }]
+            });
+            if (test) {
+                if (test.isPublished === false || String(test.status || '').toLowerCase() === 'draft') {
+                    res.status(400).json({ success: false, message: 'This test series is not currently open for enrollment.' });
+                    return;
+                }
+                itemType = 'test_series';
+                targetItem = {
+                    _id: String(test._id),
+                    slug: test.slug,
+                    id: test.id,
+                    title: test.title,
+                    price: Number(test.price || 0),
+                    isFreeItem: Number(test.price || 0) <= 0 || test.isFree === true,
+                    couponEligible: true
+                };
+            }
+            else {
+                const dppPyq = await DppPyq.findOne({
+                    $or: [...(isOid ? [{ _id: cleanCourseId }] : []), { id: cleanCourseId }, { slug: cleanCourseId }]
+                });
+                if (dppPyq) {
+                    const dppStatus = String(dppPyq.status || '').toLowerCase();
+                    if (dppStatus === 'draft' || dppStatus === 'scheduled' || dppStatus === 'archived') {
+                        res.status(400).json({ success: false, message: 'This PYQ/DPP set is not currently open for enrollment.' });
+                        return;
+                    }
+                    const isPaidSet = dppPyq.isFree === false || String(dppPyq.accessMode || '').toLowerCase() === 'paid';
+                    itemType = 'dpp_pyq';
+                    targetItem = {
+                        _id: String(dppPyq._id),
+                        slug: dppPyq.slug,
+                        id: dppPyq.id,
+                        title: dppPyq.title,
+                        price: isPaidSet ? Number(dppPyq.price || 0) : 0,
+                        isFreeItem: !isPaidSet || Number(dppPyq.price || 0) <= 0,
+                        couponEligible: true
+                    };
+                }
+            }
+        }
+        if (!targetItem || !itemType) {
+            res.status(404).json({
+                success: false,
+                message: `Requested course, test series, or PYQ/DPP set ("${cleanCourseId}") was not found.`
+            });
+            return;
+        }
+        const candidateIds = [cleanCourseId, targetItem._id, targetItem.slug, targetItem.id].filter(Boolean);
+        const userIdStr = req.user._id.toString();
+        // 2. Check if already enrolled (idempotent return — avoids double-consuming coupon or inflating counts)
+        const existingEnrolled = Array.isArray(req.user.enrolledCourses) ? req.user.enrolledCourses : [];
+        const alreadyEnrolled = existingEnrolled.some((c) => {
+            const cId = typeof c === 'string' ? c : c?.courseId || c?.id || String(c);
+            return candidateIds.includes(cId);
+        });
+        if (alreadyEnrolled) {
+            res.status(200).json({
+                success: true,
+                alreadyEnrolled: true,
+                message: `You are already enrolled in "${targetItem.title}".`,
+                itemType,
+                courseId: cleanCourseId
+            });
+            return;
+        }
+        // 3. Validate coupon if item is paid
+        const normalizedCouponCode = couponCode ? String(couponCode).trim().toUpperCase() : '';
+        let discountAmount = 0;
+        let finalAmount = targetItem.isFreeItem ? 0 : targetItem.price;
+        let validatedCouponId = null;
+        if (!targetItem.isFreeItem) {
+            if (!normalizedCouponCode) {
+                res.status(400).json({
+                    success: false,
+                    message: `This item costs ₹${targetItem.price}. Please apply a 100%-off coupon code or complete payment via Razorpay.`
+                });
+                return;
+            }
+            if (!targetItem.couponEligible) {
+                res.status(400).json({ success: false, message: 'Coupons are not eligible for this item.' });
+                return;
+            }
+            const coupon = await Coupon.findOne({ code: normalizedCouponCode, isActive: true });
+            if (!coupon) {
+                res.status(400).json({ success: false, message: 'Invalid or inactive coupon code.' });
+                return;
+            }
+            const now = new Date();
+            if (coupon.expiryDate && new Date(coupon.expiryDate) <= now) {
+                res.status(400).json({ success: false, message: 'This coupon code has expired.' });
+                return;
+            }
+            if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
+                res.status(400).json({ success: false, message: 'This coupon has reached its maximum redemption limit.' });
+                return;
+            }
+            if (coupon.minCoursePrice && targetItem.price < coupon.minCoursePrice) {
+                res.status(400).json({
+                    success: false,
+                    message: `This coupon requires a minimum price of ₹${coupon.minCoursePrice}.`
+                });
+                return;
+            }
+            const applicableList = Array.isArray(coupon.applicableCourses)
+                ? coupon.applicableCourses.map((c) => String(c).trim()).filter(Boolean)
+                : [];
+            const isApplicable = applicableList.length === 0 ||
+                applicableList.includes('ALL') ||
+                candidateIds.some((cid) => applicableList.includes(cid));
+            if (!isApplicable) {
+                res.status(400).json({ success: false, message: 'This coupon is not applicable to the selected item.' });
+                return;
+            }
+            if (coupon.discountType === 'percent') {
+                discountAmount = Math.round((targetItem.price * coupon.discountValue) / 100);
+                if (coupon.maxDiscountAmount) {
+                    discountAmount = Math.min(discountAmount, coupon.maxDiscountAmount);
+                }
+            }
+            else {
+                discountAmount = Math.min(coupon.discountValue, targetItem.price);
+            }
+            finalAmount = Math.max(0, Math.round((targetItem.price - discountAmount) * 100) / 100);
+            if (finalAmount > 0) {
+                res.status(400).json({
+                    success: false,
+                    message: `Coupon "${normalizedCouponCode}" leaves a payable balance of ₹${finalAmount}. Please complete payment via Razorpay.`
+                });
+                return;
+            }
+            validatedCouponId = coupon._id;
+        }
+        // 4. Atomically consume coupon (if used), create ₹0 Order, enroll User, and update item state
+        const orderId = `ord_free_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        const effectiveEmail = (studentEmail || req.user.email || '').trim().toLowerCase() || 'student@dkacademy.com';
+        const effectivePhoneRaw = studentPhone ? String(studentPhone).replace(/\D/g, '').slice(-10) : '';
+        const effectivePhone = effectivePhoneRaw.length === 10 ? effectivePhoneRaw : req.user.phone;
+        const enrollKey = targetItem.slug || targetItem.id || targetItem._id;
+        let createdOrder = null;
+        try {
+            createdOrder = await runInPaymentTransaction(async (session) => {
+                const sessionOpt = session ? { session } : {};
+                if (validatedCouponId && normalizedCouponCode) {
+                    const now = new Date();
+                    const consumed = await Coupon.findOneAndUpdate({
+                        _id: validatedCouponId,
+                        isActive: true,
+                        $and: [
+                            { $or: [{ expiryDate: { $exists: false } }, { expiryDate: null }, { expiryDate: { $gt: now } }] },
+                            { $or: [{ usageLimit: { $lte: 0 } }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }] }
+                        ]
+                    }, { $inc: { usedCount: 1 } }, { returnDocument: 'after', ...sessionOpt });
+                    if (!consumed) {
+                        const limitErr = new Error('This coupon has expired or reached its maximum redemption limit.');
+                        limitErr.statusCode = 409;
+                        throw limitErr;
+                    }
+                    await CouponRedemption.create([
+                        {
+                            couponId: validatedCouponId,
+                            couponCode: normalizedCouponCode,
+                            userId: req.user._id,
+                            studentEmail: effectiveEmail,
+                            orderId,
+                            courseId: enrollKey,
+                            discountAmount,
+                            status: 'REDEEMED'
+                        }
+                    ], sessionOpt);
+                }
+                const orderDocs = await Order.create([
+                    {
+                        orderId,
+                        paymentId: `free_${orderId}`,
+                        userId: req.user._id,
+                        studentName: studentName || req.user.name || 'Student Aspirant',
+                        studentEmail: effectiveEmail,
+                        studentPhone: effectivePhone,
+                        courseId: enrollKey,
+                        courseTitle: targetItem.title,
+                        quantity: 1,
+                        amount: 0,
+                        currency: 'INR',
+                        status: 'SUCCESS',
+                        paymentGateway: 'Direct',
+                        notes: {
+                            freeEnroll: true,
+                            itemType,
+                            originalPrice: targetItem.price,
+                            discountAmount,
+                            couponCode: normalizedCouponCode || undefined
+                        }
+                    }
+                ], sessionOpt);
+                await User.findByIdAndUpdate(req.user._id, { $addToSet: { enrolledCourses: enrollKey } }, { ...sessionOpt });
+                if (itemType === 'course') {
+                    await Course.findByIdAndUpdate(targetItem._id, { $inc: { enrolmentCount: 1 } }, { ...sessionOpt });
+                }
+                else if (itemType === 'dpp_pyq') {
+                    await DppPyq.findByIdAndUpdate(targetItem._id, { $addToSet: { unlockedStudents: userIdStr } }, { ...sessionOpt });
+                }
+                return orderDocs[0];
+            });
+        }
+        catch (txErr) {
+            if (txErr?.code === 11000) {
+                res.status(409).json({
+                    success: false,
+                    message: 'You have already redeemed this coupon code.'
+                });
+                return;
+            }
+            if (txErr?.statusCode === 409) {
+                res.status(409).json({ success: false, message: txErr.message });
+                return;
+            }
+            throw txErr;
+        }
+        await Promise.all([invalidateAnalyticsCache(), invalidateDppPyqCache()]);
+        broadcastPaymentSuccess({
+            orderId,
+            paymentId: `free_${orderId}`,
+            courseId: enrollKey,
+            studentName: createdOrder?.studentName || req.user.name || 'Enrolled Student',
+            studentEmail: effectiveEmail,
+            amount: 0,
+            status: 'SUCCESS',
+            timestamp: Date.now()
+        });
+        if (itemType === 'course') {
+            broadcastCMSUpdated('courses', enrollKey);
+        }
+        res.status(200).json({
+            success: true,
+            message: `Successfully enrolled in "${targetItem.title}"!`,
+            itemType,
+            courseId: enrollKey,
+            order: createdOrder
+        });
+    }
+    catch (error) {
+        logger.error({ err: error?.message || error }, '[FreeEnroll Error]');
+        res.status(500).json({ success: false, message: error?.message || 'Failed to complete free enrollment.' });
     }
 };
 // In-memory bounded cache for fast deduplication + fallback
@@ -864,11 +1157,13 @@ export const handleRazorpayWebhook = async (req, res) => {
                             else {
                                 courseFilter.slug = order.courseId;
                             }
-                            await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } }, { ...sessionOpt });
-                            const dppFilter = mongoose.Types.ObjectId.isValid(order.courseId)
-                                ? { $or: [{ _id: order.courseId }, { id: order.courseId }, { slug: order.courseId }] }
-                                : { $or: [{ id: order.courseId }, { slug: order.courseId }] };
-                            await DppPyq.findOneAndUpdate(dppFilter, { $addToSet: { unlockedStudents: String(order.userId) } }, { ...sessionOpt });
+                            const updatedCourse = await Course.findOneAndUpdate(courseFilter, { $inc: { enrolmentCount: 1 } }, { ...sessionOpt });
+                            if (!updatedCourse && mongoose.connection.readyState === 1) {
+                                const dppFilter = mongoose.Types.ObjectId.isValid(order.courseId)
+                                    ? { $or: [{ _id: order.courseId }, { id: order.courseId }, { slug: order.courseId }] }
+                                    : { $or: [{ id: order.courseId }, { slug: order.courseId }] };
+                                await DppPyq.findOneAndUpdate(dppFilter, { $addToSet: { unlockedStudents: String(order.userId) } }, { ...sessionOpt });
+                            }
                         }
                     });
                 }

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { createOrder, verifyPayment, getOrdersList, getMyOrders, renderOrderInvoiceHtml, createAdminInvoice, updateOrderStatus, deleteOrder, purgeDemoOrders } from '../controllers/paymentController.js';
+import { createOrder, verifyPayment, freeEnroll, getOrdersList, getMyOrders, renderOrderInvoiceHtml, createAdminInvoice, updateOrderStatus, deleteOrder, purgeDemoOrders } from '../controllers/paymentController.js';
 import { protect, optionalProtect, authorize } from '../middlewares/authMiddleware.js';
 import { validate, idOrSlugParamSchema } from '../middlewares/validateMiddleware.js';
 import { paymentActionLimiter } from '../middlewares/securityMiddleware.js';
@@ -28,6 +28,15 @@ const verifyPaymentSchema = z
     courseId: z.string().trim().optional()
 })
     .strict();
+const freeEnrollSchema = z
+    .object({
+    courseId: z.string().trim().min(1, 'Valid courseId is required'),
+    couponCode: z.string().trim().optional(),
+    studentName: z.string().trim().optional(),
+    studentEmail: z.union([z.string().trim().email(), z.literal('')]).optional(),
+    studentPhone: z.string().trim().optional()
+})
+    .strict();
 const updateOrderStatusSchema = z
     .object({
     status: z.enum(['SUCCESS', 'PENDING', 'FAILED', 'REFUNDED']).optional(),
@@ -53,6 +62,7 @@ const adminInvoiceSchema = z
 // Order creation and payment verification (protected with Redis-backed Idempotency-Key middleware)
 router.post('/create-order', paymentActionLimiter, optionalProtect, idempotencyMiddleware({ namespace: 'payment-create-order', ttlSeconds: 86400 }), validate({ body: createOrderSchema }), createOrder);
 router.post('/verify', paymentActionLimiter, optionalProtect, idempotencyMiddleware({ namespace: 'payment-verify', ttlSeconds: 86400 }), validate({ body: verifyPaymentSchema }), verifyPayment);
+router.post('/free-enroll', paymentActionLimiter, protect, idempotencyMiddleware({ namespace: 'payment-free-enroll', ttlSeconds: 86400 }), validate({ body: freeEnrollSchema }), freeEnroll);
 const invoiceRenderSchema = z
     .object({
     orderId: z.string().trim().optional(),

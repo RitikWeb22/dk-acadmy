@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   createOrder,
   verifyPayment,
+  freeEnroll,
   getOrdersList,
   getMyOrders,
   renderOrderInvoiceHtml,
@@ -39,6 +40,16 @@ const verifyPaymentSchema = z
     razorpay_payment_id: z.string().trim().min(1, 'Payment ID is required'),
     razorpay_signature: z.string().trim().min(1, 'Signature is required'),
     courseId: z.string().trim().optional()
+  })
+  .strict();
+
+const freeEnrollSchema = z
+  .object({
+    courseId: z.string().trim().min(1, 'Valid courseId is required'),
+    couponCode: z.string().trim().optional(),
+    studentName: z.string().trim().optional(),
+    studentEmail: z.union([z.string().trim().email(), z.literal('')]).optional(),
+    studentPhone: z.string().trim().optional()
   })
   .strict();
 
@@ -82,6 +93,14 @@ router.post(
   idempotencyMiddleware({ namespace: 'payment-verify', ttlSeconds: 86400 }),
   validate({ body: verifyPaymentSchema }),
   verifyPayment
+);
+router.post(
+  '/free-enroll',
+  paymentActionLimiter,
+  protect,
+  idempotencyMiddleware({ namespace: 'payment-free-enroll', ttlSeconds: 86400 }),
+  validate({ body: freeEnrollSchema }),
+  freeEnroll
 );
 
 const invoiceRenderSchema = z
