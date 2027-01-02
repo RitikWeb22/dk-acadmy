@@ -76,7 +76,13 @@ app.use(helmet({
                 'https://*.doubleclick.net',
                 'https://*.google.com',
                 'https://www.google.com',
-                'https://connect.facebook.net'
+                'https://*.google.co.in',
+                'https://www.google.co.in',
+                'https://connect.facebook.net',
+                'https://www.youtube.com',
+                'https://*.youtube.com',
+                'https://s.ytimg.com',
+                'https://*.ytimg.com'
             ],
             scriptSrcAttr: ["'none'"],
             styleSrc: [
@@ -123,6 +129,8 @@ app.use(helmet({
                 'https://*.doubleclick.net',
                 'https://*.google.com',
                 'https://www.google.com',
+                'https://*.google.co.in',
+                'https://www.google.co.in',
                 'https://*.analytics.google.com',
                 'https://www.facebook.com',
                 'https://*.facebook.com'
@@ -163,6 +171,8 @@ app.use(helmet({
                 'https://*.doubleclick.net',
                 'https://*.google.com',
                 'https://www.google.com',
+                'https://*.google.co.in',
+                'https://www.google.co.in',
                 'https://*.analytics.google.com',
                 'https://www.facebook.com',
                 'https://*.facebook.com',
