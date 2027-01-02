@@ -52,33 +52,52 @@ export const startServer = async (deps: StartServerDeps = {}): Promise<http.Serv
       await seedInitialDatabase();
     });
 
-  // 1. Initialize Redis in best-effort mode concurrently while waiting for critical MongoDB startup
+  // 1. Bind HTTP listener IMMEDIATELY so Hostinger lsnode detects listen() well within 3 seconds
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      targetServer.off('error', onError);
+      reject(err);
+    };
+    targetServer.once('error', onError);
+    targetServer.listen(targetPort, targetHost, () => {
+      targetServer.off('error', onError);
+      const addr = targetServer.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : targetPort;
+      logger.info({ port: boundPort, env: env.NODE_ENV }, `[Server] Running on http://${targetHost}:${boundPort} in ${env.NODE_ENV} mode`);
+      resolve();
+    });
+  });
+
+  // 2. Initialize Redis in best-effort mode concurrently while connecting MongoDB
   const redisPromise = initRedisFn().catch((err) => {
     logger.warn({ err: err?.message || err }, '[Redis] Initial connection failed; continuing in fallback mode');
     return null;
   });
 
-  // 2. Fail closed if MongoDB cannot initialize at boot
-  const dbReady = await connectDbFn({ throwOnFailure: true, retryInBackground: false });
+  // 3. Connect MongoDB (retry in background so transient cold starts never kill Hostinger lsnode)
+  const dbReady = await connectDbFn({ throwOnFailure: false, retryInBackground: true });
   if (!dbReady) {
-    throw new Error('[Startup] MongoDB connection failed during initialization');
+    logger.error('[Startup] MongoDB connection not yet ready; retrying in background');
   }
 
   // Ensure Redis initialization attempt has settled before wiring Socket.IO adapter
   await redisPromise;
 
-  // 3. Complete critical seed/initialization BEFORE opening HTTP port
-  await seedDbFn();
+  // 4. Complete critical seed/initialization once DB is connected
+  if (dbReady) {
+    await seedDbFn();
+  }
 
-  // 4. Initialize Socket.IO (awaits @socket.io/redis-adapter before accepting connections)
+  // 5. Initialize Socket.IO (awaits @socket.io/redis-adapter)
   if (!socketInitialized || deps.httpServer) {
     await initSocketFn(targetServer);
     if (!deps.httpServer) {
       socketInitialized = true;
     }
+    logger.info({ port: targetPort }, `[Socket.io] Realtime gateway active on port ${targetPort}`);
   }
 
-  // 4b. Register default background job handlers and start durable queue worker
+  // 6. Register default background job handlers and start durable queue worker
   if (!deps.httpServer) {
     jobQueue.register('email.passwordResetOtp', async (p: { to: string; name: string; otp: string }) => {
       const { sendPasswordResetOtpEmail } = await import('./services/emailService.js');
@@ -109,27 +128,11 @@ export const startServer = async (deps: StartServerDeps = {}): Promise<http.Serv
     jobQueue.start();
   }
 
-  // 5. Open HTTP listener ONLY after DB initialization & seeding succeed
-  await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => {
-      targetServer.off('error', onError);
-      reject(err);
-    };
-    targetServer.once('error', onError);
-    targetServer.listen(targetPort, targetHost, () => {
-      targetServer.off('error', onError);
-      const addr = targetServer.address();
-      const boundPort = typeof addr === 'object' && addr ? addr.port : targetPort;
-      logger.info({ port: boundPort, env: env.NODE_ENV }, `[Server] Running on http://${targetHost}:${boundPort} in ${env.NODE_ENV} mode`);
-      logger.info({ port: boundPort }, `[Socket.io] Realtime gateway active on port ${boundPort}`);
-      if (deps.onReady) {
-        deps.onReady();
-      } else if (typeof process.send === 'function') {
-        process.send('ready');
-      }
-      resolve();
-    });
-  });
+  if (deps.onReady) {
+    deps.onReady();
+  } else if (typeof process.send === 'function') {
+    process.send('ready');
+  }
 
   return targetServer;
 };
